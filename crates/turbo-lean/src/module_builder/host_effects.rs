@@ -306,7 +306,8 @@ pub(crate) fn render_host_effect_error(roots: &HostEffectRoots, git_err: Option<
             msg,
             "\nFIRST: trusted git is unavailable ({err}), so dependencies cannot be proven clean \
              git-pinned and `[host_effects] trust` cannot apply yet. Point `TURBO_LEAN_GIT` at a \
-             git >= 2.46 outside any checkout, or upgrade git, then retry: the error then lists \
+             git >= 2.39 outside any checkout (2.39-2.45 reads Lake's partial clones through a \
+             no-lazy-fetch shadow repository), or install one, then retry: the error then lists \
              the exact modules to trust. See docs/AGENT_ONBOARDING.md#git-requirement\n"
         );
     }

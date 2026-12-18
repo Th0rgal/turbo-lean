@@ -1084,6 +1084,7 @@ mod tests {
         };
         let msg = render_host_effect_error(&roots, Some("git 2.43.0 < 2.46"));
         assert!(msg.contains("\nFIRST: trusted git is unavailable (git 2.43.0 < 2.46)"), "{msg}");
+        assert!(msg.contains("git >= 2.39") && msg.contains("shadow repository") && !msg.contains("git >= 2.46"), "{msg}");
         assert!(
             msg.contains("TURBO_LEAN_GIT") && msg.contains("AGENT_ONBOARDING.md#git-requirement"),
             "{msg}"
@@ -23865,6 +23866,36 @@ lean_lib «Analysis» where
                 crate::splitter::pinned_dep_source_may_read_host_state(&src), crate::splitter::source_may_read_host_state(&src),
                 freshness::source_uses_include_str(&src), crate::splitter::source_may_execute_elab_host_effects(&src, false),
                 spec_source_has_disallowed_elab_host_effects(&cfg, &spec, &src), hdr.imports);
+        }
+        Ok(())
+    }
+
+    /// EXP-B06 diagnostic (`TL_DIAG_INPUTS=<project dir>`): Lake input-bearing packages, the inputs digest
+    /// and the module DAG over every root library and executable (riemann-hypothesis `scripts.Cache`).
+    #[test]
+    #[ignore]
+    fn diag_lake_inputs_and_exe_dag_b06() -> Result<()> {
+        let Ok(dir) = std::env::var("TL_DIAG_INPUTS") else { return Ok(()) };
+        let dir = Path::new(&dir).canonicalize()?;
+        let cfg = resolve_project_config(&dir)?;
+        for p in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
+            if !p.inputs.is_empty() || p.libs.iter().any(|l| !l.needs.is_empty()) || p.exes.iter().any(|e| !e.needs.is_empty()) {
+                eprintln!("DIAG inputs pkg={} inputs={} libs_needs={:?} exes_needs={:?}", p.name, p.inputs.len(),
+                    p.libs.iter().filter(|l| !l.needs.is_empty()).map(|l| &l.name).collect::<Vec<_>>(),
+                    p.exes.iter().filter(|e| !e.needs.is_empty()).map(|e| &e.name).collect::<Vec<_>>());
+            }
+        }
+        eprintln!("DIAG digest {:?}", dag::workspace_lake_inputs_digest(&cfg).map(|d| d.len()));
+        let base = pkg_target_base_name(&cfg.root_pkg);
+        for l in &cfg.root_pkg.libs { eprintln!("DIAG lib {} src_dir={:?} refused={} missing={} unsupported={:?}", l.name, l.src_dir, l.src_dir_refused, dag::lib_all_roots_missing(&cfg.root_pkg, l), l.unsupported); }
+        for e in &cfg.root_pkg.exes { eprintln!("DIAG exe {} root={} src_dir={:?} refused={} unsupported={:?} spec={:?}", e.name, e.root, e.src_dir, e.src_dir_refused, e.unsupported, resolve_module_in_package(&cfg.root_pkg, true, &e.root).map(|s| s.src_path)); }
+        let libs: Vec<String> = cfg.root_pkg.libs.iter().filter(|l| !dag::lib_all_roots_missing(&cfg.root_pkg, l)).map(|l| format!("@{base}/{}", l.name)).collect();
+        let exes: Vec<String> = cfg.root_pkg.exes.iter().map(|e| format!("@{base}/{}:default", e.name)).collect();
+        for (label, seeds) in [("libs", libs.clone()), ("libs+exes", libs.iter().chain(&exes).cloned().collect())] {
+            match build_module_dag_with_trust(&cfg, &seeds, false) {
+                Ok(d) => eprintln!("DIAG dag {label}: {} nodes", d.nodes.len()),
+                Err(e) => eprintln!("DIAG dag {label}: ERR {e:#}"),
+            }
         }
         Ok(())
     }

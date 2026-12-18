@@ -1589,6 +1589,122 @@ mod check_ownership {
         res
     }
 
+    /// EXP-B06 (riemann-hypothesis shape): the root package's `cache` executable uses `srcDir = ".."`
+    /// (refused by the gate) for root `scripts.Cache`, and a dependency's library claims the `scripts`
+    /// prefix. The executable is no longer a module-DAG seed of the Lake-input refresh (seeding it
+    /// resolved a wrong path and failed the whole DAG with "shadows module prefix"); its file is judged
+    /// from its header. A single-file check whose import cone holds input-bearing modules while another
+    /// input-bearing module lies outside it (#813 deferral) refreshes the cone once; a repeated check
+    /// with nothing changed does no Lake build and no replay; a changed input or a changed module in
+    /// the cone refreshes again. A refused-target file importing an input-bearing module is deferred.
+    #[test]
+    fn refused_srcdir_executable_and_repeated_cone_refresh_b06() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let proj = std::env::temp_dir().join(format!("turbo_b06_exe_{}_{}", std::process::id(), pack::next_tmp_id()));
+        let dep = proj.join(".lake/packages/dep");
+        let res = (|| -> Result<()> {
+            for d in [proj.join("src/Lib"), proj.join("scripts"), dep.join("scripts"), dep.join("Dep"), dep.join("Data")] {
+                fs::create_dir_all(d)?;
+            }
+            let toolchain = include_str!("../../../../lean/lean-toolchain");
+            fs::write(proj.join("lean-toolchain"), toolchain)?;
+            fs::write(dep.join("lean-toolchain"), toolchain)?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"grh\"\nsrcDir = \"src\"\ndefaultTargets = [\"Lib\"]\n[[require]]\nname = \"dep\"\npath = \".lake/packages/dep\"\n[[lean_lib]]\nname = \"Lib\"\nglobs = [\"Lib.+\"]\n[[lean_exe]]\nname = \"cache\"\nroot = \"scripts.Cache\"\nsrcDir = \"..\"\n",
+            )?;
+            fs::write(proj.join("src/Lib/A.lean"), "import Dep.Inputs\ndef a : Nat := Dep.d\n")?;
+            fs::write(proj.join("src/Lib/C.lean"), "import Lib.A\ntheorem c : a = a := rfl\n")?;
+            fs::write(proj.join("src/Lib/D.lean"), "import Dep.Inputs\ndef dd : Nat := Dep.d\n")?;
+            fs::write(proj.join("scripts/Cache.lean"), "import Init.System.IO\ndef main : IO Unit := pure ()\n")?;
+            fs::write(
+                dep.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage dep\ninput_dir depData where\n  path := \"Data\"\n  filter := .extension \"txt\"\nlean_lib Dep where\n  globs := #[.one `Dep.Inputs]\n  needs := #[depData]\nlean_lib DocRoles where\n  roots := #[`scripts.DocRoles]\n",
+            )?;
+            fs::write(dep.join("Dep/Inputs.lean"), "def Dep.d : Nat := 1\n")?;
+            fs::write(dep.join("scripts/DocRoles.lean"), "def docRoles : Nat := 3\n")?;
+            fs::write(dep.join("Data/x.txt"), "one")?;
+            fs::write(
+                proj.join("lake-manifest.json"),
+                "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep\",\"manifestFile\":\"lake-manifest.json\",\"inherited\":false,\"dir\":\".lake/packages/dep\",\"configFile\":\"lakefile.lean\"}]}\n",
+            )?;
+            let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else { return Ok(()) };
+            let built = Command::new("lake").args(["build", "Lib", "dep/DocRoles", "cache"]).current_dir(&proj).output().is_ok_and(|o| o.status.success());
+            if !built {
+                eprintln!("skipping: lake build failed");
+                return Ok(());
+            }
+            let exe = cfg.root_pkg.exes.iter().find(|e| e.name == "cache").context("cache exe")?;
+            assert!(exe.src_dir_refused, "the gate still refuses `srcDir = \"..\"`");
+            // The old seeding reproduces the riemann-hypothesis refusal (and that refusal is kept).
+            let err = format!("{:#}", crate::module_builder::build_module_dag_with_trust(&cfg, &["@grh/Lib".to_string(), "@grh/cache:default".to_string()], false).expect_err("seeding the refused exe"));
+            assert!(err.contains("shadows module prefix `scripts`"), "{err}");
+            let store = TurboStore::open(Some(&proj.join(".store")))?;
+            let builds = || LAKE_REFRESH_BUILDS.with(|c| c.get());
+            let replays = || LAKE_INPUT_REPLAYS.with(|c| c.get());
+            let check = || recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("src/Lib/C.lean"), false, true, false, true);
+            fs::write(dep.join("Data/x.txt"), "two")?;
+            assert!(lake_inputs_changed_since_manifest(&proj));
+            let (b0, r0) = (builds(), replays());
+            check()?;
+            assert_eq!((builds(), replays()), (b0 + 1, r0 + 1), "the cone (Dep, Lib.A, Lib.C) is refreshed and replayed once");
+            assert!(lake_inputs_changed_since_manifest(&proj), "Lib.D is deferred: the workspace digest stays unrecorded");
+            assert!(lake_inputs_cone_record_path(&proj).is_file());
+            // Warm, nothing changed: no Lake build and no replay.
+            check()?;
+            assert_eq!((builds(), replays()), (b0 + 1, r0 + 1), "a repeated check under the same inputs reuses the refreshed cone");
+            // A changed input refreshes again.
+            fs::write(dep.join("Data/x.txt"), "three")?;
+            check()?;
+            assert_eq!((builds(), replays()), (b0 + 2, r0 + 2), "a changed input invalidates the cone record");
+            check()?;
+            assert_eq!((builds(), replays()), (b0 + 2, r0 + 2));
+            // Without the deferred `Lib.D`, a toolchain-only refused exe lets the workspace digest be
+            // recorded; once its file imports an input-bearing module it is deferred instead.
+            fs::remove_file(proj.join("src/Lib/D.lean"))?;
+            fs::write(dep.join("Data/x.txt"), "five")?;
+            check()?;
+            assert!(!lake_inputs_changed_since_manifest(&proj), "nothing deferred: digest recorded");
+            fs::write(proj.join("scripts/Cache.lean"), "import Lib.A\ndef main : IO Unit := pure ()\n")?;
+            fs::write(dep.join("Data/x.txt"), "six")?;
+            check()?;
+            assert!(lake_inputs_changed_since_manifest(&proj), "the refused exe may see the inputs: never recorded over it");
+            fs::write(proj.join("scripts/Cache.lean"), "import Init.System.IO\ndef main : IO Unit := pure ()\n")?;
+            fs::write(proj.join("src/Lib/D.lean"), "import Dep.Inputs\ndef dd : Nat := Dep.d\n")?;
+            // A changed cone module (its source, then its `.olean`) refreshes again.
+            fs::write(proj.join("src/Lib/A.lean"), "import Dep.Inputs\ndef a : Nat := Dep.d + 0\n")?;
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let cone: Vec<String> = ["Dep.Inputs", "Lib.A", "Lib.C"].iter().map(|s| s.to_string()).collect();
+            assert!(!lake_inputs_cone_already_refreshed(&proj, &cfg, &cone), "a changed source is not reused");
+            fs::write(proj.join("src/Lib/A.lean"), "import Dep.Inputs\ndef a : Nat := Dep.d\n")?;
+            let dep_olean = dep.join(".lake/build/lib/lean/Dep/Inputs.olean");
+            let mut bytes = fs::read(&dep_olean)?;
+            bytes.push(0);
+            fs::write(&dep_olean, bytes)?;
+            assert!(!lake_inputs_cone_already_refreshed(&proj, &cfg, &cone), "a changed .olean is not reused");
+            assert!(!lake_inputs_cone_already_refreshed(&proj, &cfg, &["Lib.Unknown".to_string()]), "an unrecorded module is not reused");
+            // A refused-target file that imports an input-bearing module is deferred.
+            let dag = crate::module_builder::build_module_dag_with_trust(&cfg, &["@grh/Lib".to_string()], false)?;
+            let closure: std::collections::BTreeSet<String> = ["Lib.A".to_string()].into();
+            let f = proj.join("scripts/Cache.lean");
+            for (src, stale) in [
+                ("import Init.System.IO\ndef main : IO Unit := pure ()\n", false),
+                ("import Lib.D\ndef main : IO Unit := pure ()\n", false),
+                ("import Lib.A\ndef main : IO Unit := pure ()\n", true),
+                ("import Nowhere.Unknown\ndef main : IO Unit := pure ()\n", true),
+                ("def s : String := include_str \"x\"\n", true),
+            ] {
+                fs::write(&f, src)?;
+                let got = refused_target_files_seeing_lake_inputs(&cfg, &dag, &closure, &[(f.clone(), "scripts.Cache".to_string())]);
+                assert_eq!(!got.is_empty(), stale, "{src}");
+            }
+            Ok(())
+        })();
+        crate::phase_timing::set_check_activity("");
+        let _ = fs::remove_dir_all(&proj);
+        res
+    }
+
     /// #797: `--disallow-statement-changes` refuses a statement change against `HEAD` before any
     /// Lean or Lake run, and lets a proof-only edit through.
     #[test]

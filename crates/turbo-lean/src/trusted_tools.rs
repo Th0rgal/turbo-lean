@@ -1745,7 +1745,8 @@ fn warn_git_unavailable_once(project: &Path, reason: &str) {
     let message = format!(
         "turbo-lean: WARNING: trusted Git unavailable for {}: {reason}. Failing closed: \
          edit-locality is disabled and every edited file re-checks its dependents with Lake. \
-         Install Git >= 2.46 outside all checkouts or set TURBO_LEAN_GIT=/abs/path/to/git.",
+         Install Git >= 2.39 outside all checkouts (2.39-2.45 reads Lake's partial clones through \
+         a no-lazy-fetch shadow repository) or set TURBO_LEAN_GIT=/abs/path/to/git.",
         project.display()
     );
     *warned = Some(message.clone());
@@ -1768,7 +1769,8 @@ fn git_unavailable_fallback_warns_loudly_once() -> Result<()> {
         .expect("fail-closed trusted-Git fallback must emit a loud one-time warning");
     assert!(first.contains("WARNING"), "{first}");
     assert!(first.contains("edit-locality is disabled"), "{first}");
-    assert!(first.contains("Git >= 2.46"), "{first}");
+    // EXP-B05 receipt: Git 2.39-2.45 works through the shadow repository; the hint must not say 2.46.
+    assert!(first.contains("Git >= 2.39") && first.contains("shadow repository") && !first.contains("Git >= 2.46"), "{first}");
     assert!(first.contains("TURBO_LEAN_GIT"), "{first}");
     assert!(first.contains("/tmp/turbo-p8-proj"), "{first}");
     assert!(first.contains("git 2.43.0 < 2.46"), "{first}");
