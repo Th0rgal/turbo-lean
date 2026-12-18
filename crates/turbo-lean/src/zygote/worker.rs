@@ -6066,8 +6066,8 @@ mod worker_embed_tests {
                 if i > 0 && ident(b[i - 1]) {
                     return false;
                 }
-                let before = masked[..i].trim_end();
-                if before.ends_with("fn") && before[..before.len() - 2].ends_with(|c: char| !c.is_alphanumeric() && c != '_') {
+                let before = masked[..i].strip_suffix("r#").unwrap_or(&masked[..i]).trim_end();
+                if before.strip_suffix("fn").is_some_and(|prefix| !prefix.ends_with(|c: char| c.is_alphanumeric() || c == '_')) {
                     return false;
                 }
                 let mut j = i + name.len();
@@ -6206,12 +6206,13 @@ mod worker_embed_tests {
             assert_eq!(check(vec![f("a.rs", hashed_a), f("z.rs", &text)]).len(), 1, "{call:?}");
         }
         // Not calls: comments, strings, char-adjacent text, a definition, a longer identifier.
-        let not_calls = "fn quiet() {\n    // store.install_authority_rows(&[], &[])\n    /* install_authority_rows( */\n    let _ = \"install_authority_rows(\";\n    let _ = r#\"install_authority_rows(\"#;\n    install_authority_rows_count(1);\n}\nfn install_authority_rows(rows: &[R]) {}\n";
+        let not_calls = "fn r#install_authority_rows() {}\nfn quiet() {\n    // store.install_authority_rows(&[], &[])\n    /* install_authority_rows( */\n    let _ = \"install_authority_rows(\";\n    let _ = r#\"install_authority_rows(\"#;\n    install_authority_rows_count(1);\n}\nfn install_authority_rows(rows: &[R]) {}\n";
         assert!(check(vec![f("a.rs", hashed_a), f("z.rs", not_calls)]).is_empty());
         // Function references (no call), from Director `753b48c`: a path value, a method value
         // passed on, and a block comment between the name and `(`.
         for use_ in [
             "let write = Store::install_authority_rows;",
+            "let write = Store::r#install_authority_rows;",
             "rows.chunks(9).try_for_each(|c| apply(c, Store::install_authority_rows))?;",
             "s.install_authority_rows /* gap */ (&[], &[])?;",
         ] {
