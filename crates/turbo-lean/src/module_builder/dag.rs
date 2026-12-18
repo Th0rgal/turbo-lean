@@ -8866,7 +8866,10 @@ impl SourceImports {
     /// when `lakefile_lean_import_namespaces` can enumerate them, only an import inside them (or a
     /// prebuilt `.olean` at an imported path under the package's default build tree, which Lake
     /// puts on `LEAN_PATH`) is a hit: verso's `Verso/Parser/Lean.lean` is `Verso.Parser.Lean`,
-    /// never `Lean`. Otherwise every path suffix counts (`may_name_module_under`).
+    /// never `Lean`. Otherwise every path suffix counts (`may_name_module_under`). A source whose
+    /// header does not parse leaves only import head pieces, which an exact head compare cannot
+    /// cover (no prebuilt probe, and a `«Verso-Doc»` import splits into pieces no claim head
+    /// equals), so any such head also falls back to the package's own tree.
     pub(super) fn may_import_package(&self, dir: &Path, config_file: Option<&str>) -> bool {
         if !self.read_all { return true; }
         let claims = package_config_path(dir, config_file).ok().flatten()
@@ -8880,7 +8883,12 @@ impl SourceImports {
             Ok(_) => true,
             Err(e) => e.kind() != std::io::ErrorKind::NotFound,
         };
-        self.rels.iter().any(|r| claimed(r) || prebuilt(r)) || self.heads.iter().any(|h| claims.iter().any(|c| c.head() == Some(h.as_str())))
+        self.rels.iter().any(|r| claimed(r) || prebuilt(r))
+            || self.heads.iter().any(|h| claims.iter().any(|c| c.head() == Some(h.as_str())))
+            // Heads come from headers that did not parse, so the exact compare above misses a
+            // prebuilt `.olean` the import names and a guillemet name split into pieces: let
+            // the package's own tree decide, as it does when claims cannot be enumerated.
+            || (!self.heads.is_empty() && self.may_name_module_under(dir))
     }
 }
 
@@ -16074,6 +16082,37 @@ mod tests {
         let si = SourceImports::of_packages([dir.as_path()]);
         assert!(si.read_all, "a dangling symlink is an absence, not an unreadable source");
         assert!(!si.may_import_package(&dir.join("nonexistent-dep"), None), "complete imports stay usable");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// B02-07: a source whose header does not parse leaves only import heads; an exact head
+    /// compare against the claims misses a prebuilt `.olean` under the dependency's build tree
+    /// and a guillemet name split into pieces, so heads fall back to the package's own tree.
+    #[test]
+    fn unparseable_header_heads_fall_back_to_the_package_tree() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tl-srcimp-heads-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        let (src, dep) = (dir.join("src"), dir.join("dep"));
+        fs::create_dir_all(&src)?;
+        fs::create_dir_all(&dep)?;
+        // `import all ...` does not parse as a header: only head pieces remain.
+        fs::write(src.join("A.lean"), "import all Foo.Bar\n")?;
+        fs::write(dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage dep\nlean_lib «Dep-Extra»\n")?;
+        let si = SourceImports::of_packages([src.as_path()]);
+        assert!(si.rels.is_empty() && !si.heads.is_empty(), "the header must not parse");
+        assert!(!si.may_import_package(&dep, None), "no claim, no source, no prebuilt: not imported");
+        // A prebuilt `.olean` at a path the heads name sits on `LEAN_PATH` and counts.
+        fs::create_dir_all(dep.join(".lake/build/lib/lean/Foo"))?;
+        fs::write(dep.join(".lake/build/lib/lean/Foo/Bar.olean"), b"")?;
+        assert!(si.may_import_package(&dep, None), "a prebuilt module the heads name counts");
+        fs::remove_file(dep.join(".lake/build/lib/lean/Foo/Bar.olean"))?;
+        // A guillemet import's pieces equal no claim head, but the package's own sources can
+        // meet them piece by piece.
+        fs::write(src.join("B.lean"), "import all «Dep-Extra».X\n")?;
+        fs::create_dir_all(dep.join("Dep-Extra"))?;
+        fs::write(dep.join("Dep-Extra/X.lean"), "def x := 1\n")?;
+        let si2 = SourceImports::of_packages([src.as_path()]);
+        assert!(si2.may_import_package(&dep, None), "a piece-named source under the package counts");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
