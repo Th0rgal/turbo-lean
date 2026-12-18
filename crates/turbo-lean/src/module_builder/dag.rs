@@ -3252,14 +3252,6 @@ pub(super) fn parse_toml_globs(val: &str) -> Result<Vec<GlobSpec>> {
     }
     Ok(out)
 }
-/// A lakefile or manifest directory field, which must stay relative to its package: an absolute
-/// path or `..` would point builds (and their writes) outside it.
-///
-/// This is a containment rule, not Lake parity. Lake accepts `srcDir = "../sibling"` and builds
-/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.36.0
-/// applied the expanding package's and library's `leanOptions`, not the sibling's, and wrote the
-/// artifacts under the expanding package. A dependency checked out below the package directory
-/// (`.lake/packages/<dep>`) needs no `..` and passes this check.
 /// `lake_rel_path`'s containment refusal (a `\`, a `..`, an absolute or prefixed path): the one
 /// error class `target_src_dir` may record as `src_dir_refused` instead of propagating. A typed
 /// error keeps that discrimination off the message text.
@@ -3274,12 +3266,31 @@ impl std::fmt::Display for LakePathRefusal {
     }
 }
 impl std::error::Error for LakePathRefusal {}
+/// Whether `raw` escapes its package directory: a `\`, a `..`, an absolute or prefixed path.
+/// The one containment predicate, side-effect-free, shared by [`lake_rel_path`] (whose refusal
+/// arm runs the static-gate call and returns the typed error) and [`set_checked_lib_name`]
+/// (which tolerates such a `libName`: Lake accepts it, and `lib_name = None` already fails the
+/// link side closed). Sharing the predicate instead of probing `lake_rel_path` keeps a
+/// tolerated value from registering as a gate refusal, and keeps the two readings of
+/// containment from drifting apart.
+pub(super) fn lake_rel_path_refused(raw: &str) -> bool {
+    raw.contains('\\')
+        || Path::new(raw).components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+}
+/// A lakefile or manifest directory field, which must stay relative to its package: an absolute
+/// path or `..` would point builds (and their writes) outside it.
+///
+/// This is a containment rule, not Lake parity. Lake accepts `srcDir = "../sibling"` and builds
+/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.36.0
+/// applied the expanding package's and library's `leanOptions`, not the sibling's, and wrote the
+/// artifacts under the expanding package. A dependency checked out below the package directory
+/// (`.lake/packages/<dep>`) needs no `..` and passes this check.
 pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
-    let p = PathBuf::from(raw);
-    if raw.contains('\\') || p.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+    if lake_rel_path_refused(raw) {
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
         return Err(anyhow::Error::new(LakePathRefusal { field: field.to_string(), raw: raw.to_string() }));
     }
+    let p = PathBuf::from(raw);
     // Empty and dot buildDir both mean the package root. Git needs a nonempty pathspec.
     if field == "buildDir" && (raw.is_empty() || p == Path::new(".")) {
         return Ok(PathBuf::from("."));
@@ -3294,8 +3305,12 @@ pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
 /// closed when it is a default target, and so does building any module it resolves. Dependencies
 /// (and non-root resolves of a root directory) keep failing closed at once. Only the containment
 /// refusal (`LakePathRefusal`) is recordable: Lake loads such a lakefile and only the confined
-/// build refuses the directory. A parse or type error (`srcDir = 42`, a non-literal expression)
-/// is a lakefile Lake refuses to load at all, so it keeps failing the parse.
+/// build refuses the directory. A `srcDir` naming a column-0 `def`/`abbrev` of a plain lakefile
+/// resolves through the bindings (`parse_lean_path_literal_with_bindings`) the way Lake
+/// evaluates it, so it never reaches this tolerance. What still fails the parse is what the
+/// static reader cannot take: a TOML type error (`srcDir = 42`), an unbound name (a lakefile
+/// Lake itself refuses to load), or an expression the reader cannot evaluate (which Lake may
+/// load; that residue stays fail-closed at the parse).
 pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<String>, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<Option<PathBuf>> {
     match r {
         Err(e) if is_root_pkg && e.is::<LakePathRefusal>() => {
@@ -3312,12 +3327,11 @@ pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<String>, is_r
 /// library's modules still resolve. The pre-existing single-stem gate (upstream #869's) keeps
 /// its hard error for the ROOT package through `unsupported_lake_field`, which records it on a
 /// dependency instead: one dependency's `libName` must not fail the whole workspace resolve.
-/// Both checks are side-effect-free. Probing `lake_rel_path` would run the static-gate call on
-/// its refusal arm, so a value this setter tolerates would register as a gate refusal.
+/// Both checks are side-effect-free: the containment reading is [`lake_rel_path_refused`], the
+/// same predicate `lake_rel_path` gates on, taken without the static-gate call its refusal arm
+/// runs, so a value this setter tolerates never registers as a gate refusal.
 pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &str, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<()> {
-    let rel_refused = raw.contains('\\')
-        || Path::new(raw).components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir));
-    if raw.is_empty() || rel_refused {
+    if raw.is_empty() || lake_rel_path_refused(raw) {
         lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{expr}`) for native precompilation in {}", loc()));
         lib.lib_name = None;
         return Ok(());
@@ -6586,7 +6600,10 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, role:
                         let declared_targets = if !is_root_pkg && key == "needs" { dep_declared_target_names(&pkg) } else { Vec::new() };
                         let lib = &mut pkg.libs[lib_idx];
                         match key {
-                            "srcDir" => { lib.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut lib.unsupported, is_root_pkg, &location)?; lib.src_dir_refused = lib.src_dir.is_none(); }
+                            // A plain lakefile's own `def`/`abbrev` bindings resolve a
+                            // `srcDir := name` the way Lake evaluates it; a non-plain one
+                            // resolves nothing (the `leanOptions` policy).
+                            "srcDir" => { let b = (!lean_option_bindings.scoped).then_some((&lean_option_bindings, line_no)); lib.src_dir = target_src_dir(parse_lean_path_literal_with_bindings(key, &val_accum, b), &mut lib.unsupported, is_root_pkg, &location)?; lib.src_dir_refused = lib.src_dir.is_none(); }
                             "roots" => {
                                 lib.roots = parse_lean_ident_array_expr(&val_accum)?;
                                 if lib.roots.is_empty() { empty_roots.insert(lib_idx); }
@@ -6629,7 +6646,9 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, role:
                         let exe = &mut pkg.exes[exe_idx];
                         match key {
                             "exeName" => exe.exe_name = Some(parse_lean_path_literal(key, &val_accum)?.to_string_lossy().replace('\\', "/")),
-                            "srcDir" => { exe.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut exe.unsupported, is_root_pkg, &location)?; exe.src_dir_refused = exe.src_dir.is_none(); }
+                            // Bindings as on the library arm: a bound `srcDir := name`
+                            // resolves like Lake; a non-plain lakefile resolves nothing.
+                            "srcDir" => { let b = (!lean_option_bindings.scoped).then_some((&lean_option_bindings, line_no)); exe.src_dir = target_src_dir(parse_lean_path_literal_with_bindings(key, &val_accum, b), &mut exe.unsupported, is_root_pkg, &location)?; exe.src_dir_refused = exe.src_dir.is_none(); }
                             "root" => exe.root = lake_name_literal(&val_accum, "root")?,
                             "supportInterpreter" => exe.support_interpreter = parse_toml_bool(&val_accum)?,
                             "platformIndependent" => exe.platform_independent = parse_lean_option_bool(&val_accum, &location)?,
@@ -9918,18 +9937,28 @@ fn exe_lake_target_base(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
     format!("@{}/{}", pkg_target_base_name(pkg), exe.name)
 }
 
+/// Whether the reader took `exe`'s configuration like Lake would: `unsupported` is the one
+/// refusal record, so this is the one admission predicate behind [`pkg_exe_lake_build_specs`].
+/// A caller that needs the refused complement partitions on `!exe_has_lake_build_spec(..)`,
+/// which names exactly the executables that iterator drops. A future refusal class belongs in
+/// this predicate, never in a caller's own filter, or a seed list and its deferral complement
+/// drift apart.
+pub(crate) fn exe_has_lake_build_spec(exe: &LeanExeConfig) -> bool {
+    exe.unsupported.is_none()
+}
+
 /// The `(:exe, :default)` Lake build keys of every executable of `pkg` that `filter` admits,
 /// in declaration order, skipping executables whose configuration the reader could not fully
-/// read (`unsupported`, e.g. a duplicate root in a dependency): their keys would have Lake
-/// evaluate what the reader refused. The one spec source for every seed and refresh list, so
-/// no caller hand-rolls the spelling or forgets the filter.
+/// read ([`exe_has_lake_build_spec`]; e.g. a duplicate root in a dependency): their keys would
+/// have Lake evaluate what the reader refused. The one spec source for every seed and refresh
+/// list, so no caller hand-rolls the spelling or forgets the filter.
 pub(crate) fn pkg_exe_lake_build_specs<'a>(
     pkg: &'a PackageConfig,
     filter: impl Fn(&LeanExeConfig) -> bool + 'a,
 ) -> impl Iterator<Item = (String, String)> + 'a {
     pkg.exes
         .iter()
-        .filter(move |e| e.unsupported.is_none() && filter(e))
+        .filter(move |e| exe_has_lake_build_spec(e) && filter(e))
         .map(move |e| (exe_lake_build_spec(pkg, e), exe_lake_default_spec(pkg, e)))
 }
 
@@ -11381,7 +11410,18 @@ pub(crate) fn resolve_requested_exe_link_targets(
                     }
                 }
             } else {
+                // No `defaultTargets` means every target is selected (`finalize_package_config`
+                // reads an empty list the same way), so this request covers every executable:
+                // one the reader refused errors exactly like a named default target above,
+                // never a silent drop that would report success without the binary.
                 for exe in &pkg.exes {
+                    if let Some(why) = &exe.unsupported {
+                        anyhow::bail!(
+                            "cannot build `{}` (selected by `{}`, which declares no default targets): {why}",
+                            exe.name,
+                            pkg_target_base_name(pkg)
+                        );
+                    }
                     push(pkg, exe);
                 }
             }
