@@ -17105,7 +17105,11 @@ mod tests {
     /// `srcDir` values Lake refuses to LOAD (a TOML type error, an UNBOUND name) fail the
     /// parse; a name bound by the lakefile's own column-0 `def`/`abbrev` resolves to the value
     /// Lake evaluates; only the containment refusal records as `src_dir_refused`, since Lake
-    /// loads those lakefiles and only the confined build refuses the directory.
+    /// loads those lakefiles and only the confined build refuses the directory. The record is a
+    /// root-package tolerance for UNSELECTED targets: a refused target that is selected by
+    /// default fails `finalize_package_config` closed instead (the
+    /// `src_dir_refusal_fails_closed_only_for_selected_root_targets` subject), and a package
+    /// that declares no `defaultTargets` reads every root target as selected.
     #[test]
     fn src_dir_type_errors_fail_the_parse_and_containment_still_records() -> Result<()> {
         let dir = prescan_fixture()?;
@@ -17114,7 +17118,8 @@ mod tests {
         fs::write(&toml, "name = \"demo\"\n[[lean_lib]]\nname = \"Foo\"\nsrcDir = 42\n")?;
         assert!(parse_lakefile_toml(&dir.0, &toml, true).is_err(), "`srcDir = 42` must fail the root parse");
         // Containment control: Lake loads this lakefile; the confined build is what refuses it.
-        fs::write(&toml, "name = \"demo\"\n[[lean_lib]]\nname = \"Foo\"\nsrcDir = \"../x\"\n[[lean_exe]]\nname = \"tool\"\nsrcDir = \"../t\"\n")?;
+        // `Keep` is the declared default target, so the refused targets are unselected and record.
+        fs::write(&toml, "name = \"demo\"\ndefaultTargets = [\"Keep\"]\n[[lean_lib]]\nname = \"Keep\"\n[[lean_lib]]\nname = \"Foo\"\nsrcDir = \"../x\"\n[[lean_exe]]\nname = \"tool\"\nsrcDir = \"../t\"\n")?;
         let pkg = parse_lakefile_toml(&dir.0, &toml, true)?;
         let foo = pkg.libs.iter().find(|l| l.name == "Foo").unwrap();
         assert!(foo.src_dir_refused && foo.src_dir.is_none());
@@ -17126,6 +17131,11 @@ mod tests {
         let tool = pkg.exes.iter().find(|e| e.name == "tool").unwrap();
         assert!(tool.src_dir_refused && tool.src_dir.is_none());
         assert_eq!(tool.refused_src_dir.as_deref(), Some(Path::new("../t")), "{:?}", tool.refused_src_dir);
+        // With no `defaultTargets`, every root target reads as selected, and the same refusal
+        // fails the parse closed at `finalize_package_config` (the TOML arm of that gate).
+        fs::write(&toml, "name = \"demo\"\n[[lean_lib]]\nname = \"Foo\"\nsrcDir = \"../x\"\n")?;
+        let err = parse_lakefile_toml(&dir.0, &toml, true).unwrap_err().to_string();
+        assert!(err.contains("(a default target)"), "{err}");
         let lf = dir.0.join("lakefile.lean");
         fs::write(&lf, "import Lake\nopen Lake DSL\npackage demo\nlean_lib Foo where\n  srcDir := myDir\n")?;
         assert!(parse_lakefile_lean(&dir.0, &lf, true).is_err(), "an UNBOUND `srcDir` name must fail the root parse: Lake refuses to load that lakefile");
@@ -17449,10 +17459,12 @@ mod tests {
         Ok(())
     }
 
-    /// A glob library whose every expanded module is excluded while its submodule directory is
-    /// not: the per-module read and `lib_sources_all_excluded` disagree, and the seed list must
-    /// be empty (the exclude's intent), never `None`, which would seed the whole library and
-    /// re-add exactly what the exclude removed.
+    /// A glob library whose every expanded module is excluded must seed EMPTY (the exclude's
+    /// intent), never `None`, which would seed the whole library and re-add exactly what the
+    /// exclude removed. `lib_sources_all_excluded` may read the same fixture either way: its
+    /// submodule-directory arm walks the directory's real `.lean` files when it has any, and
+    /// falls back to the exclude-pattern probes once it is empty, so the per-module seed list
+    /// is what carries the exclude's intent wherever the two reads disagree.
     #[test]
     fn all_excluded_glob_lib_seeds_empty_not_the_whole_library() -> Result<()> {
         // Serialized and Drop-restored like the sibling exclude-env tests: the lock keeps a
@@ -17478,10 +17490,19 @@ mod tests {
         let mut pkg = mk_test_pkg(dir.clone());
         pkg.libs.push(mk_test_lib("Globbed", Some("src"), &[], vec![GlobSpec::AndSubmodules("Audit".into())]));
         std::env::set_var(crate::splitter::EXCLUDE_ENV, "src/Audit.lean,src/Audit/Sub.lean");
+        // Every real `.lean` under `src/Audit` is excluded, so the directory walk and the
+        // per-module read agree; the seeds are empty, not `None`.
+        assert_eq!(lib_kept_module_seeds(&pkg, &pkg.libs[0], "app"), Some(Vec::new()), "every expanded module is excluded");
+        assert!(lib_sources_all_excluded(&pkg, &pkg.libs[0]), "the walk counts every real `.lean` as excluded");
+        // With the submodule directory EMPTY the walk falls back to the pattern probes, which
+        // the file-exact exclude entries do not cover: the whole-library read now DISAGREES
+        // with the per-module read, and the seed list staying empty (never `None`) is what
+        // keeps the exclude's intent.
+        fs::remove_file(dir.join("src/Audit/Sub.lean"))?;
         let seeds = lib_kept_module_seeds(&pkg, &pkg.libs[0], "app");
         let whole = lib_sources_all_excluded(&pkg, &pkg.libs[0]);
-        assert_eq!(seeds, Some(Vec::new()), "every expanded module is excluded");
-        assert!(!whole, "the whole-library predicate disagrees here (the directory is not excluded)");
+        assert_eq!(seeds, Some(Vec::new()), "the root module alone is still excluded");
+        assert!(!whole, "the directory probes are not excluded, so the whole-library predicate disagrees here");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
