@@ -1551,12 +1551,20 @@ pub(super) fn plan_memory_weighted_replay_slices(
     batches: Vec<Vec<String>>,
     budget_mb: u64,
 ) -> (Vec<Vec<String>>, Vec<u64>) {
+    plan_replay_slices_with(batches, budget_mb, replay_module_cost_lookup(cfg, lean_path_env))
+}
+
+/// [`ModuleCost`] of a module along `lean_path_env` (then the toolchain).
+pub(super) fn replay_module_cost_lookup<'a>(
+    cfg: &'a crate::module_builder::ProjectConfig,
+    lean_path_env: &str,
+) -> impl Fn(&str) -> ModuleCost + 'a {
     let mut dirs: Vec<PathBuf> = std::env::split_paths(lean_path_env).collect();
     if !cfg.toolchain_lib_lean.as_os_str().is_empty() && !dirs.contains(&cfg.toolchain_lib_lean) {
         dirs.push(cfg.toolchain_lib_lean.clone());
     }
     let tc_gh = (!cfg.lean_githash.is_empty()).then_some(cfg.lean_githash.as_str());
-    plan_replay_slices_with(batches, budget_mb, |m| {
+    move |m: &str| {
         let Some(p) = crate::module_builder::resolve_olean_along_search_dirs(&dirs, m) else {
             return ModuleCost::Unknown;
         };
@@ -1574,7 +1582,7 @@ pub(super) fn plan_memory_weighted_replay_slices(
             }
             _ => ModuleCost::Unknown,
         }
-    })
+    }
 }
 
 /// Estimate input for one module of a replay slice's import closure.
@@ -1649,6 +1657,9 @@ pub(super) struct MemoryAdmission {
     budget_mb: u64,
     in_use_mb: std::sync::Mutex<u64>,
     cv: std::sync::Condvar,
+    /// Held outside any slot (the replay spine server, H-C4c): counts against the budget but does
+    /// not keep an over-budget slice from running alone.
+    reserved_mb: std::sync::atomic::AtomicU64,
 }
 
 pub(super) struct AdmissionSlot<'a> {
@@ -1667,7 +1678,18 @@ impl Drop for AdmissionSlot<'_> {
 
 impl MemoryAdmission {
     pub(super) fn new(budget_mb: u64) -> Self {
-        Self { budget_mb, in_use_mb: std::sync::Mutex::new(0), cv: std::sync::Condvar::new() }
+        Self {
+            budget_mb,
+            in_use_mb: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+            reserved_mb: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn set_reserved(&self, mb: u64) {
+        let _g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        self.reserved_mb.store(mb, std::sync::atomic::Ordering::SeqCst);
+        self.cv.notify_all();
     }
 
     /// Wait for room for `est_mb`; `None` once `cancelled()` (another slice failed).
@@ -1679,7 +1701,8 @@ impl MemoryAdmission {
             if cancelled() {
                 return None;
             }
-            if self.budget_mb == 0 || *g == 0 || g.saturating_add(est) <= self.budget_mb {
+            let reserved = self.reserved_mb.load(std::sync::atomic::Ordering::SeqCst);
+            if self.budget_mb == 0 || *g == 0 || g.saturating_add(est).saturating_add(reserved) <= self.budget_mb {
                 break;
             }
             g = self
@@ -1955,16 +1978,58 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             .map(super::rlimit_mb_for_worker_share)
             .or(mem_budget_mb)
     };
-    let admission = MemoryAdmission::new(mem_budget_mb.map_or(0, replay_anon_budget_mb));
+    // EXP-C04 H-C4c (opt-in, trusted only): slices whose closure lies in one shared spine replay in
+    // CoW forks of a spine server; everything else (and any spine non-pass) uses the classic child.
+    let spine = match mem_budget_mb {
+        Some(budget_mb) if !is_untrusted && super::spine::replay_spine_enabled() => {
+            super::spine::SpineRouting::start(
+                store_root,
+                cfg,
+                lean_path_env,
+                &batches,
+                budget_mb,
+                pinned_dir_raw_fd,
+                std::time::Duration::from_millis(super::audit_timeout_ms(false))
+                    .max(std::time::Duration::from_secs(600)),
+                replay_module_cost_lookup(cfg, lean_path_env),
+            )
+        }
+        _ => None,
+    };
+    let routes = |i: usize| spine.as_ref().is_some_and(|sp| sp.routes(i));
+    let parallelism = spine.as_ref().map_or(parallelism, |sp| parallelism.max(sp.jobs));
+    let anon_budget_mb = mem_budget_mb.map_or(0, replay_anon_budget_mb);
+    // While the spine is resident the children share its pages instead of each mapping their own
+    // closure, so they may use `TURBO_LEAN_REPLAY_SPINE_ANON_PCT`% (default 75) of the budget,
+    // minus the spine; afterwards the classic share applies again.
+    let spine_anon_mb = match (&spine, mem_budget_mb) {
+        (Some(_), Some(b)) => (b.saturating_mul(
+            std::env::var("TURBO_LEAN_REPLAY_SPINE_ANON_PCT")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|p| (1..=100).contains(p))
+                .unwrap_or(75),
+        ) / 100)
+            .max(anon_budget_mb),
+        _ => anon_budget_mb,
+    };
+    let admission = MemoryAdmission::new(spine_anon_mb);
+    if let Some(sp) = &spine {
+        admission.set_reserved(sp.spine_est_mb);
+    }
+    let slot_est_mb = |i: usize| match &spine {
+        Some(sp) if sp.routes(i) => sp.fork_est_mb[i],
+        _ => slice_est_mb[i],
+    };
     let mut order: Vec<usize> = (0..batches.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(slice_est_mb[i]));
+    order.sort_by_key(|&i| (!routes(i), std::cmp::Reverse(slice_est_mb[i])));
     if let Some(b) = mem_budget_mb {
         let top: Vec<String> = order.iter().take(3).map(|&i| slice_est_mb[i].to_string()).collect();
         eprintln!(
             "[turbo-lean] kernel replay plan: {} slice(s) of {} module(s), budget {b} MiB (children admitted within {} MiB), heaviest estimates [{}] MiB",
             batches.len(),
             mod_names.len(),
-            replay_anon_budget_mb(b),
+            spine_anon_mb,
             top.join(", ")
         );
     }
@@ -2063,9 +2128,42 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         crate::shm_cache::forgive_child_exit_status(&out.status);
         Ok(())
     };
+    // A routed slice passes only on the spine's exact clean verdict; otherwise its fork slot is
+    // traded for a classic one and the classic child decides (and reports) as without the spine.
+    let run_routed = |idx: usize, slot: Option<AdmissionSlot<'_>>, failed: &dyn Fn() -> bool| -> Result<()> {
+        let slice = &batches[idx];
+        let mut slot = slot;
+        if let Some(sp) = spine.as_ref().filter(|sp| sp.routes(idx)) {
+            let timeout = std::time::Duration::from_millis(super::audit_timeout_ms(false))
+                .max(std::time::Duration::from_secs(if slice.len() > 1 { 600 } else { 0 }));
+            let outcome = sp.replay(slice, timeout);
+            if sp.finish_one() {
+                admission.set_reserved(spine_anon_mb.saturating_sub(anon_budget_mb));
+            }
+            match outcome {
+                super::spine::SpineOutcome::Passed => return Ok(()),
+                super::spine::SpineOutcome::Refused(r) => eprintln!(
+                    "[turbo-lean] kernel replay spine refused {slice:?} ({r}); replaying it classically"
+                ),
+                super::spine::SpineOutcome::Failed(e) => eprintln!(
+                    "[turbo-lean] kernel replay spine did not pass {slice:?}; replaying it classically: {e}"
+                ),
+            }
+            if slot.take().is_some() {
+                slot = Some(
+                    admission
+                        .acquire(slice_est_mb[idx], failed)
+                        .ok_or_else(|| anyhow::anyhow!("kernel replay cancelled"))?,
+                );
+            }
+        }
+        let res = run_replay_slice(slice);
+        drop(slot);
+        res
+    };
     if parallelism <= 1 {
-        for batch in &batches {
-            run_replay_slice(batch)?;
+        for (idx, batch) in batches.iter().enumerate() {
+            run_routed(idx, None, &|| false)?;
             if let Some(f) = on_slice_replayed.as_mut() {
                 f(batch)?;
             }
@@ -2084,10 +2182,9 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
     std::thread::scope(|s| {
         for _ in 0..parallelism {
-            let (done_tx, run_replay_slice, batches) =
-                (done_tx.clone(), &run_replay_slice, &batches);
+            let (done_tx, run_routed, slot_est_mb) = (done_tx.clone(), &run_routed, &slot_est_mb);
             let (next_idx, first_err, set_err) = (&next_idx, &first_err, &set_err);
-            let (order, slice_est_mb, admission) = (&order, &slice_est_mb, &admission);
+            let (order, admission) = (&order, &admission);
             s.spawn(move || loop {
                 let failed = || first_err.lock().map(|g| g.is_some()).unwrap_or(true);
                 if failed() {
@@ -2098,10 +2195,10 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     break;
                 }
                 let idx = order[pos];
-                let Some(_slot) = admission.acquire(slice_est_mb[idx], &failed) else {
+                let Some(slot) = admission.acquire(slot_est_mb(idx), &failed) else {
                     break;
                 };
-                if let Err(e) = run_replay_slice(&batches[idx]) {
+                if let Err(e) = run_routed(idx, Some(slot), &failed) {
                     set_err(e);
                     break;
                 }
@@ -4518,6 +4615,29 @@ mod memory_admission_tests {
         let free = MemoryAdmission::new(0);
         let _x = free.acquire(u64::MAX / 2, &never).unwrap();
         let _y = free.acquire(u64::MAX / 2, &never).unwrap();
+    }
+
+    /// The spine server's reservation (H-C4c) counts against the budget but never keeps a slice
+    /// from running alone; lowering it wakes waiting slices.
+    #[test]
+    fn reservation_counts_against_the_budget_but_never_blocks_a_lone_slice() {
+        let adm = MemoryAdmission::new(10_000);
+        let never = || false;
+        adm.set_reserved(7_000);
+        // 9 GB next to a 7 GB reservation exceeds 10 GB, but nothing else runs.
+        let alone = adm.acquire(9_000, &never).unwrap();
+        let started = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _b = adm.acquire(1_000, &never).unwrap();
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+            adm.set_reserved(0);
+        });
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+        drop(alone);
     }
 
     #[test]
