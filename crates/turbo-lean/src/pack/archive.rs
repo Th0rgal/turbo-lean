@@ -13,11 +13,11 @@ use super::deferred::{
     save_cached_portable_manifest_from_pack, stage_deferred_pack_record_locked_with_digest,
 };
 use super::manifest::{
-    blob_hash_prefix, compute_delta_manifest_attestation_digest, compute_pack_attestation_digest,
-    decode_hex_fixed, encode_hex_bytes, get_store_manifest, is_portable_artifact,
-    pack_manifest_has_verified_ed25519, read_pack_header_from_file, read_u64_le_at,
-    replayed_olean_tuple, resolve_pack_import_trust_domain, sign_pack_manifest_ed25519,
-    BaseAttestation, PackManifest, PackedBlob, ReplayedOleanTuple,
+    blob_hash_prefix, check_pack_arch_import, compute_delta_manifest_attestation_digest,
+    compute_pack_attestation_digest, decode_hex_fixed, encode_hex_bytes, get_store_manifest,
+    is_portable_artifact, pack_manifest_has_verified_ed25519, read_pack_header_from_file,
+    read_u64_le_at, replayed_olean_tuple, resolve_pack_import_trust_domain,
+    sign_pack_manifest_ed25519, BaseAttestation, PackManifest, PackedBlob, ReplayedOleanTuple,
 };
 
 #[cfg(test)]
@@ -300,7 +300,11 @@ fn verify_cached_pack_stream_integrity(
 
 /// Recover bytes only. Pack metadata never grants trust or overrides the requested digest.
 pub(crate) fn recover_packed_blob(store: &TurboStore, hash: &str) -> Option<Vec<u8>> {
-    // TLPK v3 stores its bodies in the shared CAS.
+    // TLPK v3 stores its bodies in the shared CAS; external read-only roots (`TURBO_LEAN_RO_CAS_DIR`)
+    // also supply raw verified uncompressed blobs without inserting symlinks into the internal store.
+    if let Ok(Some((_, raw))) = crate::db::try_open_verified_ro_cas_blob(hash, None) {
+        return Some(raw);
+    }
     for base in [shared_cas_blobs_dir_for_store(&store.root), shared_cas_blobs_dir()] {
         let path = base.join(hash.get(..2)?).join(hash);
         if let Some(raw) = crate::db::read_cas_blob_verified(&path, hash, None) {
@@ -1808,12 +1812,46 @@ pub fn import_pack_with_policy(
     )
 }
 
+/// Import a locally assembled `TLPK` v2 archive produced by `/v1/cas` `cas_pull` after
+/// `/v1/cas` manifest & BLAKE3 verification. Enforces `replayed_oleans.is_empty()` so replay
+/// authority can only be granted through verified Ed25519 `/authority/{tree12}.auth` bundles.
+pub(crate) fn import_cas_manifest_pack_for_domain(
+    store: &mut TurboStore,
+    input_path: &Path,
+    verified_domain: &'static str,
+) -> Result<(usize, usize)> {
+    anyhow::ensure!(
+        matches!(verified_domain, "trusted" | "untrusted"),
+        "Unsupported CAS manifest domain `{verified_domain}`"
+    );
+    let input_bytes = fs::read(input_path)?;
+    import_pack_bytes_inner(store, &input_bytes, None, None, false, Some(verified_domain))
+}
+
 pub fn import_pack_bytes_with_policy(
     store: &mut TurboStore,
     input_bytes: &[u8],
     requested_domain: Option<&str>,
     trusted_pubkey: Option<&str>,
     allow_unattested_trusted: bool,
+) -> Result<(usize, usize)> {
+    import_pack_bytes_inner(
+        store,
+        input_bytes,
+        requested_domain,
+        trusted_pubkey,
+        allow_unattested_trusted,
+        None,
+    )
+}
+
+fn import_pack_bytes_inner(
+    store: &mut TurboStore,
+    input_bytes: &[u8],
+    requested_domain: Option<&str>,
+    trusted_pubkey: Option<&str>,
+    allow_unattested_trusted: bool,
+    preverified_cas_domain: Option<&'static str>,
 ) -> Result<(usize, usize)> {
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
     let is_uncompressed = input_bytes.starts_with(b"TLPK\x00\x00\x00\x02")
@@ -1863,12 +1901,22 @@ pub fn import_pack_bytes_with_policy(
         };
 
     let raw_pack_digest = blake3::hash(input_bytes).to_hex().to_string();
-    let td = resolve_pack_import_trust_domain(
-        &manifest,
-        requested_domain,
-        trusted_pubkey,
-        allow_unattested_trusted,
-    )?;
+    let td = match preverified_cas_domain {
+        Some(dom) => {
+            check_pack_arch_import(&manifest, std::env::consts::ARCH)?;
+            anyhow::ensure!(
+                manifest.replayed_oleans.is_empty(),
+                "CAS manifest pack must not embed unattested `replayed_oleans`"
+            );
+            dom
+        }
+        None => resolve_pack_import_trust_domain(
+            &manifest,
+            requested_domain,
+            trusted_pubkey,
+            allow_unattested_trusted,
+        )?,
+    };
     verify_delta_base_attestation(store, &manifest, td)?;
     let attestation_digest = encode_hex_bytes(&compute_pack_attestation_digest(&manifest));
 
