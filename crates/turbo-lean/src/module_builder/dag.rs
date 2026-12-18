@@ -270,6 +270,12 @@ pub struct PackageConfig {
     pub native_unsupported: Option<String>,
     #[serde(default)]
     pub link_unsupported: Option<String>,
+    /// H-B10: why this dependency's Lake recipes were not materialized (Lake may not load the
+    /// workspace and nothing the root imports reaches the package). One plan for every consumer:
+    /// artifact validation and input digests skip its recipes, and any module DAG that reaches
+    /// one of its modules (an import or an explicitly requested target) is refused.
+    #[serde(default)]
+    pub recipes_deferred: Option<String>,
 }
 /// Resolved workspace configuration combining root package, `lean-toolchain`, `lake-manifest.json`,
 /// and dependency packages.
@@ -3520,7 +3526,7 @@ pub(super) fn parse_lakefile_toml_inner(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "lean-pkg".to_string());
-    let mut pkg = PackageConfig {
+    let mut pkg = PackageConfig { recipes_deferred: None,
         base_name: default_pkg_name.clone(),
         name: default_pkg_name,
         pkg_root: pkg_root.to_path_buf(),
@@ -5909,7 +5915,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         unsupported_lake_field(&mut pkg_unsupported, is_root_pkg, if is_root_pkg { hits.join(";\n  ") } else { first.clone() })?;
     }
     let default_pkg_name = pkg_root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lean-pkg".to_string());
-    let mut pkg = PackageConfig {
+    let mut pkg = PackageConfig { recipes_deferred: None,
         base_name: default_pkg_name.clone(), name: default_pkg_name, pkg_root: pkg_root.to_path_buf(), config_file_kind: "lean".to_string(),
         src_dir: PathBuf::new(), build_dir: PathBuf::from(".lake/build"), bin_dir: PathBuf::from("bin"), lean_lib_dir: PathBuf::from("lib/lean"),
         native_lib_dir: PathBuf::from("lib"), ir_dir: PathBuf::from("ir"), packages_dir: PathBuf::from(".lake/packages"),
@@ -11877,6 +11883,9 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
         if lake_refused && pkg.pkg_root != root_pkg_root
             && needed.get_or_insert_with(|| packages_imported_from_root(cfg)).as_ref().is_some_and(|n| !n.contains(&pkg.pkg_root))
         {
+            pkg.recipes_deferred = Some(format!(
+                "Lake recipes of dependency `{}` ({}) were not materialized: Lake may not load this workspace and nothing the root imports reaches the package",
+                pkg.name, names.join(", ")));
             continue;
         }
         anyhow::ensure!(
@@ -12044,14 +12053,18 @@ pub fn build_module_dag_with_trust(
     is_untrusted: bool,
 ) -> Result<ModuleDag> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
-    build_module_dag_inner(cfg, targets, is_untrusted, false, false)
+    let dag = build_module_dag_inner(cfg, targets, is_untrusted, false, false)?;
+    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
+    Ok(dag)
 }
 
 pub(crate) fn build_module_dag_for_trusted_statement(
     cfg: &ProjectConfig,
     targets: &[String],
 ) -> Result<ModuleDag> {
-    build_module_dag_inner(cfg, targets, false, true, false)
+    let dag = build_module_dag_inner(cfg, targets, false, true, false)?;
+    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
+    Ok(dag)
 }
 
 /// The DAG `export --cone` selects trusted actions from: dependency-package modules are expanded
@@ -12076,7 +12089,23 @@ pub(crate) fn build_module_dag_for_cone_export(
         "Cone export needs a trusted configuration with materialized Lake recipes"
     );
     let _untrusted_shm_guard = crate::shm_cache::enter_untrusted_shm_bypass();
-    build_module_dag_inner(cfg, targets, true, false, true)
+    let dag = build_module_dag_inner(cfg, targets, true, false, true)?;
+    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
+    Ok(dag)
+}
+
+/// H-B10's backstop: a DAG may not reach a package whose Lake recipes were deferred (one of its
+/// modules as a node, or as a prebuilt import), whether through an import or a requested target.
+fn ensure_no_deferred_recipe_nodes(cfg: &ProjectConfig, dag: &ModuleDag) -> Result<()> {
+    for pkg in cfg.dep_pkgs.iter().filter(|p| p.recipes_deferred.is_some()) {
+        let reached = dag.nodes.values().find(|n| n.pkg_root == pkg.pkg_root).map(|n| n.module_name.clone()).or_else(|| {
+            dag.nodes.values().flat_map(|n| n.external_olean_deps.iter()).find(|(_, p)| p.starts_with(&pkg.pkg_root)).map(|(m, _)| m.clone())
+        });
+        if let Some(module) = reached {
+            anyhow::bail!("{} (module `{module}` needs it): fail-closed static Lake config gate", pkg.recipes_deferred.as_deref().unwrap_or_default());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn build_module_dag_inner(
@@ -14265,6 +14294,9 @@ pub(crate) fn workspace_lake_inputs_digest(cfg: &ProjectConfig) -> Result<String
     {
         out.push_str(&format!("native:{}\n", cfg.canonical_config_digest));
     }
+    for p in cfg.dep_pkgs.iter().filter(|p| p.recipes_deferred.is_some()) {
+        out.push_str(&format!("deferred:{}\n", p.name));
+    }
     for p in std::iter::once(&cfg.root_pkg)
         .chain(cfg.dep_pkgs.iter())
         .filter(|p| !p.inputs.is_empty())
@@ -14286,6 +14318,12 @@ pub(crate) fn workspace_lake_inputs_digest(cfg: &ProjectConfig) -> Result<String
 
 pub(super) fn validate_materialized_artifacts(cfg: &ProjectConfig) -> Result<()> {
     for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
+        // H-B10: a deferred package contributes nothing to a build; `ensure_no_deferred_recipe_nodes`
+        // refuses any DAG that reaches it, so its recipes are never needed.
+        if pkg.recipes_deferred.is_some() {
+            anyhow::ensure!(pkg.pkg_root != cfg.root_pkg.pkg_root && !cfg.is_untrusted, "Lake recipes of `{}` cannot be deferred", pkg.name);
+            continue;
+        }
         for name in required_lake_recipe_names(&cfg.root_pkg.pkg_root, pkg, cfg.is_untrusted) {
             anyhow::ensure!(
                 pkg.inputs.iter().any(|i| i.name == name),
@@ -14476,7 +14514,7 @@ mod tests {
     use super::*;
 
     fn mk_test_pkg(pkg_root: PathBuf) -> PackageConfig {
-        PackageConfig {
+        PackageConfig { recipes_deferred: None,
             name: "demo".to_string(),
             base_name: "demo".to_string(),
             pkg_root,

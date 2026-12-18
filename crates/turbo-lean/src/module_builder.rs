@@ -15913,7 +15913,7 @@ root = "Main"
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = PackageConfig {
+        let root_pkg = PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -16120,7 +16120,7 @@ root = "Main"
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = PackageConfig {
+        let root_pkg = PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -23185,6 +23185,26 @@ lean_lib «Analysis» where
         fs::write(dir.join("App.lean"), "import Lean\ndef a := 1\n")?;
         let cfg = resolve_project_config(&dir).map_err(|e| anyhow::anyhow!("{e:#}"))?;
         assert!(cfg.dep_pkgs.iter().any(|p| p.name == "leansqlite") && !cfg.dep_pkgs.iter().any(|p| p.name == "verso"), "{:?}", cfg.dep_pkgs.iter().map(|p| &p.name).collect::<Vec<_>>());
+        // One plan for every consumer (review B03 H-B10): the deferred recipe is recorded, the input
+        // digest and artifact validation accept it, and the root's DAG (which never reaches it) builds.
+        let sql_pkg = cfg.dep_pkgs.iter().find(|p| p.name == "leansqlite").context("leansqlite")?;
+        assert!(sql_pkg.recipes_deferred.is_some() && cfg.root_pkg.recipes_deferred.is_none());
+        assert!(dag::workspace_lake_inputs_digest(&cfg)?.contains("deferred:leansqlite"));
+        // Next blocker (Epoch 4, kept fail-closed): verso's refused config leaves its output
+        // directories unknown, so the output-ownership preflight cannot place it and refuses (the
+        // #819 `semi-top` rule). Config resolution, input digests and the DAG no longer stop here.
+        let layout = format!("{:#}", crate::lake_build::validate_check_layout(&dir).expect_err("a left-out refused package has unknown output ownership"));
+        assert!(layout.contains("cannot resolve Lake output ownership for all active packages"), "{layout}");
+        let dag = build_module_dag_with_trust(&cfg, &[], false)?;
+        assert!(dag.nodes.contains_key("App") && dag.nodes.values().all(|n| n.pkg_root != sql_pkg.pkg_root));
+        // An explicitly requested target in the deferred package is refused, not built without it.
+        for target in ["@leansqlite/Sqlite", "Sqlite"] {
+            let err = format!("{:#}", build_module_dag_with_trust(&cfg, &[target.to_string()], false).expect_err(target));
+            assert!(err.contains("were not materialized") || err.contains("not found") || err.contains("Unknown"), "{target}: {err}");
+            assert!(!err.is_empty());
+        }
+        let err = format!("{:#}", build_module_dag_with_trust(&cfg, &["@leansqlite/Sqlite".to_string()], false).unwrap_err());
+        assert!(err.contains("were not materialized"), "{err}");
         // Importing the native package makes its recipe needed: Lake would then load verso, refused.
         fs::write(dir.join("App.lean"), "import Sqlite\n")?;
         let err = format!("{:#}", resolve_project_config(&dir).expect_err("a needed recipe must not run Lake over a refused lakefile"));

@@ -4482,7 +4482,7 @@ fn resolve_untrusted_pr_project_config(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "pr-project".to_string());
-    let root_pkg = crate::module_builder::PackageConfig {
+    let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
         base_name: pkg_name.clone(),
         name: pkg_name,
         pkg_root: canon_dir.to_path_buf(),
@@ -26395,7 +26395,7 @@ end ParityNs
     #[test]
     fn test_strip_materialized_recipe_inputs_restores_pre_recipe_digest_for_non_recipe_pkgs() {
         let root = PathBuf::from("/tmp/fake_root");
-        let mut pkg = crate::module_builder::PackageConfig {
+        let mut pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
             name: "sibling".to_string(),
             base_name: "sibling".to_string(),
             pkg_root: root.join(".lake/packages/sibling"),
