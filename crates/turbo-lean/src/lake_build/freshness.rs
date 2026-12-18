@@ -17,77 +17,106 @@ pub(crate) fn verified_sources_manifest_path(canon_dir: &Path) -> PathBuf {
         .join(".turbo_verified_sources.json")
 }
 
-/// EXP-B06: where a cone-scoped Lake-input refresh (#813) that deferred targets records what it did
-/// refresh. The workspace inputs digest is never recorded over deferred targets, so without this
-/// every later single-file check re-ran the same refresh (riemann-hypothesis: ~5 min per warm run).
-pub(crate) fn lake_inputs_cone_record_path(canon_dir: &Path) -> PathBuf {
-    canon_dir.join(".lake").join("build").join(".turbo_lake_inputs_cones.json")
-}
-
-/// Modules a cone-scoped refresh refreshed and replayed under one Lake-inputs digest, each with the
-/// BLAKE3 of its source and the artifact-set digest of its `.olean` at that point.
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-pub(crate) struct LakeInputsConeRecord {
-    pub(crate) version: u32,
-    pub(crate) inputs_digest: String,
-    pub(crate) policy_identity: String,
-    pub(crate) lean_githash: String,
-    pub(crate) modules: BTreeMap<String, (String, String)>,
-}
-
-const LAKE_INPUTS_CONE_RECORD_VERSION: u32 = 1;
-
-/// `(source BLAKE3, .olean artifact-set digest)` of `module` as resolved now, or `None`.
-fn cone_module_state(cfg: &crate::module_builder::ProjectConfig, module: &str) -> Option<(String, String)> {
-    let spec = crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, module).or_else(|| {
-        match crate::module_builder::resolve_import_site(cfg, module) {
-            crate::module_builder::ImportSite::Module(s) => Some(*s),
-            _ => None,
-        }
-    })?;
-    let src = fs::read(&spec.src_path).ok()?;
-    let olean = crate::module_builder::spec_olean_path(&spec);
-    let art = crate::module_builder::compute_olean_artifact_set_digest_with_policy(&olean, true).ok()?;
-    Some((blake3::hash(&src).to_hex().to_string(), art))
-}
-
-fn cone_record_key(cfg: &crate::module_builder::ProjectConfig) -> Option<(String, String, String)> {
-    let digest = crate::module_builder::workspace_lake_inputs_digest(cfg).ok().filter(|d| !d.is_empty())?;
-    Some((digest, crate::splitter::current_policy_identity(), cfg.lean_githash.clone()))
-}
-
-/// Whether every module of `modules` was refreshed and replayed under the current Lake-inputs digest
-/// (same policy identity and toolchain) and its source and `.olean` artifacts are byte-for-byte what
-/// they were then. Any missing, unreadable or changed entry: `false` (refresh again).
-pub(crate) fn lake_inputs_cone_already_refreshed(dir: &Path, cfg: &crate::module_builder::ProjectConfig, modules: &[String]) -> bool {
-    let Some((digest, policy, githash)) = cone_record_key(cfg) else { return false };
-    let Some(rec) = fs::read(lake_inputs_cone_record_path(dir)).ok().and_then(|b| serde_json::from_slice::<LakeInputsConeRecord>(&b).ok()) else { return false };
-    rec.version == LAKE_INPUTS_CONE_RECORD_VERSION
-        && rec.inputs_digest == digest
-        && rec.policy_identity == policy
-        && rec.lean_githash == githash
-        && modules.iter().all(|m| rec.modules.get(m).is_some_and(|st| cone_module_state(cfg, m).as_ref() == Some(st)))
-}
-
-/// After a successful cone-scoped refresh of `modules`: record them under the current digest (merged
-/// into a record of the same key, replacing any other). Best effort; a failure only costs a refresh.
-pub(crate) fn record_lake_inputs_cone(dir: &Path, cfg: &crate::module_builder::ProjectConfig, modules: &[String]) {
-    let Some((digest, policy, githash)) = cone_record_key(cfg) else { return };
-    let path = lake_inputs_cone_record_path(dir);
-    let mut rec = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<LakeInputsConeRecord>(&b).ok())
-        .filter(|r| r.version == LAKE_INPUTS_CONE_RECORD_VERSION && r.inputs_digest == digest && r.policy_identity == policy && r.lean_githash == githash)
-        .unwrap_or_else(|| LakeInputsConeRecord { version: LAKE_INPUTS_CONE_RECORD_VERSION, inputs_digest: digest, policy_identity: policy, lean_githash: githash, modules: BTreeMap::new() });
-    for m in modules {
-        match cone_module_state(cfg, m) {
-            Some(st) => { rec.modules.insert(m.clone(), st); }
-            None => { rec.modules.remove(m); }
+/// EXP-B06 (review B06-01): the full state a cone-scoped Lake-input refresh (#813) depends on, as two
+/// digests `(assets, everything)`. `None` when any part cannot be established (fail closed: refresh).
+/// It binds the Lake-inputs digest, policy identity, Lean githash, the canonical project config and
+/// `lake-manifest.json` bytes; every refreshed module and every module of the DAG its import closure
+/// reaches (source BLAKE3 and `.olean` artifact-set digest), every external `.olean` they import
+/// (artifact-set digest), and for each of those sources that embeds a file (`include_str`/
+/// `include_bin`) the exact bytes of every embedded file (`assets`). The workspace inputs digest does
+/// not cover untraced embedded files, and an imported module can change without touching the cone.
+pub(crate) fn lake_inputs_cone_state(
+    dir: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    dag: &crate::module_builder::ModuleDag,
+    modules: &[String],
+) -> Option<(String, String)> {
+    let inputs = crate::module_builder::workspace_lake_inputs_digest(cfg).ok().filter(|d| !d.is_empty())?;
+    let manifest = fs::read(dir.join("lake-manifest.json")).map(|b| blake3::hash(&b).to_hex().to_string()).unwrap_or_default();
+    let mut all = blake3::Hasher::new();
+    let put = |h: &mut blake3::Hasher, tag: &str, v: &str| {
+        for x in [tag, v] { h.update(&(x.len() as u64).to_le_bytes()); h.update(x.as_bytes()); }
+    };
+    put(&mut all, "version", "turbo-lean-lake-inputs-cone-v2");
+    put(&mut all, "inputs", &inputs);
+    put(&mut all, "policy", &crate::splitter::current_policy_identity());
+    put(&mut all, "lean", &cfg.lean_githash);
+    put(&mut all, "config", &cfg.canonical_config_digest);
+    put(&mut all, "manifest", &manifest);
+    // The refreshed modules and everything they import through the DAG.
+    let mut reach: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut stack: Vec<String> = modules.to_vec();
+    while let Some(m) = stack.pop() {
+        if !reach.insert(m.clone()) { continue; }
+        if let Some(n) = dag.nodes.get(&m) { stack.extend(n.direct_dag_deps.iter().cloned()); }
+    }
+    let mut assets = blake3::Hasher::new();
+    let mut externals: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+    for m in &reach {
+        let (src_path, olean) = match dag.nodes.get(m) {
+            Some(n) => {
+                externals.extend(n.external_olean_deps.iter().cloned());
+                (n.src_path.clone(), n.olean_path.clone())
+            }
+            None => {
+                // A refreshed module outside the DAG (a dependency module): resolve it like the replay.
+                let spec = crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, m).or_else(|| {
+                    match crate::module_builder::resolve_import_site(cfg, m) {
+                        crate::module_builder::ImportSite::Module(s) => Some(*s),
+                        _ => None,
+                    }
+                })?;
+                (spec.src_path.clone(), crate::module_builder::spec_olean_path(&spec))
+            }
+        };
+        let src = fs::read(&src_path).ok()?;
+        let art = crate::module_builder::compute_olean_artifact_set_digest_with_policy(&olean, true).ok()?;
+        put(&mut all, "module", m);
+        put(&mut all, "src", &blake3::hash(&src).to_hex());
+        put(&mut all, "olean", &art);
+        let text = String::from_utf8(src).ok()?;
+        if crate::module_builder::source_uses_include_str(&text) || text.contains("include_bin") {
+            let rels = crate::splitter::extract_include_relative_paths(&text)?;
+            if rels.is_empty() { return None; }
+            let base = src_path.parent()?;
+            for rel in rels {
+                let bytes = fs::read(base.join(&rel)).ok()?;
+                put(&mut assets, "module", m);
+                put(&mut assets, "path", &rel.to_string_lossy());
+                put(&mut assets, "bytes", &blake3::hash(&bytes).to_hex());
+            }
         }
     }
-    if let Ok(bytes) = serde_json::to_vec(&rec) {
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+    for (m, olean) in &externals {
+        if reach.contains(m) { continue; }
+        put(&mut all, "external", m);
+        put(&mut all, "olean", &crate::module_builder::compute_olean_artifact_set_digest_with_policy(olean, true).ok()?);
+    }
+    let assets = assets.finalize().to_hex().to_string();
+    put(&mut all, "assets", &assets);
+    Some((assets, all.finalize().to_hex().to_string()))
+}
+
+/// The store row (under its replay HMAC key, never a project-local file: a fresh or foreign store
+/// has none) attesting that a cone in exactly `state` was refreshed and replayed by this store.
+fn lake_inputs_cone_row(state: &str) -> String { format!("lake-inputs-cone:{state}") }
+
+fn lake_inputs_cone_key(store: &TurboStore, cfg: &crate::module_builder::ProjectConfig) -> Option<[u8; 32]> {
+    store.load_verified_replay_hmac_key(&crate::module_builder::project_disallowed_replay_store_roots(cfg))
+}
+
+/// Whether `store` attests a refresh and replay of this cone in exactly its current state.
+pub(crate) fn lake_inputs_cone_already_refreshed(store: &TurboStore, cfg: &crate::module_builder::ProjectConfig, state: Option<&(String, String)>) -> bool {
+    let (Some(key), Some((_, all))) = (lake_inputs_cone_key(store, cfg), state) else { return false };
+    store.has_verified_import_cone(&key, &lake_inputs_cone_row(all), &cfg.lean_githash)
+}
+
+/// After a successful refresh and replay: attest the cone's state now, only if its embedded files are
+/// byte-identical to what they were before the refresh started (`assets_before`). Best effort.
+pub(crate) fn record_lake_inputs_cone(store: &TurboStore, cfg: &crate::module_builder::ProjectConfig, assets_before: Option<&str>, after: Option<(String, String)>) {
+    let (Some(key), Some(before), Some((assets, all))) = (lake_inputs_cone_key(store, cfg), assets_before, after) else { return };
+    if before == assets {
+        let _ = store.record_verified_import_cone(&key, &lake_inputs_cone_row(&all), &cfg.lean_githash);
     }
 }
 
@@ -4630,6 +4659,8 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 let mut ordered_targets = input_libs.clone();
                 let mut cone_deferred = false;
                 let mut cone_reused = false;
+                let mut cone_state_before: Option<(String, String)> = None;
+                let mut cone_dag: Option<crate::module_builder::ModuleDag> = None;
                 let mut bypass_lake_cache = false;
                 let mut closure_files: Vec<PathBuf>;
                 let mut closure_mods: Vec<String>;
@@ -4764,15 +4795,20 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                     // EXP-B06: this cone was already refreshed under the current inputs digest and
                     // nothing in it changed since: no Lake build, no replays (deferred targets stay
                     // deferred and the workspace digest stays unrecorded).
+                    cone_state_before = (cone_deferred && !closure_mods.is_empty())
+                        .then(|| lake_inputs_cone_state(&dir, &cfg, &dag, &closure_mods))
+                        .flatten();
                     if cone_deferred
                         && !closure_mods.is_empty()
-                        && lake_inputs_cone_already_refreshed(&dir, &cfg, &closure_mods)
+                        && lake_inputs_cone_already_refreshed(store, &cfg, cone_state_before.as_ref())
                     {
                         eprintln!(
-                            "[turbo-lean] Lake file inputs: the {} input-bearing module(s) in this import cone were refreshed under the current inputs; nothing to redo",
+                            "[turbo-lean] Lake file inputs: this store refreshed and replayed the {} input-bearing module(s) of this import cone in exactly their current state (inputs, embedded files, imports, config); nothing to redo",
                             closure_mods.len()
                         );
                         cone_reused = true;
+                    } else if cone_state_before.is_some() {
+                        cone_dag = Some(dag.clone());
                     }
                     // Two-phase: every untraced `include_str` module is collected first, and an
                     // external one fails closed before anything is deleted.
@@ -4940,7 +4976,10 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 // The refreshed and replayed cone is recorded so a repeated check under the same
                 // inputs skips it (EXP-B06); deferred targets are not in it.
                 if cone_deferred && !cone_reused && !allow_sorry && !closure_mods.is_empty() {
-                    record_lake_inputs_cone(&dir, &cfg, &closure_mods);
+                    if let Some(dag) = &cone_dag {
+                        let after = lake_inputs_cone_state(&dir, &cfg, dag, &closure_mods);
+                        record_lake_inputs_cone(store, &cfg, cone_state_before.as_ref().map(|s| s.0.as_str()), after);
+                    }
                 }
                 crate::phase_timing::set_check_activity("hydrating traces");
                 // Deferred targets are still stale: never record the new inputs digest over them.
