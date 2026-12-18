@@ -544,6 +544,51 @@ pub(crate) fn record_snapshot_modules_in_store(
     )
 }
 
+/// Which rows a module's accepted pass on the bound snapshot `snap` may record (C05 selection,
+/// hashed). The fields are private to this module, so [`Self::for_pass`] is the only production
+/// constructor and [`SnapshotRecordPlan::accept`] the only reader of the flags: no caller (the
+/// native scheduler, `publish.rs`) can grant replay or audit rows by fabricating flags.
+pub(crate) struct SnapshotAuthority {
+    snap: std::sync::Arc<ClosureSnapshot>,
+    record_rep: bool,
+    record_aud: bool,
+}
+
+impl SnapshotAuthority {
+    /// `replayed_now`: this pass replayed the module (an audit pass replays it too);
+    /// `audited_now`: this pass policy-audited it; `already_replayed`: the snapshot's replay rows
+    /// already cover it. A replay row only for a module replayed now, in a trusted build, not yet
+    /// covered; an audit row only for a module audited now, in a trusted build.
+    pub(crate) fn for_pass(
+        snap: &std::sync::Arc<ClosureSnapshot>,
+        replayed_now: bool,
+        audited_now: bool,
+        is_untrusted: bool,
+        already_replayed: bool,
+    ) -> Self {
+        let record_rep = replayed_now && !is_untrusted && !already_replayed;
+        let record_aud = audited_now && !is_untrusted;
+        Self { snap: std::sync::Arc::clone(snap), record_rep, record_aud }
+    }
+
+    /// The bound snapshot the module was verified on.
+    pub(crate) fn snapshot(&self) -> &std::sync::Arc<ClosureSnapshot> {
+        &self.snap
+    }
+
+    /// Test fixtures only: an authority with the given flags.
+    #[cfg(test)]
+    pub(crate) fn for_test(snap: &std::sync::Arc<ClosureSnapshot>, record_rep: bool, record_aud: bool) -> Self {
+        Self { snap: std::sync::Arc::clone(snap), record_rep, record_aud }
+    }
+
+    /// Test inspection only: `(record_rep, record_aud)`.
+    #[cfg(test)]
+    pub(crate) fn flags_for_test(&self) -> (bool, bool) {
+        (self.record_rep, self.record_aud)
+    }
+}
+
 /// Snapshot authority a native build grants, collected per accepted module and written once
 /// the scheduler drains (C05 selection extraction, hashed in `VERIFIER_RUST_BOUNDARY`; it was
 /// inline in `build_project_modules_native_inner`). A module is collected only in a kernel-audit
@@ -555,16 +600,9 @@ pub(crate) struct SnapshotRecordPlan {
 }
 
 impl SnapshotRecordPlan {
-    /// Collects `module`, whose compile step was accepted under snapshot authority `auth`
-    /// (`(snapshot, record_replay, record_audit)`).
-    pub(crate) fn accept(
-        &mut self,
-        kernel_audit: bool,
-        is_untrusted: bool,
-        module: &str,
-        auth: &(std::sync::Arc<ClosureSnapshot>, bool, bool),
-    ) {
-        let (snap, record_rep, record_aud) = auth;
+    /// Collects `module`, whose compile step was accepted under snapshot authority `auth`.
+    pub(crate) fn accept(&mut self, kernel_audit: bool, is_untrusted: bool, module: &str, auth: &SnapshotAuthority) {
+        let SnapshotAuthority { snap, record_rep, record_aud } = auth;
         if !kernel_audit
             || is_untrusted
             || crate::splitter::hygiene_negative_control_module(module)
@@ -1889,22 +1927,29 @@ impl MemoryAdmission {
         self
     }
 
-    /// Use the operator budget `mb` as known capacity when the idle-headroom probe reports none.
+    /// Apply the operator budget even when an ancestor also reports a limit.
     pub(super) fn with_operator_fallback(mut self, mb: Option<u64>) -> Self {
         self.operator_fallback_mb = mb;
         self
     }
 
-    /// Measured idle headroom now: the probe, else the operator budget less our resident and
-    /// reserved memory (outside memory the model charges too), else `None` (unknown).
+    /// Idle headroom now (Director reviews of `5b71cab`/`63e7ddd`): the tighter of the measured
+    /// headroom (cgroup ancestry, else `MemAvailable`) and the operator budget less our resident
+    /// process, both less our **reserved** memory. Reserved memory is ours but in no counter yet, so
+    /// it is charged on every source, an idle start and every solo retry alike. The resident process
+    /// is in the measured counters (it runs in our cgroup) but not in the operator budget, so it is
+    /// charged there only; an exhausted idle start retires it and remeasures before any grant
+    /// ([`Self::acquire_bounded`]). `None`: capacity unknown.
     fn idle_headroom_now(&self) -> Option<u64> {
         let (probe, _) = self.idle_headroom.as_ref()?;
-        probe().or_else(|| {
-            self.operator_fallback_mb.map(|b| {
-                b.saturating_sub(self.resident_mb.load(std::sync::atomic::Ordering::SeqCst))
-                    .saturating_sub(self.reserved_mb.load(std::sync::atomic::Ordering::SeqCst))
-            })
-        })
+        let reserved = self.reserved_mb.load(std::sync::atomic::Ordering::SeqCst);
+        let resident = self.resident_mb.load(std::sync::atomic::Ordering::SeqCst);
+        let measured = probe().map(|h| h.saturating_sub(reserved));
+        let operator = self.operator_fallback_mb.map(|b| b.saturating_sub(resident).saturating_sub(reserved));
+        match (measured, operator) {
+            (Some(h), Some(cap)) => Some(h.min(cap)),
+            (h, cap) => h.or(cap),
+        }
     }
 
     /// Gate the start of one unit of a slice that runs alone (its slot held, no child of ours
@@ -2195,7 +2240,7 @@ pub(super) fn attempt_outcome(
 pub(super) enum UnitEnd {
     Passed,
     /// A typed batch-only incompatibility (reported before any replay): not a verdict.
-    Incompatible((String, String, String)),
+    Incompatible((String, String, String), std::process::ExitStatus),
     /// A failed end: its class, the child's status (none when admission cancelled it before an
     /// end was observed) and the run's error text.
     Failed { class: super::recovery::FailureClass, status: Option<std::process::ExitStatus>, detail: String },
@@ -2284,12 +2329,20 @@ pub(super) fn climb_slice_ladder(
                 ladder.started();
                 match run_unit(&unit)? {
                     UnitEnd::Passed => ladder.on_success(),
-                    UnitEnd::Incompatible((first, second, constant)) => {
+                    UnitEnd::Incompatible((first, second, constant), status) => {
+                        failed_ends.push(status);
                         eprintln!(
                             "[turbo-lean] kernel replay slice of {} module(s): `{first}` and `{second}` both declare `{constant}` and neither imports the other (batch-only); replaying each module alone",
                             unit.len()
                         );
                         for m in &unit {
+                            match gate(std::slice::from_ref(m)) {
+                                UnitGate::Fits => {}
+                                UnitGate::Cancelled => anyhow::bail!("kernel replay cancelled"),
+                                UnitGate::Exhausted { headroom_mb, est_mb } => anyhow::bail!(
+                                    "kernel replay infeasible at this capacity: isolated module `{m}` needs {est_mb} MiB, idle headroom {headroom_mb} MiB"
+                                ),
+                            }
                             ladder.started();
                             if let UnitEnd::Failed { detail, .. } = run_unit(std::slice::from_ref(m))? {
                                 anyhow::bail!("{detail}");
@@ -3017,7 +3070,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             return Ok(UnitEnd::Passed);
         }
         if let Some(isolate) = replay_slice_incompatibility(&out, unit) {
-            return Ok(UnitEnd::Incompatible(isolate));
+            return Ok(UnitEnd::Incompatible(isolate, out.status));
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         let class = super::recovery::classify(
@@ -3119,12 +3172,16 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     "[turbo-lean] kernel replay spine did not pass {slice:?}; replaying it classically: {e}"
                 ),
             }
+            // Director `c05-b88e-spine-reviewed.patch`: the classic fallback is admitted like any
+            // start, and known exhausted headroom is reported as such, not as a cancellation.
             if slot.take().is_some() {
-                slot = Some(
-                    admission
-                        .acquire_with(slice_est_mb[idx], failed, &retire_spine)
-                        .ok_or_else(|| anyhow::anyhow!("kernel replay cancelled"))?,
-                );
+                slot = Some(match admission.acquire_bounded(slice_est_mb[idx], failed, &retire_spine) {
+                    Acquired::Slot(s) => s,
+                    Acquired::Cancelled => anyhow::bail!("kernel replay cancelled"),
+                    Acquired::Exhausted { headroom_mb, est_mb } => anyhow::bail!(
+                        "[TurboLean.KernelReplay] kernel replay infeasible at this capacity: classic fallback for slice {idx} needs {est_mb} MiB, idle headroom {headroom_mb} MiB"
+                    ),
+                });
             }
         }
         let res = {
@@ -5965,6 +6022,45 @@ mod memory_admission_tests {
         assert_eq!((long.slot_count(), long.state.lock().unwrap().in_use_mb), (0, 0));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn director_isolation_rechecks_before_each_child() {
+        use std::os::unix::process::ExitStatusExt;
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        use super::super::recovery::Ladder;
+        let slice = vec!["A".to_string(),"B".to_string()];
+        for allow in 0..=2 {
+            let mut gates = Vec::new();
+            let mut ran = Vec::new();
+            let result = climb_slice_ladder(&slice, Ladder::new(slice.clone()), Vec::new(), false,
+                &mut |u| {
+                    gates.push(u.to_vec());
+                    if gates.len() <= allow { UnitGate::Fits }
+                    else { UnitGate::Exhausted { headroom_mb: 0, est_mb: 512 } }
+                },
+                &mut |u| {
+                    ran.push(u.to_vec());
+                    if u.len() == 2 { Ok(UnitEnd::Incompatible(("A".into(),"B".into(),"main".into()), std::process::ExitStatus::from_raw(3 << 8))) }
+                    else { Ok(UnitEnd::Passed) }
+                });
+            assert_eq!(ran.len(), 1+allow, "capacity for {allow} isolated members; launched {ran:?}, gated {gates:?}");
+            assert_eq!(matches!(result, Ok(LadderEnd::Committed)), allow==2);
+            assert_eq!(gates.len(), (allow+1).min(2));
+        }
+    }
+
+    #[test]
+    fn director_operator_competes_with_readable_ancestor() {
+        use std::time::Duration;
+        for (cgroup, operator, expected) in [(4096,1000,1000),(600,1000,600),(0,1000,0)] {
+            let a = MemoryAdmission::new(500).with_idle_headroom(Box::new(move || Some(cgroup)), Duration::ZERO)
+                .with_operator_fallback(Some(operator));
+            assert_eq!(a.idle_headroom_now(), Some(expected));
+            assert_eq!(a.gate_solo_unit(expected+1,&|| false),UnitGate::Exhausted{headroom_mb:expected,est_mb:expected+1});
+            assert!(matches!(a.acquire_bounded(expected+1,&|| false,&||{}),Acquired::Exhausted{..}));
+        }
+    }
+
     /// §7.8 production split, on the real ladder loop with fake children. A slice parked by the
     /// driver's capacity split runs its parts alone, each gated with its own estimate: known
     /// exhausted headroom splits a part further, down to single modules, which then pass in order
@@ -6110,6 +6206,27 @@ mod memory_admission_tests {
         let retire = || op.set_resident(0);
         assert!(matches!(op.acquire_bounded(800, &|| false, &retire), Acquired::Slot(_)));
         assert_eq!((op.slot_count(), op.state.lock().unwrap().in_use_mb), (0, 0), "released");
+    }
+
+    /// Director (review of `63e7ddd`): reserved memory is ours but in no counter, so it is charged
+    /// against the measured headroom too (cgroup or `MemAvailable`), for an idle start and every
+    /// solo unit alike; the resident process is charged only against the operator budget (the
+    /// measured counters include it).
+    #[test]
+    fn idle_headroom_charges_reserved_on_every_source() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let wait = std::time::Duration::from_millis(30);
+        let measured = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| Some(1_000)), wait);
+        measured.set_resident(300);
+        assert_eq!(measured.idle_headroom_now(), Some(1_000), "resident: already in the counters");
+        measured.reserved_mb.store(300, SeqCst);
+        assert_eq!(measured.idle_headroom_now(), Some(700), "reserved: in no counter");
+        assert_eq!(measured.gate_solo_unit(800, &|| false), UnitGate::Exhausted { headroom_mb: 700, est_mb: 800 });
+        assert!(matches!(measured.acquire_bounded(800, &|| false, &|| {}), Acquired::Exhausted { headroom_mb: 700, .. }));
+        let both = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| Some(4_096)), wait).with_operator_fallback(Some(1_000));
+        both.set_resident(300);
+        both.reserved_mb.store(100, SeqCst);
+        assert_eq!(both.idle_headroom_now(), Some(600), "operator less resident and reserved binds");
     }
 
     /// The driver's capacity split: a multi-module slice whose start alone meets known exhausted

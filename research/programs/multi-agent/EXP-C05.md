@@ -774,6 +774,22 @@ The tripwire's source scanner now skips `#[cfg(test)] mod x;` files, so the mode
      - `solo_retries_are_gated_split_deferred_and_terminal_as_the_ladder_says`;
      - `solo_unit_gate_and_operator_fallback`;
      - `driver_defers_a_capacity_split_slice_to_the_solo_pass`.
+3b. **Director reviews of `5b71cab` and `63e7ddd`.** Folded: `c05-5b71-local.patch` (sha256 `3a457c52…`) unchanged, the classic-fallback hunk of `c05-b88e-spine-reviewed.patch` (`4e88e332…`), and `c05-b88e-selection.patch`, adapted.
+   - **Terminal setup.** Errors before launch (`kernel_reader_command`, an empty module name, `ensure_bound_audit_closure` before or after a chunk, half or single) are terminal on the scheduler path: never sent to the per-module retry. The per-module retry stops at the first terminal single. Test: `director_prelaunch_failure_is_terminal`.
+   - **Sibling ledger.** A typed isolation's exit status joins the slice's failed statuses, so it is forgiven only when the slice commits. Real sibling `main` roots leave no ledger residue (the test is extended).
+   - **Isolation gate.** Each isolated member is gated against the measured headroom before its child starts. Test: `director_isolation_rechecks_before_each_child`.
+   - **Operator competes.**
+     - The operator budget caps the measured headroom even when an ancestor reports a limit, at the job level (`idle_headroom_at`). `MemAvailable` is the last resort when no cgroup is readable.
+     - In `MemoryAdmission`, the tighter of the measured headroom and the operator budget less resident binds.
+     - Tests: `director_operator_competes_with_readable_ancestor`, `idle_operator_competes_at_job_only`.
+   - **Reserved everywhere.** Reserved memory (ours, in no counter) is charged against every source, the measured headroom included, for idle starts and solo units alike. Resident memory is charged only against the operator budget, since the counters include it. An exhausted idle start retires the resident and remeasures before any grant. Test: `idle_headroom_charges_reserved_on_every_source`.
+   - **`inactive_file`** is a reclaim estimate only. It is credited for idle starts, and nowhere else (admission beside running children charges `memory.current` in full).
+   - **Spine fallback.** The classic fallback after a spine non-pass is admitted with `acquire_bounded`, and exhausted headroom is reported as infeasible, not as a cancellation.
+   - **Snapshot selection.**
+     - The authority moved to `zygote::SnapshotAuthority`, with private flags: the hashed `for_pass` is its only constructor and the hashed `SnapshotRecordPlan::accept` its only reader. `publish.rs` passes it through and cannot fabricate flags (a type error, not a review rule).
+     - The batch worker `run_audit_or_replay_batch_worker_bound_with_csimp` (543 lines; its five call sites decide which pass each module had) is a boundary item.
+     - `snapshot_selection_edits_change_the_boundary_digest` (adapted from the Director probe) checks that each selection edit (flag rules, two call sites, the reader) changes the digest.
+     - Tripwire 210 → 214, reviewed: `for_pass` (hashed), the csimp chunk wrapper, csimp dump helpers, the batch-size knob, and −`acquire_with`.
 3. Replace the any-failure per-module fallback with `classify` plus the ladder. D05-01's deferred solo re-run becomes rung 2; halves, singletons and the infeasible stop are new. **Done (local)**: see the §7.6 port note. Not yet ported: splitting a unit before its start when the idle-headroom probe reports known exhausted capacity (`Ladder::split_front_for_capacity`, used by the model). Until then the executor stops the run with no child started (§7.3a).
 4. Keep the calibration log, and feed calibrated peaks into prediction.
 5. Each piece lands with its model test ported to the real executor; the verifier boundary and tripwire are re-pinned with review.

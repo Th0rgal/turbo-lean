@@ -15944,6 +15944,91 @@ root = "Main"
     /// remain the backstop until the ledger takes an injected handle.
     #[test]
     #[cfg(unix)]
+    fn director_prelaunch_failure_is_terminal() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = make_temp_test_dir("sched_cap_ledger");
+        let bin_dir = tmp_dir.join("tc/bin");
+        let store_root = tmp_dir.join("store");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
+        fs::create_dir_all(tmp_dir.join("tc/lib/lean")).unwrap();
+        for name in ["lean", "lake", "leanc", "leantar"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lean_bin = bin_dir.join("lean");
+        let root_pkg = PackageConfig { recipes_deferred: None,
+            name: "stub_pkg".to_string(),
+            base_name: String::new(),
+            pkg_root: tmp_dir.clone(),
+            config_file_kind: "lakefile.toml".to_string(),
+            src_dir: PathBuf::from("src"),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs: Vec::new(),
+            config_digest: "fixture".to_string(),
+            pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
+            output_dirs_known: false,
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+        let cfg = ProjectConfig {
+            toolchain: "stub-toolchain".to_string(),
+            lean_bin: lean_bin.clone(),
+            lean_githash: "stubgithash".to_string(),
+            toolchain_lib_lean: tmp_dir.join("tc/lib/lean"),
+            toolchain_lib: tmp_dir.join("tc/lib"),
+            root_pkg,
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "fixture".to_string(),
+            is_untrusted: false,
+        };
+        let chunk: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let unavailable = tmp_dir.join("unavailable");
+        fs::write(&unavailable, "not a directory").unwrap();
+        let err = super::host_effects::run_audit_chunk_subprocess(
+            &unavailable, &cfg, &chunk, "", &[], false, false, None, Some(512),
+        ).unwrap_err();
+        eprintln!("setup error {err:#}");
+        let mut outcomes = HashMap::new();
+        let mut retried = false;
+        super::host_effects::recover_failed_chunk(
+            &mut outcomes, &chunk, err,
+            &mut |_| panic!("unexpected half"),
+            &mut |_,_| panic!("unexpected pass"),
+            &mut |_,_| { retried = true; true },
+        );
+        assert!(!retried, "prelaunch setup error sent to per-module retry");
+        assert_eq!(outcomes.len(), chunk.len());
+        assert!(outcomes.values().all(|(r,a)| r.is_err() && a.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn director_terminal_chunk_must_stop() {
         use std::os::unix::fs::PermissionsExt;
         let _guard = crate::pack::tests::env_test_lock()
@@ -16134,13 +16219,14 @@ fi
             else {
                 panic!("a snapshot authority");
             };
-            let (_, rep, aud) = auth.parts();
+            let (rep, aud) = auth.flags_for_test();
             assert_eq!((rep, aud), want, "{:?}", (rep_now, aud_now, untrusted, already));
         }
+        // The flags are private to `zygote::SnapshotAuthority` (hashed constructor and reader): the
+        // scheduler can neither build nor read them.
         let src = include_str!("module_builder/host_effects.rs");
         let production = &src[..src.find("\n#[cfg(test)]\nmod ").unwrap_or(src.len())];
-        assert_eq!(production.matches("ModuleSnapshotAuthority {").count(), 3, "definition, impl, one literal");
-        assert_eq!(production.matches("ModuleSnapshotAuthority { snap:").count(), 1, "one constructor");
+        assert!(!production.contains("record_rep") && !production.contains("record_aud"));
     }
 
     #[cfg(unix)]

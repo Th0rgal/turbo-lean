@@ -881,6 +881,7 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn replay_and_audit_modules_with_zygote_snapshot",
             "fn kernel_replay_modules_with_zygote",
             "impl SnapshotRecordPlan",
+            "impl SnapshotAuthority",
             "fn ensure_live_closure_matches_snapshot",
         ],
     ),
@@ -987,8 +988,11 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn take_terminal_single",
             "fn recover_capped_chunk",
             "fn recover_failed_chunk",
-            // Which rows a module's accepted pass may record (the five batch-worker constructors).
+            // Which rows a module's accepted pass may record (the five batch-worker constructors),
+            // and the batch worker that decides which pass each module had (Director selection
+            // probe on `b88e83d`: its call-site arguments are selection decisions).
             "fn snapshot_pass_authority",
+            "fn run_audit_or_replay_batch_worker_bound_with_csimp",
         ],
     ),
     (
@@ -5852,7 +5856,7 @@ mod worker_embed_tests {
     /// defines more than once (methods such as `new`, `from`); it is pinned by name only.
     const REVIEWED_DIRECT_CALLEES: &[&str] = &[
         "zygote/spine.rs::abort", "?::acquire", "zygote/audit.rs::acquire_bounded",
-        "zygote/audit.rs::acquire_with", "splitter.rs::allowed_ffi_c_symbols_for_module",
+        "splitter.rs::allowed_ffi_c_symbols_for_module",
         "zygote/budget.rs::append_memory_kill_note", "zygote/dispatch.rs::apply",
         "zygote/budget.rs::apply_worker_rlimit",
         "module_builder/freshness.rs::artifact_hash_shm_allowed", "?::as_ref", "?::as_str",
@@ -5883,17 +5887,17 @@ mod worker_embed_tests {
         "module_builder/dep_cone.rs::dep_cone_keys",
         "module_builder/freshness.rs::disallowed_roots",
         "module_builder/dag.rs::discover_host_installed_lean_githashes", "?::drop",
-        "phase_timing.rs::elapsed", "db.rs::emit_replay_skip_note",
-        "module_builder/freshness.rs::ensure_node_closure",
+        "zygote/audit.rs::dump_module_csimp_with_zygote", "phase_timing.rs::elapsed",
+        "db.rs::emit_replay_skip_note", "module_builder/freshness.rs::ensure_node_closure",
         "zygote/worker.rs::ensure_zygote_binary_at", "?::enter",
         "zygote/budget.rs::error_names_definite_memory_cap",
         "zygote/budget.rs::error_names_memory_cap", "zygote/audit.rs::estimate",
         "zygote/dispatch.rs::evict_idle_singleflight_locks",
         "splitter.rs::extra_allowed_axiom_patterns", "db.rs::extract_file_stat_tuple",
         "zygote/spine.rs::finish_one", "zygote/recovery.rs::for_attempt",
-        "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/closure.rs::from_meta",
-        "kernel.rs::from_str", "zygote/audit.rs::gate_solo_unit", "?::get",
-        "db.rs::get_or_create_verified_replay_hmac_key_checked",
+        "zygote/audit.rs::for_pass", "shm_cache.rs::forgive_child_exit_status", "?::from",
+        "zygote/closure.rs::from_meta", "kernel.rs::from_str", "zygote/audit.rs::gate_solo_unit",
+        "?::get", "db.rs::get_or_create_verified_replay_hmac_key_checked",
         "module_builder/freshness.rs::host_rss_guard", "zygote/budget.rs::inbound_setting",
         "module_builder/freshness.rs::intern_node", "trusted_tools.rs::invalidate_git_filter_memo",
         "module_builder/freshness.rs::invalidate_memo", "?::is_empty",
@@ -5916,6 +5920,7 @@ mod worker_embed_tests {
         "zygote/recovery.rs::on_success", "?::open",
         "module_builder/dep_cone.rs::open_dep_cone_dir_fd", "module_builder/dep_cone.rs::owner",
         "mcp.rs::parse", "kernel.rs::parse_compiled_csimp_observation_json",
+        "kernel.rs::parse_public_signature_csimp_entries",
         "module_builder/freshness.rs::path_olean_stat_sig",
         "zygote/audit.rs::plan_memory_weighted_replay_slices", "zygote/audit.rs::preemption_victim",
         "zygote/audit.rs::preempts", "module_builder/host_effects.rs::probe_bwrap_sandbox",
@@ -5942,8 +5947,10 @@ mod worker_embed_tests {
         "module_builder/freshness.rs::resolve_module_olean",
         "module_builder/dag.rs::resolve_olean_along_search_dirs",
         "module_builder/dag.rs::resolve_project_config", "?::retire", "zygote/spine.rs::routes",
-        "main.rs::run", "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
-        "zygote/closure.rs::run_digest_test_hook", "zygote/recovery.rs::rung", "?::send",
+        "main.rs::run", "module_builder/host_effects.rs::run_audit_chunk_subprocess_with_csimp",
+        "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
+        "zygote/closure.rs::run_digest_test_hook", "zygote/recovery.rs::rung",
+        "module_builder/host_effects.rs::scheduler_audit_batch_size", "?::send",
         "module_builder/host_effects.rs::set", "module_builder/freshness.rs::set_batch_read_only",
         "zygote/audit.rs::set_pid", "zygote/audit.rs::set_resident", "zygote/daemon.rs::signal",
         "db.rs::skipped_replay_attestations_note", "zygote/dispatch.rs::snapshot_cone_digests",
@@ -5969,7 +5976,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "109a5c93a63b9be779d3246d9f5e88873e8c50833b38523beac052c32ee5e57e";
+        "993ff76e4d73e49847b94d6d229d7e3a731000fe206d0e73b8e3601a8e44943f";
 
     /// Blank only the test module declaration or body. Keep every byte offset
     /// and line number so subsequent writers are checked against the original spans.
@@ -6268,6 +6275,35 @@ mod worker_embed_tests {
     /// authority rows (see [`AUTHORITY_ROW_CALLS`]) lies inside a hashed boundary item of its own
     /// file, so rows a permissive build granted never survive a stricter one. A same-named
     /// function elsewhere, a space or line break before `(`, or a turbofish does not hide a call.
+    /// Director selection probe (`c05-b88e-selection.patch`), adapted to the moved type: every
+    /// edit of a snapshot-selection decision lies in exactly one hashed boundary file and changes
+    /// the digest. The edits cover the flag rules (`SnapshotAuthority::for_pass`), the batch
+    /// worker's call sites (which pass each module had) and the plan's reader. Flags cannot be
+    /// fabricated elsewhere at all: they are private to `zygote::SnapshotAuthority`.
+    #[test]
+    fn snapshot_selection_edits_change_the_boundary_digest() {
+        let base = verifier_rust_boundary_digest(VERIFIER_RUST_BOUNDARY);
+        for (old, new) in [
+            ("let record_aud = audited_now && !is_untrusted;", "let record_aud = true;"),
+            ("let record_rep = replayed_now && !is_untrusted && !already_replayed;", "let record_rep = replayed_now;"),
+            ("snapshot_pass_authority(snap, true, false,", "snapshot_pass_authority(snap, true, true,"),
+            ("snapshot_pass_authority(snap, false, false, is_untrusted, true)", "snapshot_pass_authority(snap, true, false, is_untrusted, false)"),
+            ("|| !(*record_rep || *record_aud)", "|| false"),
+        ] {
+            let mut b = VERIFIER_RUST_BOUNDARY.to_vec();
+            let mut hits = 0;
+            // `worker.rs` embeds this test's own strings; the decisions live elsewhere.
+            for (path, src, _) in &mut b {
+                if *path != "zygote/worker.rs" && src.contains(old) {
+                    *src = Box::leak(src.replacen(old, new, 1).into_boxed_str());
+                    hits += 1;
+                }
+            }
+            assert_eq!(hits, 1, "`{old}` lies in exactly one boundary file");
+            assert_ne!(verifier_rust_boundary_digest(&b), base, "`{old}` edited keeps authority");
+        }
+    }
+
     #[test]
     fn verifier_boundary_covers_every_authority_row_writer() {
         let files = production_sources();

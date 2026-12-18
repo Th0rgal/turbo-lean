@@ -3671,7 +3671,7 @@ fn run_audit_chunk_subprocess_inner(
     top_level: bool,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
-        anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
+        return Err(terminal_audit_failure(anyhow::anyhow!("In-kernel `.olean` audit received an empty module name: fail-closed")));
     }
     record_scheduler_test_event("audit_subprocess_start", mod_names);
     let (mut cmd, timeout) = crate::zygote::kernel_reader_command(
@@ -3680,7 +3680,7 @@ fn run_audit_chunk_subprocess_inner(
         lean_path_env,
         extra_ro_binds,
         is_untrusted,
-    )?;
+    ).map_err(terminal_audit_failure)?;
     // The budget-derived hard cap reaches `--audit-modules` workers too, so
     // `--max-memory-mb` means the same thing on the audit path as on the replay path.
     // The caller computes one cap from the budget's clamped parallelism and threads it
@@ -3818,27 +3818,9 @@ pub(super) struct AuditBatchWorkerResult {
         HashMap<String, (crate::kernel::CompiledModuleCsimpObservation, Vec<String>)>,
 }
 
-/// Authority a batch worker grants a module verified on a bound snapshot: which rows its pass may
-/// record. The fields are private to this module, so [`snapshot_pass_authority`] (hashed) is the
-/// only constructor: no caller can grant replay or audit rows by building one with other flags.
-pub(super) struct ModuleSnapshotAuthority {
-    snap: std::sync::Arc<crate::zygote::ClosureSnapshot>,
-    record_rep: bool,
-    record_aud: bool,
-}
-
-impl ModuleSnapshotAuthority {
-    /// The bound snapshot the module was verified on.
-    pub(super) fn snapshot(&self) -> &std::sync::Arc<crate::zygote::ClosureSnapshot> {
-        &self.snap
-    }
-
-    /// `(snapshot, record replay row, record audit row)`, as `zygote::SnapshotRecordPlan::accept`
-    /// takes them.
-    pub(super) fn parts(&self) -> (std::sync::Arc<crate::zygote::ClosureSnapshot>, bool, bool) {
-        (std::sync::Arc::clone(&self.snap), self.record_rep, self.record_aud)
-    }
-}
+/// The authority a batch worker grants a module verified on a bound snapshot
+/// (`zygote::SnapshotAuthority`: private flags, hashed constructor and reader).
+pub(super) type ModuleSnapshotAuthority = crate::zygote::SnapshotAuthority;
 
 /// The snapshot authority a batch worker grants a module whose pass on the bound snapshot `snap`
 /// was accepted (C05 selection extraction, hashed; the five constructors of the batch worker
@@ -3853,9 +3835,13 @@ pub(super) fn snapshot_pass_authority(
     is_untrusted: bool,
     already_replayed: bool,
 ) -> ModuleAuditAuthority {
-    let record_rep = replayed_now && !is_untrusted && !already_replayed;
-    let record_aud = audited_now && !is_untrusted;
-    ModuleAuditAuthority::Snapshot(ModuleSnapshotAuthority { snap: std::sync::Arc::clone(snap), record_rep, record_aud })
+    ModuleAuditAuthority::Snapshot(crate::zygote::SnapshotAuthority::for_pass(
+        snap,
+        replayed_now,
+        audited_now,
+        is_untrusted,
+        already_replayed,
+    ))
 }
 pub(super) enum ModuleAuditAuthority {
     Snapshot(ModuleSnapshotAuthority),
@@ -4237,7 +4223,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             let single_skip_replay = (is_untrusted && pre_replayed)
                 || (!is_untrusted && (pre_replayed || snap_replayed.contains(m)));
             let single_res =
-                crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")
+                crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk").map_err(terminal_audit_failure)
                     .and_then(|_| {
                         let mod_csimp = run_audit_chunk_subprocess_with_csimp(
                             store_root,
@@ -4254,14 +4240,18 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                         let _ = crate::zygote::ensure_bound_audit_closure(
                             snap,
                             "sched_audit_after_chunk",
-                        )?;
+                        ).map_err(terminal_audit_failure)?;
                         Ok(())
                     });
             match single_res {
                 Ok(()) => record_snapshot_pass(per_mod, m),
                 Err(e) => {
                     all_ok = false;
+                    let terminal = is_terminal_audit_failure(&e);
                     per_mod.insert(m.clone(), (Err(e), None));
+                    if terminal {
+                        break;
+                    }
                 }
             }
         }
@@ -4300,7 +4290,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                     let _ = crate::zygote::ensure_bound_audit_closure(
                         snap,
                         "sched_audit_before_chunk",
-                    )?;
+                    ).map_err(terminal_audit_failure)?;
                     let mod_csimp = run_audit_chunk_subprocess_with_csimp(
                         store_root,
                         cfg,
@@ -4316,7 +4306,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                     let _ = crate::zygote::ensure_bound_audit_closure(
                         snap,
                         "sched_audit_after_chunk",
-                    )?;
+                    ).map_err(terminal_audit_failure)?;
                     Ok(())
                 };
                 recover_failed_chunk(

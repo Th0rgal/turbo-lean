@@ -10271,6 +10271,15 @@ theorem uncached_tail : 2 + 2 = 4 := rfl
         let store = TurboStore::open(Some(&tmp_dir.join("store"))).unwrap();
         let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
 
+        crate::shm_cache::reset_recorded_child_exit_status();
+        kernel_replay_modules_exec_pinned(
+            &tmp_dir.join("store"), &cfg, &["App.MainA".into(),"App.MainB".into()],
+            &lean_path_env, &[], false, None, None,
+        ).expect("typed isolation of sibling main roots succeeds");
+        let residue = crate::shm_cache::take_recorded_child_exit_status();
+        eprintln!("director sibling replay success, ledger={residue:?}");
+        assert!(residue.is_none(), "isolated sibling replay must leave no failed-child receipt");
+
         for is_untrusted in [false, true] {
             audit_compiled_modules_with_zygote(
                 &store,
@@ -13747,15 +13756,15 @@ fn snapshot_record_plan_selects_only_flagged_trusted_kernel_audited_modules() ->
     let s = |v: &[&str]| v.iter().map(|m| m.to_string()).collect::<Vec<_>>();
     let mut plan = SnapshotRecordPlan::default();
     // Each gate, closed alone, selects nothing.
-    plan.accept(false, false, "M.NoKernelAudit", &(a.clone(), true, true));
-    plan.accept(true, true, "M.Untrusted", &(a.clone(), true, true));
-    plan.accept(true, false, "Neg.Control", &(a.clone(), true, true));
-    plan.accept(true, false, "M.NoFlags", &(a.clone(), false, false));
+    plan.accept(false, false, "M.NoKernelAudit", &SnapshotAuthority::for_test(&a, true, true));
+    plan.accept(true, true, "M.Untrusted", &SnapshotAuthority::for_test(&a, true, true));
+    plan.accept(true, false, "Neg.Control", &SnapshotAuthority::for_test(&a, true, true));
+    plan.accept(true, false, "M.NoFlags", &SnapshotAuthority::for_test(&a, false, false));
     assert!(plan.is_empty(), "{:?}", plan.selected());
     // Open gates: only the flagged halves, grouped by snapshot in first-seen order.
-    plan.accept(true, false, "M.Replay", &(a.clone(), true, false));
-    plan.accept(true, false, "M.Audit", &(b.clone(), false, true));
-    plan.accept(true, false, "M.Both", &(a.clone(), true, true));
+    plan.accept(true, false, "M.Replay", &SnapshotAuthority::for_test(&a, true, false));
+    plan.accept(true, false, "M.Audit", &SnapshotAuthority::for_test(&b, false, true));
+    plan.accept(true, false, "M.Both", &SnapshotAuthority::for_test(&a, true, true));
     assert_eq!(
         plan.selected(),
         [(pa, s(&["M.Replay", "M.Both"]), s(&["M.Both"])), (pb, s(&[]), s(&["M.Audit"]))]

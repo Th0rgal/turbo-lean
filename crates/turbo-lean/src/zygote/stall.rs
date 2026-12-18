@@ -220,26 +220,39 @@ pub(crate) fn ancestor_pressure_at(root: &Path, rel: &str) -> Pressure {
     out
 }
 
-/// [`ancestor_idle_headroom_at`] for this process's cgroup (v2); `None` without one.
+/// Idle capacity follows replay_model::effective_capacity. MemAvailable is a last resort.
 pub(crate) fn ancestor_idle_headroom_mb() -> Option<u64> {
     let rel = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned)))?;
-    ancestor_idle_headroom_at(Path::new("/sys/fs/cgroup"), &rel)
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned)));
+    let operator = std::env::var("TURBO_LEAN_MAX_MEMORY_MB").ok()
+        .and_then(|s| s.trim().parse::<u64>().ok()).filter(|v| *v > 0);
+    idle_headroom_at(Path::new("/sys/fs/cgroup"), rel.as_deref(), operator)
+        .or_else(|| events_field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable:").map(|kb| kb / 1024))
 }
 
-/// Headroom (MiB) for a start with nothing of ours running. At every level from `rel` up to
-/// `root` with a limit, compute min(`memory.high`, `memory.max`) − committed, where committed is
-/// `memory.current` minus `memory.stat` `inactive_file`. That LRU is a disjoint, cheaply
-/// reclaimable subset of `memory.current`; shmem sits on the anon LRU, and every kernel charge
-/// stays counted. The smallest headroom binds. `None` when no level has a readable limit
-/// (capacity unknown).
-pub(crate) fn ancestor_idle_headroom_at(root: &Path, rel: &str) -> Option<u64> {
+#[cfg(test)]
+fn ancestor_idle_headroom_at(root: &Path, rel: &str) -> Option<u64> {
+    idle_headroom_at(root, Some(rel), None)
+}
+
+/// Headroom (MiB) for a start with nothing of ours running: at each limited ancestor, the limit
+/// less committed memory, committed being `memory.current` less `memory.stat` `inactive_file`;
+/// the smallest binds. The operator cap competes at the job level only, even when the job has no
+/// cgroup limit or counters (Director `c05-5b71-local.patch`).
+///
+/// `inactive_file` is a **reclaim estimate only** (Director): the kernel may or may not reclaim
+/// it in time. It is credited here, for an idle start, and nowhere else: admission beside running
+/// children charges `memory.current` in full, and the stall detector never reads it. A start it
+/// let through is still bounded by the cgroup, `RLIMIT_DATA` and the stall stop.
+fn idle_headroom_at(root: &Path, rel: Option<&str>, operator: Option<u64>) -> Option<u64> {
+    let Some(rel) = rel else { return operator };
     let read_u64 = |p: std::path::PathBuf| -> Option<u64> { std::fs::read_to_string(p).ok()?.trim().parse().ok() };
-    let mut best: Option<u64> = None;
+    let mut best = operator;
+    let mut job_cap = operator.map(|v| v.saturating_mul(1024 * 1024));
     let mut path = root.join(rel.trim_start_matches('/'));
     loop {
-        let limit = [read_u64(path.join("memory.high")), read_u64(path.join("memory.max"))].into_iter().flatten().min();
+        let limit = [read_u64(path.join("memory.high")), read_u64(path.join("memory.max")), job_cap.take()].into_iter().flatten().min();
         if let (Some(limit), Some(current)) = (limit, read_u64(path.join("memory.current"))) {
             let inactive = std::fs::read_to_string(path.join("memory.stat"))
                 .ok()
@@ -284,6 +297,27 @@ pub(crate) fn process_user_ticks(pid: i32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_operator_competes_at_job_only() {
+        let root = std::env::temp_dir().join(format!("tl_op_{}", crate::pack::next_tmp_id()));
+        let job = root.join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        let probe = |cap| idle_headroom_at(&root, Some("/job"), cap);
+        assert_eq!(idle_headroom_at(&root, None, Some(800)), Some(800));
+        assert_eq!(probe(None), None);
+        assert_eq!(probe(Some(800)), Some(800));
+        let mb = 1024 * 1024u64;
+        std::fs::write(job.join("memory.current"), (300 * mb).to_string()).unwrap();
+        std::fs::write(job.join("memory.stat"), format!("inactive_file {}", 100 * mb)).unwrap();
+        assert_eq!(probe(Some(800)), Some(600));
+        assert_eq!(probe(Some(150)), Some(0));
+        std::fs::write(root.join("memory.high"), (1400 * mb).to_string()).unwrap();
+        std::fs::write(root.join("memory.current"), (900 * mb).to_string()).unwrap();
+        assert_eq!(probe(Some(800)), Some(500));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
 
     #[test]
     fn ancestor_pressure_sums_events_and_takes_the_largest_psi() {
