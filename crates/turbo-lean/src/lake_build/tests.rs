@@ -137,9 +137,12 @@ mod output_ownership {
         std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts/Controls.lean");
         let partly = crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, &lib("Assurance"), "app");
         let untouched = crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, &lib("App"), "app");
+        std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts/**");
+        let all_excluded = crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, &lib("Assurance"), "app");
         std::env::remove_var(crate::splitter::EXCLUDE_ENV);
         assert_eq!(partly, Some(vec!["@app/+Audit".to_string()]));
         assert_eq!(untouched, None, "a library with nothing excluded keeps its library seed");
+        assert_eq!(all_excluded, None, "a fully excluded library keeps its library seed (fail closed), never an empty seed list");
         assert_eq!(crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, &lib("Assurance"), "app"), None, "no excludes, no change");
         let owned: Vec<String> = crate::lake_build::cache::collect_project_lean_files(&root, false, None).into_iter()
             .filter_map(|f| super::freshness::owned_root_module(&cfg, f)).map(|(_, m)| m).collect();
