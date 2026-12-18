@@ -7196,7 +7196,7 @@ lean_lib «PrintAxioms» where
             };
             assert_eq!(run(&mut store)?, "10");
             let cfg = resolve_project_config(&root)?;
-            let exes = resolve_requested_exe_link_targets(&cfg, &[]).0;
+            let exes = resolve_requested_exe_link_targets(&cfg, &[])?.0;
             let tool = exes.iter().find(|t| t.lake_spec.ends_with("/tool:exe")).context("tool")?.clone();
             let other = exes.iter().find(|t| t.lake_spec.ends_with("/other:exe")).context("other")?.clone();
             let key = executable_link_cache_key(&cfg, tc, &tool)?.context("tool key")?;
