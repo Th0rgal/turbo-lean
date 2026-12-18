@@ -24764,6 +24764,7 @@ end Fixture
         assert!(refused("import Lean\n")?);
         fs::remove_file(dep.join(".lake/build/lib/lean/Lean.olean"))?;
         // B02-02: a prebuilt lookup that cannot be answered (permission) is not an absence.
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let lib = dep.join(".lake/build/lib/lean");
@@ -24779,7 +24780,12 @@ end Fixture
             "run_cmd pure ()\n", "#eval 1\n", "lean_lib Dyn := {}\n", "lean_lib Multi where\n  roots := #[`A,\n    `B]\n", "import Mathlib\n", "package verso where\n  buildDir := \"o\"\n",
             // B02-01: Lake reads a field split before `:=`; the namespace reader must not treat it as absent.
             "lean_lib Split where\n  roots\n    := #[`Hidden]\n", "lean_lib SplitG where\n  globs\n    := #[`Hidden]\n", "lean_exe splitexe where\n  root\n    := `Hidden\n",
-            "lean_lib Stray where\n  srcDir := \"x\"\n  precompileModules\n", "package verso where\n  buildDir\n    := \"o\"\n"] {
+            "lean_lib Stray where\n  srcDir := \"x\"\n  precompileModules\n", "package verso where\n  buildDir\n    := \"o\"\n",
+            // B02-07: a second field behind a depth-0 `;` (Lake's `sepByIndentSemicolon`), and a
+            // column-0 continuation line.
+            "lean_lib Semi where\n  srcDir := \"x\"; roots := #[`Hidden]\n",
+            "package verso where\n  srcDir := \"src/verso\"; buildDir := \"o\"\n",
+            "roots := #[`Hidden]\n"] {
             let cfg = if dynamic.starts_with("package ") { literal.replace("package verso where\n  srcDir := \"src/verso\"\n", dynamic) } else { format!("{literal}{dynamic}") };
             fs::write(dep.join("lakefile.lean"), cfg)?;
             assert!(refused("import Lean\n")?, "{dynamic}");
