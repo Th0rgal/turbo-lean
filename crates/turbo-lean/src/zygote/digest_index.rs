@@ -12,12 +12,14 @@
 //! - the stored `(size, mtime, ctime)` equal the fresh `fstat` exactly, and the object is a
 //!   regular file;
 //! - the device is proven to store sub-second timestamps and the `ctime` is older than
-//!   `STAT_TRUST_WINDOW_NS` (the `FILE_DIGEST_MEMO` trust rule), and the file is on a local
-//!   filesystem (no NFS/FUSE attribute-cache staleness across processes);
+//!   `STAT_TRUST_WINDOW_NS` (the `FILE_DIGEST_MEMO` trust rule), and the opened object is on a
+//!   local filesystem, classified by `fstatfs` on its descriptor, never by re-resolving the path
+//!   (no NFS/FUSE attribute-cache staleness across processes);
 //! - the row's MAC verifies under the store's replay HMAC key, for this row format and build.
 //!
 //! Rows are recorded only where `read_file_digest_opts` fills the process memo: pre/post `fstat`
-//! equal and the trust rule held when the read began. Any store or SQLite error is a miss.
+//! equal, the trust rule held when the read began, and the opened object is local. Any store or
+//! SQLite error is a miss.
 
 use super::*;
 use anyhow::Result;
@@ -29,6 +31,8 @@ use std::sync::{Mutex, OnceLock};
 
 /// Most observations buffered for one store before a flush (beyond that they are dropped).
 const MAX_PENDING_ROWS: usize = 1 << 18;
+/// Most rows one store's in-memory view holds; past it, the view restarts empty (C04-12).
+const MAX_PROCESS_ROWS: usize = 1 << 20;
 
 #[derive(Default)]
 struct IndexState {
@@ -38,6 +42,19 @@ struct IndexState {
     loaded_prefixes: HashSet<PathBuf>,
     rows: HashMap<FileDigestKey, CachedFileDigest>,
     pending: HashMap<FileDigestKey, CachedFileDigest>,
+}
+
+impl IndexState {
+    /// Adds rows to the in-memory view. Past `MAX_PROCESS_ROWS` the earlier view is dropped
+    /// first and its prefixes reload on demand, bounding a daemon that serves many projects.
+    fn admit(&mut self, rows: impl IntoIterator<Item = (FileDigestKey, CachedFileDigest)>) {
+        let rows: Vec<_> = rows.into_iter().collect();
+        if self.rows.len() + rows.len() > MAX_PROCESS_ROWS {
+            self.rows.clear();
+            self.loaded_prefixes.clear();
+        }
+        self.rows.extend(rows);
+    }
 }
 
 static INDEX: OnceLock<Mutex<HashMap<PathBuf, IndexState>>> = OnceLock::new();
@@ -207,7 +224,8 @@ impl DigestIndexSession {
                 };
                 match rows {
                     Some(Ok(rows)) => {
-                        st.rows.extend(rows.into_iter().filter_map(row_to_cached));
+                        st.admit(rows.into_iter().filter_map(row_to_cached));
+                        st.loaded_prefixes.extend(todo.iter().cloned());
                         true
                     }
                     // Retry these prefixes in a later session.
@@ -253,21 +271,28 @@ impl Drop for DigestIndexSession {
         let rows: Vec<FileDigestIndexRow> =
             pending.iter().filter_map(|(k, c)| cached_to_row(k, c)).collect();
         // Fail open: an unwritable store only loses persistence.
-        let _ = TurboStore::open_for_file_digest_index(&root)
+        let installed = TurboStore::open_for_file_digest_index(&root)
             .and_then(|store| store.install_file_digest_index_rows(&key, &rows));
+        // Installed rows join this process's view: their prefixes are already marked loaded, so
+        // after a process-memo eviction they would otherwise miss until a restart (C04-12).
+        if installed.is_ok() {
+            with_state(&root, |st| st.admit(pending));
+        }
     }
 }
 
 /// `read_file_digest_opts`' persistent lookup, after the process memo missed. `pre` is the fresh
-/// `fstat` of the handle opened at `key.0`; the caller already proved sub-second timestamps.
+/// `fstat` of `file`, the handle opened at `key.0`; the caller already proved sub-second
+/// timestamps. Locality is that of `file` itself, not of whatever `key.0` resolves to now.
 pub(super) fn persisted_digest_lookup(
     key: &FileDigestKey,
     pre: &OleanFileStatSig,
     parse_deps: bool,
+    file: &fs::File,
 ) -> Option<CachedFileDigest> {
     let root = active_root()?;
     if !(pre.ctime_ns() < wall_clock_ns() - STAT_TRUST_WINDOW_NS
-        && crate::shm_cache::path_is_on_local_fs(&key.0))
+        && crate::shm_cache::file_is_on_local_fs(file))
     {
         return None;
     }
@@ -276,13 +301,13 @@ pub(super) fn persisted_digest_lookup(
         .filter(|hit| hit.sig == *pre && (!parse_deps || hit.deps.is_some()))
 }
 
-/// Buffers an observation `read_file_digest_opts` just memoized (stable, trust rule held) for
-/// the active session's store.
-pub(super) fn persisted_digest_record(key: &FileDigestKey, entry: &CachedFileDigest) {
+/// Buffers an observation `read_file_digest_opts` just memoized (stable, trust rule held) through
+/// `file` for the active session's store, when `file` itself is on a local filesystem.
+pub(super) fn persisted_digest_record(key: &FileDigestKey, entry: &CachedFileDigest, file: &fs::File) {
     let Some(root) = active_root() else {
         return;
     };
-    if !crate::shm_cache::path_is_on_local_fs(&key.0) {
+    if !crate::shm_cache::file_is_on_local_fs(file) {
         return;
     }
     with_state(&root, |st| {
@@ -593,6 +618,109 @@ mod tests {
         assert_eq!(r.canon, fx.dir.join("c.bin"));
         assert_eq!(r.hash, hex(b"CCCC-content"));
         assert_eq!(fx.reads(), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    const NFS_SUPER_MAGIC: u64 = 0x6969;
+    #[cfg(target_os = "linux")]
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+    #[cfg(target_os = "linux")]
+    const EXT4_SUPER_MAGIC: u64 = 0xEF53;
+
+    /// Every object classified as filesystem type `ftype` on this thread.
+    #[cfg(target_os = "linux")]
+    fn classify_all(ftype: u64) -> crate::shm_cache::InjectedFsTypeGuard {
+        crate::shm_cache::inject_fs_type_for_test(move |_, _| Some(ftype))
+    }
+
+    /// C04-05: an opened object on a nonlocal filesystem (injected NFS or FUSE `f_type`) gets no
+    /// persisted write and no persisted hit, even for a row recorded while it was local.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn digest_index_nonlocal_fs_neither_hits_nor_writes() {
+        for (tag, remote) in [("nfs", NFS_SUPER_MAGIC), ("fuse", FUSE_SUPER_MAGIC)] {
+            let fx = Fixture::new(tag);
+            fs::write(fx.dir.join("r.bin"), b"remote").unwrap();
+            age_past_trust_window();
+            let read = |ftype: u64| {
+                let _c = classify_all(ftype);
+                fx.restart();
+                let _s = fx.session();
+                fx.read("r.bin").hash
+            };
+            assert_eq!(read(remote), hex(b"remote"));
+            assert_eq!((fx.reads(), fx.rows()), (1, 0), "{tag}: a nonlocal object is never persisted");
+            read(EXT4_SUPER_MAGIC);
+            read(EXT4_SUPER_MAGIC);
+            assert_eq!((fx.reads(), fx.rows()), (2, 1), "{tag}: a local object is persisted and served");
+            assert_eq!(read(remote), hex(b"remote"));
+            assert_eq!(fx.reads(), 3, "{tag}: a persisted row is never served to a nonlocal object");
+        }
+    }
+
+    /// C04-05: locality is that of the opened object. The file's directory rebound after the
+    /// open (to one holding a local object at the same name) neither gets the nonlocal opened
+    /// object persisted nor lends it a persisted hit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn digest_index_locality_is_of_the_opened_object_not_the_rebound_path() {
+        let fx = Fixture::new("rebind");
+        let (sub, orig, alt) = (fx.dir.join("sub"), fx.dir.join("sub.orig"), fx.dir.join("sub.alt"));
+        for (d, body) in [(&sub, "opened-object"), (&alt, "local-object")] {
+            fs::create_dir(d).unwrap();
+            fs::write(d.join("a.bin"), body).unwrap();
+        }
+        let opened_ino = fs::metadata(sub.join("a.bin")).unwrap().ino();
+        age_past_trust_window();
+        let read = || {
+            fx.restart();
+            let _s = fx.session();
+            fx.read("sub/a.bin").hash
+        };
+        // Opened object nonlocal, everything else local; `sub` is swapped right after the open.
+        let read_rebound = || {
+            let _c = crate::shm_cache::inject_fs_type_for_test(move |_, ino| {
+                Some(if ino == opened_ino { NFS_SUPER_MAGIC } else { EXT4_SUPER_MAGIC })
+            });
+            let (s, o, a) = (sub.clone(), orig.clone(), alt.clone());
+            digest_test_hooks::set("file_digest_after_open", move || {
+                fs::rename(&s, &o).unwrap();
+                fs::rename(&a, &s).unwrap();
+            });
+            let h = read();
+            digest_test_hooks::set("file_digest_after_open", || {});
+            fs::rename(&sub, &alt).unwrap();
+            fs::rename(&orig, &sub).unwrap();
+            h
+        };
+        assert_eq!(read_rebound(), hex(b"opened-object"));
+        assert_eq!((fx.reads(), fx.rows()), (1, 0), "a nonlocal opened object is never persisted");
+        {
+            let _c = classify_all(EXT4_SUPER_MAGIC);
+            assert_eq!(read(), hex(b"opened-object"));
+        }
+        assert_eq!((fx.reads(), fx.rows()), (2, 1));
+        assert_eq!(fs::metadata(sub.join("a.bin")).unwrap().ino(), opened_ino);
+        assert_eq!(read_rebound(), hex(b"opened-object"));
+        assert_eq!(fx.reads(), 3, "a rebound local path never lends its verdict to the opened object");
+    }
+
+    /// C04-12: rows a session installed join this process's view, so a later session serves them
+    /// after the process memo dropped them (their prefix is already loaded: no reload).
+    #[test]
+    fn digest_index_serves_own_writes_after_memo_eviction() {
+        let fx = Fixture::new("own");
+        fs::write(fx.dir.join("a.bin"), b"own-write").unwrap();
+        age_past_trust_window();
+        {
+            let _s = fx.session();
+            fx.read("a.bin");
+        }
+        assert_eq!((fx.reads(), fx.rows()), (1, 1));
+        FILE_DIGEST_MEMO.get().unwrap().lock().unwrap().retain(|k, _| !k.0.starts_with(&fx.dir));
+        let _s = fx.session();
+        assert_eq!(fx.read("a.bin").hash, hex(b"own-write"));
+        assert_eq!(fx.reads(), 1, "an installed row must be served without reading the file");
     }
 
     /// The import-side digest equals `compute_replayed_olean_ilean_digest` and keeps its

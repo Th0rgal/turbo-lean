@@ -1374,6 +1374,92 @@ thread_local! {
     static UNTRUSTED_SHM_BYPASS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
     static FORCE_NON_LOCAL_FS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Injected Linux `statfs::f_type` per classified object `(dev, ino)` (`None`: the real one).
+    #[cfg(test)]
+    static FS_TYPE_FOR_TEST: std::cell::RefCell<Option<Box<dyn Fn(u64, u64) -> Option<u64>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct InjectedFsTypeGuard;
+
+#[cfg(test)]
+impl Drop for InjectedFsTypeGuard {
+    fn drop(&mut self) {
+        FS_TYPE_FOR_TEST.with(|f| *f.borrow_mut() = None);
+    }
+}
+
+/// Mock filesystem-type classifier for this thread: `classify(dev, ino)` of the object being
+/// classified returns the `f_type` the kernel would report, or `None` for the real one.
+#[cfg(test)]
+pub(crate) fn inject_fs_type_for_test(classify: impl Fn(u64, u64) -> Option<u64> + 'static) -> InjectedFsTypeGuard {
+    FS_TYPE_FOR_TEST.with(|f| *f.borrow_mut() = Some(Box::new(classify)));
+    InjectedFsTypeGuard
+}
+
+#[cfg(test)]
+fn injected_fs_type(dev: u64, ino: u64) -> Option<u64> {
+    FS_TYPE_FOR_TEST.with(|f| f.borrow().as_ref().and_then(|c| c(dev, ino)))
+}
+
+/// Linux `statfs::f_type` magics of the local kernel filesystems `path_is_on_local_fs` admits.
+#[cfg(target_os = "linux")]
+fn linux_fs_type_is_local(ftype: u64) -> bool {
+    matches!(
+        ftype,
+        0xEF53       // EXT2/EXT3/EXT4_SUPER_MAGIC
+            | 0x58465342 // XFS_SUPER_MAGIC
+            | 0x9123683E // BTRFS_SUPER_MAGIC
+            | 0x01021994 // TMPFS_MAGIC
+            | 0x794C7630 // OVERLAYFS_SUPER_MAGIC
+            | 0x2FC12FC1 // ZFS_SUPER_MAGIC
+    )
+}
+
+/// `path_is_on_local_fs` for an already-open file: `fstatfs` on its descriptor classifies the
+/// filesystem of the opened object itself, so a pathname whose directory or mount is rebound
+/// after the open cannot change the verdict (C04-05). Failed classification is `false`.
+pub(crate) fn file_is_on_local_fs(file: &fs::File) -> bool {
+    #[cfg(test)]
+    if FORCE_NON_LOCAL_FS_FOR_TEST.with(|f| f.get()) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        #[cfg(test)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = file.metadata() else {
+                return false;
+            };
+            if let Some(ftype) = injected_fs_type(meta.dev(), meta.ino()) {
+                return linux_fs_type_is_local(ftype);
+            }
+        }
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` owns a valid descriptor for this call; `st` is a writable `statfs`.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+            return false;
+        }
+        linux_fs_type_is_local(st.f_type as u64)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+            return false;
+        }
+        (st.f_flags & (libc::MNT_LOCAL as u32)) != 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = file;
+        false
+    }
 }
 
 /// RAII guard that disables reading or writing new/widened shm digest caches while untrusted
@@ -1502,6 +1588,10 @@ pub(crate) fn path_is_on_local_fs(path: &Path) -> bool {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
         };
+        #[cfg(test)]
+        if let Some(ftype) = injected_fs_type(meta.dev(), meta.ino()) {
+            return linux_fs_type_is_local(ftype);
+        }
         let dev = meta.dev();
         let cache = LOCAL_FS_DEV_CACHE
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -1518,16 +1608,7 @@ pub(crate) fn path_is_on_local_fs(path: &Path) -> bool {
         if rc != 0 {
             return false;
         }
-        let ftype = st.f_type as u64;
-        let is_local = matches!(
-            ftype,
-            0xEF53       // EXT2/EXT3/EXT4_SUPER_MAGIC
-                | 0x58465342 // XFS_SUPER_MAGIC
-                | 0x9123683E // BTRFS_SUPER_MAGIC
-                | 0x01021994 // TMPFS_MAGIC
-                | 0x794C7630 // OVERLAYFS_SUPER_MAGIC
-                | 0x2FC12FC1 // ZFS_SUPER_MAGIC
-        );
+        let is_local = linux_fs_type_is_local(st.f_type as u64);
         if let Ok(mut g) = cache.lock() {
             if g.len() >= 256 {
                 g.clear();
