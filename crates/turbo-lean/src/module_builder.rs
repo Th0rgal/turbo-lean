@@ -22278,20 +22278,34 @@ end Fixture
                     // this lock, and the next process's locked sweep would delete it mid-use.
                     // Park the finished build under a FRESH `.private-*` sibling outside the
                     // sweep's `.build-*` prefix (one rename inside one directory, so no
-                    // cross-device move can bite; a fresh nonce name, never a cleared one, so
-                    // no live dir is removed), and own it like any private build: its owner
+                    // cross-device move can bite; the name is claimed with `create_dir` first,
+                    // so the rename lands on this process's own empty dir and no live dir is
+                    // removed or replaced), and own it like any private build: its owner
                     // lock keeps it alive until this process exits, and the unowned-dir sweep
                     // arm reclaims it after. No race with a sweeper: parking happens under
                     // the very template lock the sweep needs.
-                    let mut parked = Err(std::io::Error::new(std::io::ErrorKind::Other, "unreachable: no rename attempted"));
+                    let mut parked = Err(std::io::Error::new(std::io::ErrorKind::Other, "unreachable: no park attempted"));
                     for _ in 0..2 {
                         let candidate = private_prefetch_template_dir(&stable);
+                        // Claim the name before moving anything into it: `create_dir` fails
+                        // with `AlreadyExists` on a collision (as in
+                        // `build_private_prefetch_template_in`), where a bare `rename(2)`
+                        // would silently REPLACE another process's still-empty fresh claim.
+                        if let Err(e) = fs::create_dir(&candidate) {
+                            parked = Err(e);
+                            continue;
+                        }
                         match fs::rename(&dir, &candidate) {
                             Ok(()) => {
                                 parked = Ok(candidate);
                                 break;
                             }
-                            Err(e) => parked = Err(e),
+                            Err(e) => {
+                                // The rename moved nothing; drop this process's own empty
+                                // claim (`remove_dir` refuses a non-empty dir by contract).
+                                let _ = fs::remove_dir(&candidate);
+                                parked = Err(e);
+                            }
                         }
                     }
                     match parked {
