@@ -8989,7 +8989,9 @@ pub(super) fn walk_lean_names(dir: &Path, f: &mut dyn FnMut(&Path, &[String])) -
     walk_lean_names_watched(dir, f, &mut None, false)
 }
 
-/// `walk_lean_names`, also recording every directory it reads into `dirs`. `skip_lake_build`
+/// `walk_lean_names`, also recording every directory it reads, and every entry it skipped as a
+/// confirmed absence (a dangling symlink), into `dirs`: they are the caller's watch inputs, and
+/// an absent entry's signature reads `None` so nothing memoizes over it. `skip_lake_build`
 /// leaves the package's own `.lake/build` tree out: `of_packages` watches every directory it
 /// reads, and a build writes artifact directories there that hold no source, so watching them
 /// invalidates its memo on every build; `may_name_module_under` keeps the tree, since a
@@ -9012,11 +9014,17 @@ pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[Str
             if n == ".git" || ((n == "packages" || (skip_lake_build && n == "build")) && names.last().is_some_and(|l| l == ".lake")) { continue; }
             // A dangling symlink is a confirmed absence (`fs::metadata` follows it to a target
             // that is not there), like a missing directory above: a stale `.venv/bin/python3` or
-            // an editor's lock link must not read the whole walk as incomplete. Any other
-            // failure (race, permission, I/O) leaves the walk unknown.
+            // an editor's lock link must not read the whole walk as incomplete. It is still a
+            // watch input: its signature reads `None` while it dangles, so a caller's memo
+            // never stores a result that saw it, and a target that appears later is re-read
+            // instead of served stale. Any other failure (race, permission, I/O) leaves the
+            // walk unknown.
             let meta = match fs::metadata(&p) {
                 Ok(meta) => meta,
-                Err(e) if not_found(&e) => continue,
+                Err(e) if not_found(&e) => {
+                    if let Some(dirs) = dirs { dirs.push(p); }
+                    continue;
+                }
                 Err(_) => { ok = false; continue }
             };
             let is_dir = meta.is_dir();
@@ -16438,6 +16446,18 @@ mod tests {
         let si = SourceImports::of_packages([dir.as_path()]);
         assert!(si.read_all, "a dangling symlink is an absence, not an unreadable source");
         assert!(!si.may_import_package(&dir.join("nonexistent-dep"), None), "complete imports stay usable");
+        // The dangling entry is a watch input: its signature is `None` while it dangles, so
+        // nothing is memoized over it, and a target that appears later is read, never served
+        // stale from a memo that predates it.
+        let age = || std::thread::sleep(std::time::Duration::from_nanos(crate::zygote::STAT_TRUST_WINDOW_NS as u64 + 100_000_000));
+        age();
+        let w = SOURCE_IMPORT_WALKS.with(|c| c.get());
+        SourceImports::of_packages([dir.as_path()]);
+        SourceImports::of_packages([dir.as_path()]);
+        assert_eq!(SOURCE_IMPORT_WALKS.with(|c| c.get()) - w, 2, "a dangling entry blocks memoization");
+        fs::write(dir.join("missing-target"), "import NewDep\n")?;
+        let si2 = SourceImports::of_packages([dir.as_path()]);
+        assert!(si2.rels.contains("NewDep"), "a target that appears after the aged read is seen");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
