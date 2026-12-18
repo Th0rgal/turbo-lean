@@ -267,7 +267,7 @@ mod tests {
         fs::write(&root_olean, b"olean")?;
         let purge =
             || purge_elab_host_effect_artifacts_in_closure(&cfg, &[String::from("App.Use")]);
-        let default_digest = crate::splitter::current_kernel_policy_digest();
+        let default_digest = crate::splitter::current_policy_identity();
 
         // Untrusted: the env read in the `elab` body taints the module, and the closure is refused.
         assert!(spec_source_has_disallowed_elab_host_effects(
@@ -282,7 +282,7 @@ mod tests {
             assert!(!spec_source_has_disallowed_elab_host_effects(&cfg, &spec, search));
             assert!(!purge()?, "{trust}: a trusted closure needs no purge");
             assert!(ext_olean.exists() && root_olean.exists());
-            assert_ne!(crate::splitter::current_kernel_policy_digest(), default_digest);
+            assert_ne!(crate::splitter::current_policy_identity(), default_digest);
         }
 
         // An untrusted module of the same dependency is still refused beside a trusted one.
@@ -305,7 +305,7 @@ mod tests {
         assert!(ext_olean.exists(), "external `.olean`s stay untouched");
 
         set_trust("");
-        assert_eq!(crate::splitter::current_kernel_policy_digest(), default_digest);
+        assert_eq!(crate::splitter::current_policy_identity(), default_digest);
         unmark_trusted_snapshot_root(&dir);
         crate::zygote::purge_snapshot_dir(&dir);
         let _ = fs::remove_dir_all(&dir);
@@ -8210,7 +8210,7 @@ lean_lib Smoke where
         .unwrap();
         assert_eq!(
             hydrated_manifest.kernel_policy_digest,
-            crate::splitter::current_kernel_policy_digest()
+            crate::splitter::current_policy_identity()
         );
         assert!(
             !hydrated_manifest.modules["App/U.lean"].kernel_audited,
@@ -8775,7 +8775,7 @@ lean_lib Smoke where
             let cfg = resolve_project_config(&proj).unwrap();
             let (lp_env, _) = build_lean_search_path(&cfg, false);
             assert!(
-                !is_olean_replayed_in_store(store, &cfg, &lp_env, &dep_olean),
+                !is_olean_replayed_in_store(store, &cfg, &lp_env, "Dep.Bad", &dep_olean),
                 "{path}: forged `.olean` must never gain store DB replay authority"
             );
         };
@@ -8878,7 +8878,7 @@ lean_lib Smoke where
         forge_build(&dep_olean)?;
         let dep_olean_digest = compute_olean_artifact_set_digest(&dep_olean)?;
         let ws_inputs = workspace_lake_inputs_digest(&cfg)?;
-        let policy_dig = crate::splitter::current_kernel_policy_digest();
+        let policy_dig = crate::splitter::current_policy_identity();
         let forged_dep_manifest = serde_json::json!({
             "pkg_name": node.pkg_name,
             "toolchain": cfg.toolchain,
@@ -9383,6 +9383,9 @@ lean_lib Smoke where
             "pkg_config_digest": dep_pkg_cfg.config_digest,
             "workspace_config_digest": cfg_b.canonical_config_digest,
             "allowed_axioms": crate::splitter::allowed_axioms(),
+            // A manifest binds the policy identity it was written under (review B04-2B-01); an older
+            // manifest without one is stale, so the forgery must carry the current identity.
+            "kernel_policy_digest": crate::splitter::current_policy_identity(),
             "modules": {
                 "Std/Forge.lean": {
                     "src_blake3": blake3::hash(forge_src.as_bytes()).to_hex().to_string(),
@@ -14278,7 +14281,7 @@ root = "Main"
             "lake_inputs_digest": &ws_inputs,
             "workspace_config_digest": cfg.canonical_config_digest,
             "allowed_axioms": crate::splitter::allowed_axioms(),
-            "kernel_policy_digest": crate::splitter::current_kernel_policy_digest(),
+            "kernel_policy_digest": crate::splitter::current_policy_identity(),
             "modules": {
                 "Dep/Bad.lean": {
                     "src_blake3": blake3::hash(bad_src.as_bytes()).to_hex().to_string(),
@@ -14321,7 +14324,7 @@ root = "Main"
             ],
         )?;
         assert!(
-            !is_olean_replayed_in_store(&ext_store, &cfg, &lp_env, &dep_olean),
+            !is_olean_replayed_in_store(&ext_store, &cfg, &lp_env, "Dep.Bad", &dep_olean),
             "unauthenticated SQLite row must never grant replay authority"
         );
         let check_err = crate::check::evaluate_check_command_value(
@@ -14388,7 +14391,7 @@ root = "Main"
             ],
         )?;
         assert!(
-            !is_olean_replayed_in_store(&local_store, &cfg, &lp_env, &dep_olean),
+            !is_olean_replayed_in_store(&local_store, &cfg, &lp_env, "Dep.Bad", &dep_olean),
             "checkout-local store must never be accepted as replay authority"
         );
         let local_check_err = crate::check::evaluate_check_command_value(
@@ -14434,7 +14437,7 @@ root = "Main"
         let mid_olean = env_proj.join(".lake/build/lib/lean/Pkg/Mid.olean");
         let base_olean = env_proj.join(".lake/build/lib/lean/Pkg/Base.olean");
         assert!(
-            is_olean_replayed_in_store(&ext_store, &env_cfg, &env_lp, &mid_olean),
+            is_olean_replayed_in_store(&ext_store, &env_cfg, &env_lp, "Pkg.Mid", &mid_olean),
             "freshly audited Mid.olean must hold authenticated replay authority under Base v1"
         );
         fs::write(env_proj.join("Pkg/Base.lean"), "def k : Nat := 2\n")?;
@@ -14455,7 +14458,7 @@ root = "Main"
             String::from_utf8_lossy(&recompile_base.stderr)
         );
         assert!(
-            !is_olean_replayed_in_store(&ext_store, &env_cfg, &env_lp, &mid_olean),
+            !is_olean_replayed_in_store(&ext_store, &env_cfg, &env_lp, "Pkg.Mid", &mid_olean),
             "editing child Base.olean must invalidate parent Mid.olean replay authority"
         );
 
@@ -15913,7 +15916,7 @@ root = "Main"
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = PackageConfig {
+        let root_pkg = PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -16120,7 +16123,7 @@ root = "Main"
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = PackageConfig {
+        let root_pkg = PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -18854,6 +18857,7 @@ globs = ["Down.+"]
                 &store1,
                 &cfg1,
                 &lp1,
+                "Anc.Child",
                 &proj1.join(".lake/build/lib/lean/Anc/Child.olean")
             ),
             "unaccepted warm Child (`in_degree > 0` whose ancestor failed audit) must NEVER receive replayed authority"
@@ -23114,6 +23118,538 @@ lean_lib «Analysis» where
         fs::write(dir.join("App.lean"), "import DocGen4.Output\ndef a := 1\n")?;
         let err = format!("{:#}", resolve_project_config(&dir).expect_err("a new import of the `meta if` package must refuse"));
         assert!(err.contains("`meta if` in") && err.contains("may be imported"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// H-B10b: a left-out refused `lakefile.lean` is placed only when its output directories are
+    /// provably Lake's defaults. The real verso `6674cf83` config qualifies; every way to move outputs
+    /// or declare another package fails closed, including #819's `semi-top` and future-field cases.
+    #[test]
+    fn left_out_lakefile_keeps_default_output_dirs_only_when_provable_hb10b() -> Result<()> {
+        let verso = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/verso-6674cf83-lakefile.lean"))?;
+        let dir = make_temp_test_dir("hb10b_reader");
+        let check = |src: &str| -> Result<bool> {
+            fs::write(dir.join("lakefile.lean"), src)?;
+            Ok(dag::lakefile_lean_keeps_default_output_dirs(&dir.join("lakefile.lean")))
+        };
+        let res = (|| -> Result<()> {
+            assert!(check(&verso)?, "verso 6674cf83 keeps the default output directories");
+            assert!(dag::resolve_package_config_file(&dir, false, None).is_err(), "the full static reader still refuses verso");
+            assert!(dag::left_out_package_output_dirs(&dir, None).is_some_and(|d| d[0] == dir.join(".lake/build") && d.len() == 5));
+            let in_pkg = |field: &str| verso.replacen("package verso where\n", &format!("package verso where\n  {field}\n"), 1);
+            for (case, src) in [
+                ("escaping buildDir", in_pkg("buildDir := \"../..\"")),
+                ("literal irDir", in_pkg("irDir := \"out/ir\"")),
+                ("future field", in_pkg("futureDir := \"x\"")),
+                ("split field", in_pkg("buildDir\n    := \"x\"")),
+                ("second package", format!("{verso}\npackage other\n")),
+                ("indented package", format!("{verso}\n  package other\n")),
+                ("package attribute", format!("{verso}\n@[package] def p : PackageConfig := {{}}\n")),
+                ("unknown attribute", format!("{verso}\n@[my_attr] def q := 1\n")),
+                ("#eval", format!("{verso}\n#eval (1 : Nat)\n")),
+                ("macro", format!("{verso}\nmacro \"m\" : command => `(def m := 1)\n")),
+                ("meta", format!("{verso}\nmeta def r := 1\n")),
+                ("local notation", format!("{verso}\nlocal notation \"x\" => 1\n")),
+                ("import", format!("import Foo\n{verso}")),
+                ("semi-top", format!("{verso}\ndef a : Nat := Id.run do let x := 1; pure x\n")),
+                ("braced package", verso.replacen("package verso where\n", "package verso := {}\n", 1)),
+                ("parenthesized package", verso.replacen("package verso where\n", "package verso (cfg)\n", 1)),
+                ("no package", verso.replacen("package verso where\n", "\n", 1)),
+                // Review B04-p1 item 1: a bare `package` continued on an indented line.
+                ("where on the next line", verso.replacen("package verso where\n", "package verso\n  where\n  buildDir := \"../../escape\"\n", 1)),
+                ("braces on the next line", verso.replacen("package verso where\n", "package verso\n  { buildDir := \"../../escape\" }\n", 1)),
+                // Item 2: namespace-qualified commands are not field projections.
+                ("_root_.initialize", format!("{verso}\n_root_.initialize x : IO.Ref Nat ← IO.mkRef 0\n")),
+                ("_root_.run_cmd", format!("{verso}\ndef k := 1\n_root_.run_cmd pure ()\n")),
+                ("Lake.DSL.package", format!("{verso}\nLake.DSL.package other\n")),
+                ("projected package", format!("{verso}\ndef q := pkg.package\n")),
+            ] {
+                assert!(!check(&src)?, "{case} must fail closed");
+            }
+            // A lowercase receiver's field projection named like a command word is not the command.
+            assert!(check(&format!("{verso}\ndef z (pkg : Lake.Package) := pkg.prefix\n"))?);
+            // A bare `package` followed by a column-0 command is fine.
+            assert!(check(&verso.replacen("package verso where\n", "package verso\n\n@[default_target]\nlean_lib Extra\n", 1))?);
+            // A `;` inside brackets, a doc comment, a string or an indented command body is not a
+            // column-0 separator.
+            assert!(check(&format!("{verso}\ndef e : IO Unit := do\n  let x ← pure 1; pure ()\n"))?);
+            assert!(check(&format!("{verso}\ndef b : List Nat := [1, 2]\n/-- a; b -/\ndef c := \"x; y\"\n"))?);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// H-B11a' Mechanism A: a clean git-pinned dependency module whose only host effect is an
+    /// untraced `include_str` reuses Lake's `.olean` exactly when that `.olean` embeds the tracked
+    /// asset's current bytes and is not older than it; the cached and raw verdicts always agree.
+    #[test]
+    fn pinned_include_str_reuse_requires_embedded_current_tracked_asset_hb11a() -> Result<()> {
+        if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
+        let dir = make_temp_test_dir("hb11a_include");
+        let dep = dir.join(".lake/packages/dep");
+        fs::create_dir_all(dep.join("Dep"))?;
+        fs::create_dir_all(dep.join("widget"))?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dep.join(".gitignore"), "/.lake/\n/widget/gen.js\n")?;
+        fs::write(dep.join("widget/a.js"), "export const a = 1; // ✓\n")?;
+        let src_of = |path: &str| format!("def js : String := include_str \"..\" / {}\n", path.split('/').map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(" / "));
+        fs::write(dep.join("Dep/Asset.lean"), src_of("widget/a.js"))?;
+        let git = |args: &[&str]| -> Result<String> {
+            let out = crate::trusted_tools::git(&dep)?.arg("-C").arg(&dep).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        assert!(crate::trusted_tools::git(&dep)?.args(["init", "-q"]).arg(&dep).status()?.success());
+        let commit = |msg: &str| -> Result<String> {
+            git(&["add", "."])?;
+            git(&["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-qm", msg])?;
+            git(&["rev-parse", "HEAD"])
+        };
+        let res = (|| -> Result<()> {
+            let rev1 = commit("init")?;
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+            fs::write(dir.join("App.lean"), "import Dep.Asset\n")?;
+            let pin = |rev: &str| fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "dep", "rev": "{rev}", "url": "https://example.invalid/dep", "inherited": false, "configFile": "lakefile.toml"}}]}}"#));
+            pin(&rev1)?;
+            let reset = || { crate::module_builder::clear_clean_git_pin_memo(); crate::module_builder::reset_lake_inputs_tag_memo(); };
+            let cfg = resolve_project_config(&dir)?;
+            let olean = dep.join(".lake/build/lib/lean/Dep/Asset.olean");
+            fs::create_dir_all(olean.parent().context("olean dir")?)?;
+            let compile = || -> Result<()> {
+                let out = Command::new(&cfg.lean_bin).current_dir(&dep).arg("-o").arg(&olean).arg("Dep/Asset.lean").output()?;
+                anyhow::ensure!(out.status.success(), "lean failed: {} {}", cfg.lean_bin.display(), String::from_utf8_lossy(&out.stderr));
+                Ok(())
+            };
+            compile()?;
+            // Verdicts on both paths; they must agree.
+            let verdict = |cfg: &ProjectConfig| -> Result<bool> {
+                reset();
+                let src = dep.join("Dep/Asset.lean");
+                let raw = fs::read_to_string(&src)?;
+                let an = load_source_analysis_cached(&src)?;
+                let cached = source_ineligible_for_stamp_reuse_from_analysis(cfg, &dep, "Dep.Asset", &src, &an);
+                let uncached = source_ineligible_for_stamp_reuse(cfg, &dep, "Dep.Asset", &src, &raw);
+                anyhow::ensure!(cached == uncached, "cached/raw verdicts diverge: {cached} vs {uncached}");
+                Ok(!cached)
+            };
+            assert!(verdict(&cfg)?, "a fresh embed of a tracked, confined asset is reusable");
+            // Review B04-p2a item 6: such reuse relies on Mechanism A, so it is never flattened into a
+            // trusted publication.
+            crate::module_builder::clear_clean_git_pin_memo();
+            assert!(reuse_relies_on_host_effect_audits(&cfg, &dep, "Dep.Asset", &dep.join("Dep/Asset.lean"), &fs::read_to_string(dep.join("Dep/Asset.lean"))?));
+            // Asset-only revision update with Lake's stale `.olean` kept (Lake's trace misses it).
+            fs::write(dep.join("widget/a.js"), "export const a = 2;\n")?;
+            let rev2 = commit("asset only")?;
+            pin(&rev2)?;
+            let cfg2 = resolve_project_config(&dir)?;
+            assert!(!verdict(&cfg2)?, "a stale .olean after an asset-only update is refused");
+            // Content check alone: the asset made older than the stale `.olean`.
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            fs::File::options().write(true).open(dep.join("widget/a.js"))?.set_modified(old)?;
+            assert!(!verdict(&cfg2)?, "the stale .olean does not embed the current asset");
+            // Rebuilt: reusable again; then the mtime check alone (asset newer than the `.olean`).
+            compile()?;
+            assert!(verdict(&cfg2)?);
+            let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            fs::File::options().write(true).open(dep.join("widget/a.js"))?.set_modified(newer)?;
+            assert!(!verdict(&cfg2)?, "an asset newer than the .olean is refused");
+            fs::File::options().write(true).open(dep.join("widget/a.js"))?.set_modified(old)?;
+            assert!(verdict(&cfg2)?);
+            // Variants of the include itself, each committed so the checkout stays clean and pinned.
+            for (case, setup, include) in [
+                ("untracked (ignored) asset", "widget/gen.js", "widget/gen.js"),
+                ("asset under .lake", ".lake/x.js", ".lake/x.js"),
+                ("symlinked asset", "widget/link.js", "widget/link.js"),
+                ("escaping the package", "", "../../outside.js"),
+                ("`..` after a name", "widget/b.js", "widget/../widget/b.js"),
+            ] {
+                if case == "symlinked asset" { std::os::unix::fs::symlink("a.js", dep.join(setup))?; }
+                else if !setup.is_empty() { fs::write(dep.join(setup), "export const a = 2;\n")?; }
+                if case == "escaping the package" { fs::write(dir.join(".lake/outside.js"), "x")?; }
+                fs::write(dep.join("Dep/Asset.lean"), src_of(include))?;
+                let rev = commit(case)?;
+                pin(&rev)?;
+                let cfg_v = resolve_project_config(&dir)?;
+                let _ = compile();
+                assert!(!verdict(&cfg_v)?, "{case} must be refused");
+            }
+            // Exactly one site: two embedded files could have swapped contents. And the module's own
+            // text may not hold the asset (its string object could come from that literal).
+            for (case, src) in [
+                ("two sites", "def js := include_str \"..\" / \"widget\" / \"a.js\"\ndef js2 := include_str \"..\" / \"widget\" / \"b.js\"\n".to_string()),
+                ("asset text in the source", format!("def js := include_str \"..\" / \"widget\" / \"a.js\"\ndef dup := {:?}\n", fs::read_to_string(dep.join("widget/a.js"))?)),
+            ] {
+                fs::write(dep.join("Dep/Asset.lean"), src)?;
+                let rev = commit(case)?;
+                pin(&rev)?;
+                let cfg_v = resolve_project_config(&dir)?;
+                compile()?;
+                assert!(!verdict(&cfg_v)?, "{case} must be refused");
+            }
+            for src in [
+                "def b : ByteArray := include_bin \"x\"\n",
+                "def s : Option String := include_str? \"x\"\n",
+                "def s : String := include_str (\"x\" ++ \"y\")\n",
+                // Review B04-p2a item 1 counterexamples.
+                "def s : String := include_str \"x\" ++ \"y\"\n",
+                "def a := include_str \"first\"\ndef b := include_str«p»\n",
+                "def a := Lean.include_str \"x\"\n",
+                "def a := include_str \"x\"\n  ++ \"y\"\n",
+                "def a := include_str \"x\" /\n  \"y\"\n",
+                "def a := include_str \"x\" <| \"y\"\n",
+                "def a := \"include_str\"\n",
+                "def a := include_str \"x/y\"\n",
+            ] {
+                assert!(crate::splitter::extract_include_str_paths_strict(src).is_none(), "{src}");
+            }
+            assert_eq!(crate::splitter::extract_include_str_paths_strict("structure W where js : String\ndef w : W where\n  js := include_str \"..\" / \"widget\" / \"a.js\"\n\ndef next := 1\n"), Some(vec![PathBuf::from("../widget/a.js")]));
+            assert_eq!(crate::splitter::extract_include_str_paths_strict("def p := (include_str \"a\", include_str \"b\")\n").map(|v| v.len()), Some(2));
+            assert!(!olean_embeds_lean_string(b"abc", b"abc"), "a bare substring is not a string object");
+            let obj = |rc: [u8; 4], tag: u8| -> Vec<u8> {
+                let mut v = rc.to_vec();
+                v.extend_from_slice(&[1, 0, 0, tag]);
+                for n in [4u64, 4, 3] { v.extend_from_slice(&n.to_le_bytes()); }
+                v.extend_from_slice(b"abc\0");
+                v
+            };
+            assert!(olean_embeds_lean_string(&obj([0; 4], 249), b"abc"));
+            assert!(!olean_embeds_lean_string(&obj([0; 4], 248), b"abc"), "another object kind");
+            assert!(!olean_embeds_lean_string(&obj([1, 0, 0, 0], 249), b"abc"), "not a persistent object");
+            let mut zero_cs = obj([0; 4], 249);
+            zero_cs[4] = 0;
+            assert!(!olean_embeds_lean_string(&zero_cs, b"abc"), "m_cs_sz must be 1");
+            let mut misaligned = vec![0u8];
+            misaligned.extend(obj([0; 4], 249));
+            assert!(!olean_embeds_lean_string(&misaligned, b"abc"), "objects are 8-byte aligned");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// H-B11a' Mechanism B: a reviewed clean pinned module is reused only at exactly its reviewed
+    /// source digest, on both the cached and raw paths, never in untrusted mode; sources that use its
+    /// invoking syntax or call its host-reading helpers keep reading host state in both detectors.
+    #[test]
+    fn audited_pinned_module_reuse_is_digest_exact_and_keeps_importer_taint_hb11a() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let header = fs::read_to_string(fixtures.join("mathlib-b19a33db-Linter-Header.lean"))?;
+        let frontend = fs::read_to_string(fixtures.join("batteries-18769424-Linter-Frontend.lean"))?;
+        assert!(crate::splitter::audited_pinned_module("Mathlib.Tactic.Linter.Header", blake3::hash(header.as_bytes()).as_bytes()).is_some());
+        assert!(crate::splitter::audited_pinned_module("Batteries.Linter.Frontend", blake3::hash(frontend.as_bytes()).as_bytes()).is_some());
+        assert!(crate::splitter::audited_pinned_module("Batteries.Linter.Frontend", blake3::hash(header.as_bytes()).as_bytes()).is_none(), "digest is per module");
+        assert!(crate::splitter::pinned_dep_source_may_read_host_state(&header), "unaudited, the source still reads host state");
+        // Importers keep the taint: invoking syntax or a helper call anywhere.
+        for src in ["#lint", "#list_linters in\ndef a := 1", "open Mathlib.Linter in\ndef f : IO Bool := isInLibraryRoot \"x\" `A",
+            "namespace Mathlib\nrun_cmd do let _ ← Linter.isInLibraryRoot \"Mathlib.lean\" `A\nend Mathlib",
+            "export Mathlib.Linter (isInLibraryRoot)", "def w := Batteries.Linter.lintCore",
+            // Review B04-2B-03: deprecated compatibility aliases and the other public helpers.
+            "def w := Batteries.Tactic.Lint.lintCore", "open Batteries.Tactic.Lint in\ndef w := mapOnWorkers",
+            // Chief Architect counterexamples on 0b37ae17 (the in-module deprecated aliases).
+            "def x := Batteries.Tactic.Lint.lintCore #[] #[]",
+            "open Batteries.Tactic.Lint in\nrun_cmd do let _ ← groupedByFilename {} true",
+            "open Batteries.Tactic.Lint in\nrun_cmd do let _ ← lintCore #[] #[]",
+            "open Batteries.Tactic.Lint in\ndef f := formatLinterResults",
+            "def t := Batteries.Linter.traceLintCore", "def d := Batteries.Linter.lintDecl"] {
+            assert!(crate::splitter::pinned_dep_source_may_read_host_state(src), "{src}");
+            assert!(crate::splitter::source_may_read_host_state(src), "{src}");
+        }
+        assert!(!crate::splitter::pinned_dep_source_may_read_host_state("def lint := 1\ntheorem t : True := trivial\n"), "a word is not the `#lint` command");
+        // A same-named helper of another namespace (a project's own Mathlib-shaped linter) is not one.
+        assert!(!crate::splitter::pinned_dep_source_may_read_host_state("open Lean Elab Command Linter\nnamespace DepLint\ndef headerLinter : Linter where run := fun _ => pure ()\nend DepLint\n"));
+        if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
+        let dir = make_temp_test_dir("hb11a_audit");
+        let dep = dir.join(".lake/packages/mathlib");
+        let rel = "Mathlib/Tactic/Linter/Header.lean";
+        fs::create_dir_all(dep.join("Mathlib/Tactic/Linter"))?;
+        fs::write(dep.join("lakefile.toml"), "name = \"mathlib\"\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n[[lean_lib]]\nname = \"Batteries\"\nglobs = [\"Batteries.+\"]\n")?;
+        fs::create_dir_all(dep.join("Batteries/Linter"))?;
+        fs::write(dep.join("Batteries/Linter/Frontend.lean"), &frontend)?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dep.join(".gitignore"), "/.lake/\n")?;
+        fs::write(dep.join(rel), &header)?;
+        let git = |args: &[&str]| -> Result<String> {
+            let out = crate::trusted_tools::git(&dep)?.arg("-C").arg(&dep).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        assert!(crate::trusted_tools::git(&dep)?.args(["init", "-q"]).arg(&dep).status()?.success());
+        let commit = |msg: &str| -> Result<String> {
+            git(&["add", "."])?;
+            git(&["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-qm", msg])?;
+            git(&["rev-parse", "HEAD"])
+        };
+        let res = (|| -> Result<()> {
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+            fs::write(dir.join("App.lean"), "import Mathlib.Tactic.Linter.Header\n")?;
+            let pin = |rev: &str| fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "mathlib", "rev": "{rev}", "url": "https://example.invalid/mathlib", "inherited": false, "configFile": "lakefile.toml"}}]}}"#));
+            let verdict_of = |cfg: &ProjectConfig, module: &str, file: &str| -> Result<bool> {
+                crate::module_builder::clear_clean_git_pin_memo();
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                let src = dep.join(file);
+                let raw = fs::read_to_string(&src)?;
+                let an = load_source_analysis_cached(&src)?;
+                let cached = source_ineligible_for_stamp_reuse_from_analysis(cfg, &dep, module, &src, &an);
+                let uncached = source_ineligible_for_stamp_reuse(cfg, &dep, module, &src, &raw);
+                anyhow::ensure!(cached == uncached, "{module}: cached/raw verdicts diverge: {cached} vs {uncached}");
+                Ok(!cached)
+            };
+            let verdict = |cfg: &ProjectConfig| verdict_of(cfg, "Mathlib.Tactic.Linter.Header", rel);
+            let frontend_rel = "Batteries/Linter/Frontend.lean";
+            pin(&commit("reviewed")?)?;
+            let cfg = resolve_project_config(&dir)?;
+            assert!(verdict(&cfg)?, "the reviewed source at its digest is reused");
+            assert!(verdict_of(&cfg, "Batteries.Linter.Frontend", frontend_rel)?, "both reviewed fixtures are reused");
+            assert!(!crate::splitter::pinned_dep_source_may_read_host_state(&frontend) || !verdict_of(&cfg, "Batteries.Linter.Other", frontend_rel)?, "an entry is per module name");
+            let mut untrusted = cfg.clone();
+            untrusted.is_untrusted = true;
+            assert!(!verdict(&untrusted)?, "never in untrusted mode");
+            assert!(!verdict_of(&untrusted, "Batteries.Linter.Frontend", frontend_rel)?);
+            fs::write(dep.join(rel), format!("{header}\n-- one more line\n"))?;
+            fs::write(dep.join(frontend_rel), format!("{frontend}\n-- one more line\n"))?;
+            pin(&commit("not the reviewed bytes")?)?;
+            let cfg2 = resolve_project_config(&dir)?;
+            assert!(!verdict(&cfg2)?, "any other source is judged by the detectors (still reads host state)");
+            assert!(!verdict_of(&cfg2, "Batteries.Linter.Frontend", frontend_rel)?);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// Review B04-2B-01/04: the audited-module table is part of the policy identity every persistent
+    /// host-effect-dependent record binds (and of the stored module audit policy), so changing the table
+    /// invalidates them; the user-facing kernel policy digest keeps its empty default; the table's
+    /// canonical encoding separates `invoked_by` from `host_helpers`.
+    #[test]
+    fn audited_table_change_changes_every_policy_identity_hb11a() {
+        use crate::splitter::{audited_pinned_modules_policy, current_kernel_policy_digest, current_policy_identity, with_audited_pinned_modules, AuditedPinnedModule};
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_test_dir("hb11a_policy");
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"M\"\n").unwrap();
+        fs::write(dir.join("M.lean"), "def m := 1\n").unwrap();
+        let cfg = resolve_project_config(&dir).expect("config");
+        let (identity, kernel, table, audit) = (current_policy_identity(), current_kernel_policy_digest(), audited_pinned_modules_policy(), crate::zygote::compute_module_audit_policy_digest(&cfg, "M"));
+        static OTHER: &[AuditedPinnedModule] = &[AuditedPinnedModule { module: "X.Y", source_blake3: "00", invoked_by: &["#x"], host_helpers: &[], review: "r" }];
+        with_audited_pinned_modules(OTHER, || {
+            assert_ne!(current_policy_identity(), identity, "a table change invalidates policy-dependent records");
+            assert_ne!(crate::zygote::compute_module_audit_policy_digest(&cfg, "M"), audit, "and stored audit authority");
+            assert_ne!(audited_pinned_modules_policy(), table);
+            assert_eq!(current_kernel_policy_digest(), kernel, "the user-facing kernel policy digest is unchanged");
+        });
+        static SHIFT_A: &[AuditedPinnedModule] = &[AuditedPinnedModule { module: "M", source_blake3: "00", invoked_by: &["a", "b"], host_helpers: &[], review: "" }];
+        static SHIFT_B: &[AuditedPinnedModule] = &[AuditedPinnedModule { module: "M", source_blake3: "00", invoked_by: &["a"], host_helpers: &[("b", "")], review: "" }];
+        let a = with_audited_pinned_modules(SHIFT_A, audited_pinned_modules_policy);
+        let b = with_audited_pinned_modules(SHIFT_B, audited_pinned_modules_policy);
+        assert_ne!(a, b, "collection boundaries are encoded");
+        assert!(!identity.is_empty(), "the policy identity is never empty");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// H-B11a' diagnostic (`TL_DIAG_INCLUDES=<file,..>`): the strict include scan and literal decoding.
+    #[test]
+    #[ignore]
+    fn diag_strict_includes_hb11a() -> Result<()> {
+        let Ok(files) = std::env::var("TL_DIAG_INCLUDES") else { return Ok(()) };
+        for f in files.split(',') {
+            let src = fs::read_to_string(f)?;
+            eprintln!("INC {:?} literals_ok={} {f}", crate::splitter::extract_include_str_paths_strict(&src), decoded_lean_string_literals(&crate::splitter::strip_lean_comments(&src)).is_some());
+        }
+        Ok(())
+    }
+
+    /// H-B11a' diagnostic (`TL_DIAG_B3=<file,file,..>`): BLAKE3 of source files for audit entries.
+    #[test]
+    #[ignore]
+    fn diag_blake3_files_hb11a() -> Result<()> {
+        let Ok(files) = std::env::var("TL_DIAG_B3") else { return Ok(()) };
+        for f in files.split(',') { eprintln!("B3 {} {f}", blake3::hash(&fs::read(f)?).to_hex()); }
+        Ok(())
+    }
+
+    /// H-B11a' diagnostic (`TL_DIAG_CLOSURE=<project dir>`, `TL_DIAG_CLOSURE_ROOT=<module>`): the
+    /// dependency modules in a module's import closure that the host-effect gate refuses.
+    #[test]
+    #[ignore]
+    fn diag_refused_in_import_closure_hb11a() -> Result<()> {
+        let (Ok(dir), Ok(root)) = (std::env::var("TL_DIAG_CLOSURE"), std::env::var("TL_DIAG_CLOSURE_ROOT")) else { return Ok(()) };
+        let cfg = resolve_project_config(Path::new(&dir).canonicalize()?.as_path())?;
+        let (mut seen, mut todo, mut refused) = (std::collections::BTreeSet::new(), vec![root], Vec::new());
+        while let Some(m) = todo.pop() {
+            if !seen.insert(m.clone()) { continue; }
+            let Some(spec) = cfg.dep_pkgs.iter().find_map(|p| resolve_module_in_package(p, false, &m)) else { continue };
+            let src = fs::read_to_string(&spec.src_path)?;
+            if spec_source_has_disallowed_elab_host_effects(&cfg, &spec, &src) {
+                refused.push(format!("{m} (pinned_reads={} include={})", crate::splitter::pinned_dep_source_may_read_host_state(&src), freshness::source_uses_include_str(&src)));
+            }
+            todo.extend(parse_header_info(&src).imports);
+        }
+        eprintln!("CLOSURE modules={} refused={}", seen.len(), refused.len());
+        for r in refused { eprintln!("CLOSURE refused {r}"); }
+        Ok(())
+    }
+
+    /// H-B11a' diagnostic (`TL_DIAG_D9=<project dir>`, `TL_DIAG_D9_MODS=A,B,..`): how the host-effect
+    /// detectors classify given dependency modules of a real workspace.
+    #[test]
+    #[ignore]
+    fn diag_d9_root_causes_hb11a() -> Result<()> {
+        let (Ok(dir), Ok(mods)) = (std::env::var("TL_DIAG_D9"), std::env::var("TL_DIAG_D9_MODS")) else { return Ok(()) };
+        let cfg = resolve_project_config(Path::new(&dir).canonicalize()?.as_path())?;
+        for m in mods.split(',') {
+            let Some(spec) = cfg.dep_pkgs.iter().find_map(|p| resolve_module_in_package(p, false, m)) else { eprintln!("D9 {m}: unresolved"); continue };
+            let src = fs::read_to_string(&spec.src_path)?;
+            let root = canonicalize_dir_cached(&spec.pkg_root).unwrap_or(spec.pkg_root.clone());
+            let clean = pkg_root_is_clean_git_pinned_dep(&cfg, &root);
+            let hdr = parse_header_info(&src);
+            eprintln!("D9 {m}: clean_pinned={clean} pinned_reads={} reads={} include={} exec={} disallowed={} imports={:?}",
+                crate::splitter::pinned_dep_source_may_read_host_state(&src), crate::splitter::source_may_read_host_state(&src),
+                freshness::source_uses_include_str(&src), crate::splitter::source_may_execute_elab_host_effects(&src, false),
+                spec_source_has_disallowed_elab_host_effects(&cfg, &spec, &src), hdr.imports);
+        }
+        Ok(())
+    }
+
+    /// H-B10b diagnostic (`TL_DIAG_REFUSED=<dir with *-lakefile.{lean,toml}>`): why the dependency-mode
+    /// parser refuses a real config.
+    #[test]
+    #[ignore]
+    fn diag_refused_dependency_configs_hb10b() -> Result<()> {
+        let Ok(src) = std::env::var("TL_DIAG_REFUSED") else { return Ok(()) };
+        for entry in fs::read_dir(&src)? {
+            let path = entry?.path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let Some((pkg, ext)) = name.split_once("-lakefile.") else { continue };
+            let dir = make_temp_test_dir(&format!("hb10b_{pkg}"));
+            fs::write(dir.join(format!("lakefile.{ext}")), fs::read(&path)?)?;
+            let r = dag::resolve_package_config_file(&dir, false, None);
+            match r {
+                Ok(c) => eprintln!("DIAG {pkg}: OK output_ownership_known={} output_dirs_known={} build_dir={:?} unsupported={:?}", c.output_ownership_known, c.output_dirs_known, c.build_dir, c.unsupported),
+                Err(e) => eprintln!("DIAG {pkg}: ERR {e:#}"),
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// H-B10b diagnostic (`TL_DIAG_PROJECT=<dir>`): config resolution and the check-layout preflight on
+    /// a real workspace tree.
+    #[test]
+    #[ignore]
+    fn diag_project_ownership_hb10b() -> Result<()> {
+        let Ok(dir) = std::env::var("TL_DIAG_PROJECT") else { return Ok(()) };
+        let dir = Path::new(&dir).canonicalize()?;
+        match resolve_project_config(&dir) {
+            Ok(cfg) => {
+                eprintln!("DIAG deps: {:?}", cfg.dep_pkgs.iter().map(|p| (p.name.clone(), p.output_ownership_known, p.output_dirs_known, p.unsupported.clone().map(|u| u.chars().take(120).collect::<String>()))).collect::<Vec<_>>());
+                eprintln!("DIAG manifest: {:?}", cfg.manifest_packages.iter().map(|m| m.name.clone()).collect::<Vec<_>>());
+            }
+            Err(e) => eprintln!("DIAG resolve ERR {e:#}"),
+        }
+        eprintln!("DIAG layout {:?}", crate::lake_build::validate_check_layout(&dir).map_err(|e| format!("{e:#}")));
+        Ok(())
+    }
+
+    /// H-B10 (teorth/analysis): only dependencies whose modules are imported, transitively from the
+    /// root, need their Lake recipes; verso's own dependencies (`MD4Lean`, `leansqlite`, ...) are not.
+    #[test]
+    fn unimported_dependencies_need_no_lake_recipes_hb10() -> Result<()> {
+        let dir = make_temp_test_dir("hb10_needed");
+        let pkgs = ["dep", "other", "native", "lonely"];
+        for (name, lib, src) in [("dep", "Dep", "import Other.X\n"), ("other", "Other", "def o := 1\n"), ("native", "Native", "def n := 1\n"), ("lonely", "Lonely", "import Native\n")] {
+            let d = dir.join(".lake/packages").join(name);
+            fs::create_dir_all(d.join(lib))?;
+            fs::write(d.join("lakefile.toml"), format!("name = \"{name}\"\n[[lean_lib]]\nname = \"{lib}\"\n"))?;
+            fs::write(d.join(format!("{lib}.lean")), src)?;
+            fs::write(d.join(format!("{lib}/X.lean")), "def x := 1\n")?;
+        }
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        let entries: Vec<String> = pkgs.iter().map(|n| format!(r#"{{"type": "path", "scope": "", "name": "{n}", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/{n}", "configFile": "lakefile.toml"}}"#)).collect();
+        fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{}]}}"#, entries.join(", ")))?;
+        fs::write(dir.join("App.lean"), "import Dep\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let needed = dag::packages_imported_from_root(&cfg).context("complete walk")?;
+        let named = |n: &str| cfg.dep_pkgs.iter().find(|p| p.name == n).map(|p| needed.contains(&p.pkg_root)).unwrap();
+        // root -> Dep -> Other.X (transitive); Native is imported only by the unimported `lonely`.
+        assert!(needed.contains(&cfg.root_pkg.pkg_root) && named("dep") && named("other"), "{needed:?}");
+        assert!(!named("native") && !named("lonely"), "{needed:?}");
+        // Once a needed package imports it, it is needed.
+        fs::write(dir.join("App.lean"), "import Dep\nimport Native\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let needed = dag::packages_imported_from_root(&cfg).context("complete walk")?;
+        assert!(cfg.dep_pkgs.iter().any(|p| p.name == "native" && needed.contains(&p.pkg_root)));
+        // An incomplete walk means "all needed".
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join(".lake/packages/dep/Dep");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+            let denied = fs::read_dir(&locked).is_err();
+            let r = dag::packages_imported_from_root(&cfg);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+            if denied { assert!(r.is_none(), "an unreadable needed package means every dependency may be needed"); }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// H-B10, teorth/analysis' shape: a refused, unimported `verso` is deferred, and the native
+    /// recipe of a dependency only verso uses (`leansqlite`'s dynamic `extern_lib`) is not
+    /// materialized, so turbo-lean never asks Lake (which would elaborate verso's lakefile).
+    #[test]
+    fn analysis_shape_resolves_without_running_lake_hb10() -> Result<()> {
+        let dir = make_temp_test_dir("hb10_analysis");
+        let verso = dir.join(".lake/packages/verso");
+        fs::create_dir_all(verso.join("src/Verso"))?;
+        fs::write(verso.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage verso\ndef «x» := 1\nlean_lib Verso where\n  srcDir := \"src\"\n")?;
+        fs::write(verso.join("src/Verso.lean"), "import Sqlite\n")?;
+        let sql = dir.join(".lake/packages/leansqlite");
+        fs::create_dir_all(&sql)?;
+        fs::write(sql.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage leansqlite\nlean_lib Sqlite\nextern_lib libsqlite pkg := do\n  pure (Job.pure (pkg.buildDir / \"libsqlite.a\"))\n")?;
+        fs::write(sql.join("Sqlite.lean"), "def s := 1\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        let entry = |n: &str| format!(r#"{{"type": "path", "scope": "", "name": "{n}", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/{n}", "configFile": "lakefile.lean"}}"#);
+        fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{}, {}]}}"#, entry("verso"), entry("leansqlite")))?;
+        fs::write(dir.join("App.lean"), "import Lean\ndef a := 1\n")?;
+        let cfg = resolve_project_config(&dir).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        assert!(cfg.dep_pkgs.iter().any(|p| p.name == "leansqlite") && !cfg.dep_pkgs.iter().any(|p| p.name == "verso"), "{:?}", cfg.dep_pkgs.iter().map(|p| &p.name).collect::<Vec<_>>());
+        // One plan for every consumer (review B03 H-B10): the deferred recipe is recorded, the input
+        // digest and artifact validation accept it, and the root's DAG (which never reaches it) builds.
+        let sql_pkg = cfg.dep_pkgs.iter().find(|p| p.name == "leansqlite").context("leansqlite")?;
+        assert!(sql_pkg.recipes_deferred.is_some() && cfg.root_pkg.recipes_deferred.is_none());
+        assert!(dag::workspace_lake_inputs_digest(&cfg)?.contains("deferred:leansqlite"));
+        // H-B10b: verso's refused config still keeps Lake's default output directories, read without
+        // running anything, so the output-ownership preflight places it - confined to the package like
+        // a dependency's build root (a `.lake` symlinked out of it is refused).
+        crate::lake_build::validate_check_layout(&dir)?;
+        let outside = dir.join("outside-build");
+        fs::create_dir_all(outside.join("build"))?;
+        std::os::unix::fs::symlink(&outside, verso.join(".lake"))?;
+        let escaped = format!("{:#}", crate::lake_build::validate_check_layout(&dir).expect_err("an escaping left-out build root"));
+        assert!(escaped.contains("ownership"), "{escaped}");
+        fs::remove_file(verso.join(".lake"))?;
+        crate::lake_build::validate_check_layout(&dir)?;
+        let dag = build_module_dag_with_trust(&cfg, &[], false)?;
+        assert!(dag.nodes.contains_key("App") && dag.nodes.values().all(|n| n.pkg_root != sql_pkg.pkg_root));
+        // An explicitly requested target in the deferred package is refused, not built without it.
+        for target in ["@leansqlite/Sqlite", "Sqlite"] {
+            let err = format!("{:#}", build_module_dag_with_trust(&cfg, &[target.to_string()], false).expect_err(target));
+            assert!(err.contains("were not materialized") || err.contains("not found") || err.contains("Unknown"), "{target}: {err}");
+            assert!(!err.is_empty());
+        }
+        let err = format!("{:#}", build_module_dag_with_trust(&cfg, &["@leansqlite/Sqlite".to_string()], false).unwrap_err());
+        assert!(err.contains("were not materialized"), "{err}");
+        // Importing the native package makes its recipe needed: Lake would then load verso, refused.
+        fs::write(dir.join("App.lean"), "import Sqlite\n")?;
+        let err = format!("{:#}", resolve_project_config(&dir).expect_err("a needed recipe must not run Lake over a refused lakefile"));
+        assert!(err.contains("Lake would load dependency `verso`"), "{err}");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

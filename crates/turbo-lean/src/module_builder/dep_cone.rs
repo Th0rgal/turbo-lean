@@ -248,7 +248,9 @@ fn own_manifest_requires(pkg_root: &Path) -> Option<(Vec<String>, Vec<u8>)> {
 /// own manifest lists qualifies too (a package's `.olean`s are only meaningful against the exact
 /// dependencies they were compiled with).
 pub(crate) fn dep_cone_keys(cfg: &ProjectConfig) -> BTreeMap<PathBuf, DepConeKey> {
-    let host_effects = splitter::normalized_policy_env_vec(splitter::TRUSTED_HOST_EFFECTS_ENV);
+    let mut host_effects = splitter::normalized_policy_env_vec(splitter::TRUSTED_HOST_EFFECTS_ENV);
+    // Verdicts reached under the built-in audit table (H-B11a' Mechanism B) are keyed by it too.
+    host_effects.push(format!("audits:{}", splitter::audited_pinned_modules_policy()));
     let by_name: HashMap<&str, &PackageConfig> = cfg
         .dep_pkgs
         .iter()
@@ -1170,15 +1172,15 @@ pub(crate) fn install_dep_cones(
             continue;
         }
         let dig = compute_replayed_olean_ilean_digest(olean)?;
-        store.record_kernel_replayed_olean(
+        // Count rows actually written: a store without replay authority declines them.
+        report.replay_authority_rows += usize::from(store.record_kernel_replayed_olean(
             &dig,
             &env_dig,
             crate::zygote::ZYGOTE_REPLAY_VERSION,
             &cfg.lean_githash,
             module,
             &disallowed,
-        )?;
-        report.replay_authority_rows += 1;
+        )?);
         if let Some(bytes) = csimp {
             if crate::kernel::parse_compiled_csimp_observation_json(bytes).is_err() {
                 continue;
@@ -1322,7 +1324,7 @@ pub(crate) fn collect_dep_cone_publications(
         if resolve_olean_along_search_dirs(&search_path, m).as_deref() != Some(olean.as_path()) {
             continue;
         }
-        if !replay.is_replayed_in_store(store, cfg, &lean_path, olean)
+        if !replay.is_replayed_in_store(store, cfg, &lean_path, m, olean)
             && !replay.is_audited_in_store(store, cfg, &lean_path, m, olean)
         {
             continue;
