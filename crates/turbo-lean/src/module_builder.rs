@@ -23583,6 +23583,7 @@ lean_lib «Analysis» where
     /// import of the conditional package between two trusted resolutions in one memo window refuses.
     #[test]
     fn meta_if_config_is_not_memoized_past_a_new_conditional_import() -> Result<()> {
+        let _env = native_build_env_guard();
         let dir = make_temp_test_dir("meta_if_memo");
         let dg = dir.join(".lake/packages/doc-gen4");
         fs::create_dir_all(dg.join("DocGen4"))?;
@@ -23592,13 +23593,35 @@ lean_lib «Analysis» where
         fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\n\nmeta if get_config? env = some \"dev\" then\nrequire «doc-gen4» from git\n  \"https://github.com/leanprover/doc-gen4\" @ \"v4.36.0\"\n\npackage app\n\nlean_lib App\n")?;
         fs::write(dir.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "doc-gen4", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/doc-gen4", "configFile": "lakefile.toml"}]}"#)?;
         fs::write(dir.join("App.lean"), "def a := 1\n")?;
-        // Age every input past the stat trust window so the first resolution is memo-eligible.
-        std::thread::sleep(std::time::Duration::from_millis(2300));
-        let first = resolve_project_config(&dir);
-        assert!(first.is_ok(), "nothing imports the conditional package yet: {:?}", first.err());
-        fs::write(dir.join("App.lean"), "import DocGen4.Output\ndef a := 1\n")?;
-        let err = format!("{:#}", resolve_project_config(&dir).expect_err("a new import of the `meta if` package must refuse"));
-        assert!(err.contains("`meta if` in") && err.contains("may be imported"), "{err}");
+        // Age every input past the stat trust window so the first resolution is memo-eligible,
+        // and skip visibly where this filesystem's stat signatures are never memo-trusted.
+        age_past_stat_trust_window();
+        let lf_sig = path_regular_stat_sig_nofollow(&dir.join("lakefile.lean"))
+            .ok_or_else(|| anyhow::anyhow!("stat sig missing"))?;
+        if !crate::zygote::dev_records_subsecond_timestamps(&lf_sig) {
+            eprintln!("SKIP meta_if_config_is_not_memoized_past_a_new_conditional_import: no subsecond timestamps here, so the config memo never stores");
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        }
+        let walks = || super::dag::META_IF_SOURCE_WALKS.with(|c| c.get());
+        in_one_window(|| {
+            // Idempotent per attempt: the memo window can move under the first tries.
+            fs::write(dir.join("App.lean"), "def a := 1\n")?;
+            clear_project_config_memo();
+            let w0 = walks();
+            let first = resolve_project_config(&dir);
+            assert!(first.is_ok(), "nothing imports the conditional package yet: {:?}", first.err());
+            assert!(walks() > w0, "positive control: the first resolution's `meta if` gate must consult workspace source imports");
+            let w1 = walks();
+            let again = resolve_project_config(&dir);
+            assert!(again.is_ok(), "{:?}", again.err());
+            assert_eq!(walks(), w1, "positive control: the unchanged second resolution must be a memo hit (no source walk)");
+            fs::write(dir.join("App.lean"), "import DocGen4.Output\ndef a := 1\n")?;
+            let err = format!("{:#}", resolve_project_config(&dir).expect_err("a new import of the `meta if` package must refuse"));
+            assert!(err.contains("`meta if` in") && err.contains("may be imported"), "{err}");
+            assert!(walks() > w1, "the refusing resolution must re-read the sources instead of serving the memo");
+            Ok(())
+        })?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
