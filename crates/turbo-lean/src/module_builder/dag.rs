@@ -3360,6 +3360,13 @@ pub(super) fn classify_lake_field(scope: LakeScope, key: &str, val: &str) -> Lak
             | "enableArtifactCache?" | "libPrefixOnWindows" | "allowImportAll" | "builtinLint"
             | "builtinLint?" | "checks") => LakeField::Passive,
         (Package, "bootstrap") => only_if(v == "false"),
+        // Lake 4.37 `downloadCacheService` (TOML) / `downloadCacheService?` (Lean DSL): which
+        // `[[cache_service]]` Lake downloads this package's artifacts from, by `lake cache get` and
+        // during optional build-cache fetches. A known field turbo-lean does not mirror (building a
+        // module of the package still fails closed; the root refuses it), but it names a download
+        // source, never one of the five output directories, so unlike an unknown field it leaves those
+        // known (H-B10b; TauCeti in riemann-hypothesis). Other spellings stay Unknown.
+        (Package, "downloadCacheService" | "downloadCacheService?") => LakeField::Unsupported,
         (Lib, "libPrefixOnWindows" | "allowImportAll") => LakeField::Passive,
         _ => LakeField::Unknown,
     }
@@ -8855,6 +8862,133 @@ pub(super) fn lakefile_lean_import_namespaces(path: &Path) -> Option<Vec<Namespa
         }));
     }
     Some(claims)
+}
+
+/// H-B10b: whether a `lakefile.lean` the full static reader refuses (left out of the workspace because
+/// nothing imports it: verso in teorth/analysis) provably keeps Lake's default output directories
+/// (`.lake/build` with `lib/lean`, `lib`, `bin`, `ir`), so the output-ownership preflight can place
+/// it. Only the package declaration sets those directories, so `false` (fail closed) unless, after
+/// stripping comments and strings: there is exactly one column-0 `package <name>` (bare or `where`)
+/// and no other `package` word; its `where` body reads strictly (B02-01) with only known fields that
+/// cannot move outputs and none of `buildDir`/`leanLibDir`/`nativeLibDir`/`binDir`/`irDir`; no
+/// command can declare or alter a package (`macro`, `syntax`, `elab`, `notation`, `attribute`,
+/// `run_cmd`, `initialize`, `meta`, `local`, `scoped`, any `#` command, ...); every `@[...]`
+/// attribute is a known non-declaring one; no import beyond `Lake`/`Lean`/`Std`/`Init`; and no `;`
+/// outside brackets on a column-0 line (#819 `semi-top`). Reading never runs Lake or the lakefile.
+///
+/// C04 scope: this establishes only the values of Lake's five package output directories
+/// (`buildDir`, `leanLibDir`, `nativeLibDir`, `binDir`, `irDir`) of a left-out package, so the
+/// ownership preflight can confine them. It says nothing about the filesystem effects of the
+/// package's recipes or other Lake facets (`buildArchiveFile`, custom targets, scripts): turbo-lean
+/// never builds such a package or lets Lake load the workspace (`recipes_deferred`,
+/// `ensure_no_deferred_recipe_nodes`, `ensure_lake_may_load_workspace` enforce that independently).
+pub(crate) fn lakefile_lean_keeps_default_output_dirs(path: &Path) -> bool {
+    const FORBIDDEN: [&str; 21] = [
+        "macro", "macro_rules", "syntax", "declare_syntax_cat", "elab", "elab_rules", "notation", "infix", "infixl",
+        "infixr", "prefix", "postfix", "attribute", "run_cmd", "run_elab", "run_meta", "initialize",
+        "builtin_initialize", "meta", "local", "scoped",
+    ];
+    const ATTRS: [&str; 12] = [
+        "default_target", "test_driver", "lint_driver", "noinline", "inline", "always_inline", "specialize",
+        "reducible", "irreducible", "instance", "simp", "deprecated",
+    ];
+    const OUTPUT_FIELDS: [&str; 5] = ["buildDir", "leanLibDir", "nativeLibDir", "binDir", "irDir"];
+    // Package fields turbo-lean reads itself and that do not place outputs.
+    const READ_FIELDS: [&str; 9] = ["srcDir", "packagesDir", "moreLeanArgs", "weakLeanArgs", "leanOptions",
+        "precompileModules", "platformIndependent", "defaultTargets", "name"];
+    let Ok(raw) = fs::read_to_string(path) else { return false };
+    let code = splitter::strip_string_literals(&splitter::strip_lean_comments(&raw)).into_owned();
+    let lines: Vec<&str> = code.split('\n').collect();
+    let is_id = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '#');
+    let words = |line: &str| -> Vec<(usize, String)> {
+        let (mut out, mut start) = (Vec::new(), None);
+        for (k, c) in line.char_indices().chain(std::iter::once((line.len(), ' '))) {
+            match (is_id(c), start) {
+                (true, None) => start = Some(k),
+                (false, Some(s)) => { out.push((s, line[s..k].to_string())); start = None; }
+                _ => {}
+            }
+        }
+        out
+    };
+    let (mut packages, mut depth) = (0usize, 0i64);
+    for (n, line) in lines.iter().enumerate() {
+        for (at, w) in words(line) {
+            // `x.prefix` is a field projection only after a lowercase receiver that is not `_root_`;
+            // `_root_.initialize`, `Lake.DSL.package` and the like are the commands themselves.
+            let receiver: String = line[..at].strip_suffix('.').map(|r| r.chars().rev().take_while(|c| is_id(*c)).collect::<Vec<_>>().into_iter().rev().collect()).unwrap_or_default();
+            let projection = !receiver.is_empty() && receiver != "_root_" && receiver.starts_with(|c: char| c.is_lowercase())
+                && !matches!(w.as_str(), "package" | "initialize" | "builtin_initialize" | "run_cmd" | "run_elab" | "run_meta");
+            if FORBIDDEN.contains(&w.as_str()) && !projection { return false; }
+            // `#[` is an array literal (the word is a bare `#`); any `#name` is a command.
+            if w.starts_with('#') && w.len() > 1 { return false; }
+            if w == "package" && !projection {
+                if at != 0 { return false; }
+                packages += 1;
+                let rest = &line["package".len()..];
+                let rw = words(rest);
+                let bare = rw.len() == 1 && rest.trim() == rw[0].1;
+                let with_where = rw.len() == 2 && rw[1].1 == "where" && rest.trim_end().ends_with("where");
+                if !(bare || with_where) || rest.contains(['{', ':', '(']) { return false; }
+                // A bare `package <name>` must end there: an indented continuation (`where`, `{ ... }`,
+                // `with`, ...) on a following line could set an output directory.
+                if bare && lines[n + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with(char::is_whitespace)) { return false; }
+                if with_where {
+                    let Some(fields) = lakefile_block_fields(&lines[n + 1..]) else { return false };
+                    for (key, val) in fields {
+                        if OUTPUT_FIELDS.contains(&key.as_str()) { return false; }
+                        let known = READ_FIELDS.contains(&key.as_str())
+                            || !matches!(classify_lake_field(LakeScope::Package, &key, val.as_deref().unwrap_or("")), LakeField::Unknown);
+                        if !known { return false; }
+                    }
+                }
+            }
+        }
+        if let Some(m) = line.strip_prefix("import ") {
+            if !m.split_whitespace().all(|m| ["Lake", "Lean", "Std", "Init"].iter().any(|r| m == *r || m.starts_with(&format!("{r}.")))) { return false; }
+        } else if words(line).iter().any(|(_, w)| w == "import") {
+            return false;
+        }
+        // Attributes: every name in every `@[...]` must be a known non-declaring attribute.
+        let mut rest = *line;
+        while let Some(i) = rest.find("@[") {
+            let Some(j) = rest[i..].find(']') else { return false };
+            for item in rest[i + 2..i + j].split(',') {
+                let Some(name) = item.split_whitespace().next() else { return false };
+                if !ATTRS.contains(&name) { return false; }
+            }
+            rest = &rest[i + j + 1..];
+        }
+        // #819 `semi-top`: a `;` outside brackets on a column-0 line (an indented one continues a
+        // command body, and every word of it was checked above).
+        let column0 = line.starts_with(|c: char| !c.is_whitespace());
+        for c in line.chars() {
+            match c {
+                '(' | '[' | '{' | '⟨' => depth += 1,
+                ')' | ']' | '}' | '⟩' => depth -= 1,
+                ';' if depth == 0 && column0 => return false,
+                _ => {}
+            }
+            if depth < 0 { return false; }
+        }
+    }
+    packages == 1 && depth == 0
+}
+
+/// H-B10b: the output directories (build root first) of a manifest package that configuration
+/// resolution left out, when they are known the way Lake reads them: a `lakefile.toml` the
+/// dependency-mode reader parses with its output directories known, or a `lakefile.lean` that
+/// [`lakefile_lean_keeps_default_output_dirs`]. `None` (fail closed) otherwise. Same C04 scope: the
+/// five output directories only, for a package turbo-lean never builds or loads through Lake.
+pub(crate) fn left_out_package_output_dirs(root: &Path, config_file: Option<&str>) -> Option<Vec<PathBuf>> {
+    let path = package_config_path(root, config_file).ok().flatten()?;
+    let dirs = |b: PathBuf, sub: [&Path; 4]| -> Vec<PathBuf> { std::iter::once(b.clone()).chain(sub.iter().map(|s| b.join(s))).collect() };
+    if path.extension().is_some_and(|e| e == "toml") {
+        let pkg = parse_lakefile_toml(root, &path, false).ok()?;
+        return pkg.output_dirs_known.then(|| dirs(pkg.build_root(), [&pkg.lean_lib_dir, &pkg.native_lib_dir, &pkg.bin_dir, &pkg.ir_dir]));
+    }
+    lakefile_lean_keeps_default_output_dirs(&path)
+        .then(|| dirs(root.join(".lake/build"), [Path::new("lib/lean"), Path::new("lib"), Path::new("bin"), Path::new("ir")]))
 }
 
 /// The fields of a `where` declaration body (comment- and string-stripped lines after its header,
@@ -15588,6 +15722,19 @@ mod tests {
             res?;
         }
         Ok(())
+    }
+
+    /// H-B10b (review B04-p1 item 5): both spellings Lake 4.37 accepts for the download service are
+    /// known-unsupported (output directories stay known); any other spelling stays unknown.
+    #[test]
+    fn download_cache_service_spellings_hb10b() {
+        for key in ["downloadCacheService", "downloadCacheService?"] {
+            assert!(matches!(classify_lake_field(LakeScope::Package, key, "\"svc\""), LakeField::Unsupported), "{key}");
+        }
+        for key in ["download_cache_service", "downloadcacheservice", "downloadCacheServices"] {
+            assert!(matches!(classify_lake_field(LakeScope::Package, key, "\"svc\""), LakeField::Unknown), "{key}");
+        }
+        assert!(matches!(classify_lake_field(LakeScope::Lib, "downloadCacheService", "\"svc\""), LakeField::Unknown), "package scope only");
     }
 
     /// Lake 4.37 `[[cache_service]]` declarations are passive; unknown fields and

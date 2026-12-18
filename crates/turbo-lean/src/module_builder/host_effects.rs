@@ -401,6 +401,10 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     if clean_pinned && crate::splitter::host_effects_trusted(module_name) {
         return false;
     }
+    // H-B11a' Mechanism B: a reviewed module at exactly its reviewed source digest.
+    if clean_pinned && !cfg.is_untrusted && !host_effect_audits_disabled() && crate::splitter::audited_pinned_module(module_name, &analysis.blake3).is_some() {
+        return false;
+    }
     let reads_host = if clean_pinned {
         analysis.pinned_reads_host_state
     } else {
@@ -420,12 +424,177 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     let Ok(src_raw) = fs::read_to_string(src_path) else {
         return true;
     };
-    !std::iter::once(&cfg.root_pkg)
+    // Every decision below judges exactly the bytes the analysis describes (review B04-p2a).
+    if *blake3::hash(src_raw.as_bytes()).as_bytes() != analysis.blake3 {
+        return true;
+    }
+    let covered = std::iter::once(&cfg.root_pkg)
         .chain(cfg.dep_pkgs.iter())
         .find(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pkg_root_canon))
         .is_some_and(|pkg| {
             module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, &src_raw)
-        })
+        });
+    !(covered || (clean_pinned && pinned_includes_embedded_in_lake_olean(cfg, &pkg_root_canon, module_name, src_path, &src_raw)))
+}
+
+/// H-B11a' Mechanism A (review B04-p2a): whether the single file a clean git-pinned dependency module
+/// embeds with `include_str` is provably the content its Lake `.olean` was built with, although Lake's
+/// trace does not record it. Exactly one site ([`crate::splitter::extract_include_str_paths_strict`]),
+/// so two embedded files can never have swapped contents; its path is leading `..` components then
+/// plain names, walked from the source directory (itself free of symlinks inside the package) one
+/// component at a time: never a symlink, never under `.lake`, staying inside the package, ending at a
+/// regular file whose canonical path is itself. Its bytes must equal the blob of that path in the
+/// manifest-pinned revision (`git cat-file blob <rev>:<path>`: exact path, byte-for-byte); the module
+/// source must not itself contain those bytes; the `.olean` (a regular file) must hold them as a
+/// persistent Lean string object ([`olean_embeds_lean_string`]); and the file must be no newer than
+/// the `.olean`. `false` (fail closed) otherwise, including when Mechanism A/B is disabled.
+pub(crate) fn pinned_includes_embedded_in_lake_olean(
+    cfg: &ProjectConfig,
+    canon_pkg_root: &Path,
+    module_name: &str,
+    src_path: &Path,
+    src_raw: &str,
+) -> bool {
+    if host_effect_audits_disabled() { return false; }
+    let Some(rels) = crate::splitter::extract_include_str_paths_strict(src_raw) else { return false };
+    let [rel] = rels.as_slice() else { return false };
+    if !pkg_root_is_clean_git_pinned_dep(cfg, canon_pkg_root) { return false; }
+    let Some(pkg) = cfg.dep_pkgs.iter().find(|p| canonicalize_dir_cached(&p.pkg_root).is_some_and(|r| r == canon_pkg_root)) else { return false };
+    let Some(spec) = resolve_module_in_package(pkg, false, module_name) else { return false };
+    let Some(rev) = manifest_pinned_git_rev_for_pkg(cfg, &spec.pkg_name, &spec.pkg_base_name, &spec.pkg_root) else { return false };
+    let olean = spec_olean_path(&spec);
+    let Ok(olean_meta) = fs::symlink_metadata(&olean) else { return false };
+    let (true, Ok(olean_mtime), Ok(olean_bytes)) = (olean_meta.is_file(), olean_meta.modified(), fs::read(&olean)) else { return false };
+    // The source directory, relative to the package, with no symlink on the way.
+    let (Ok(src_canon), Ok(src_rel)) = (src_path.canonicalize(), src_path.strip_prefix(&pkg.pkg_root)) else { return false };
+    if src_canon.strip_prefix(canon_pkg_root).ok() != Some(src_rel) { return false; }
+    let Some(mut target) = src_canon.parent().map(Path::to_path_buf) else { return false };
+    let mut seen_name = false;
+    for c in rel.components() {
+        match c {
+            std::path::Component::ParentDir if !seen_name => {
+                if !target.pop() || !target.starts_with(canon_pkg_root) { return false; }
+            }
+            std::path::Component::Normal(seg) => {
+                seen_name = true;
+                target.push(seg);
+                match fs::symlink_metadata(&target) {
+                    Ok(m) if !m.file_type().is_symlink() => {}
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    let Ok(rel_to_pkg) = target.strip_prefix(canon_pkg_root) else { return false };
+    if rel_to_pkg.as_os_str().is_empty() || rel_to_pkg.components().next().is_some_and(|c| c.as_os_str() == ".lake") { return false; }
+    let Ok(meta) = fs::symlink_metadata(&target) else { return false };
+    let (true, Ok(mtime)) = (meta.is_file(), meta.modified()) else { return false };
+    if fs::canonicalize(&target).ok().as_ref() != Some(&target) || mtime > olean_mtime { return false; }
+    let Ok(content) = fs::read(&target) else { return false };
+    // The module's own text may not produce those bytes: neither raw nor in any decoded string literal
+    // (`"…\n…"` decodes to bytes its source does not contain verbatim).
+    if src_raw.as_bytes().windows(content.len().max(1)).any(|w| w == content.as_slice()) { return false; }
+    let Some(literals) = decoded_lean_string_literals(&crate::splitter::strip_lean_comments(src_raw)) else { return false };
+    if literals.iter().any(|l| l.as_bytes().windows(content.len().max(1)).any(|w| w == content.as_slice())) { return false; }
+    if !olean_embeds_lean_string(&olean_bytes, &content) { return false; }
+    // Byte-for-byte the blob of that exact path at the pinned revision (no pathspec interpretation).
+    let Some(rel_str) = rel_to_pkg.to_str().map(|s| s.replace('\\', "/")) else { return false };
+    let Ok(mut git) = crate::trusted_tools::git(canon_pkg_root) else { return false };
+    git.arg("-C").arg(canon_pkg_root).args(["cat-file", "blob"]).arg(format!("{rev}:{rel_str}"));
+    git.output().is_ok_and(|o| o.status.success() && o.stdout == content)
+}
+
+/// Every `"…"` string literal of comment-free Lean source, decoded (`\\n`, `\\t`, `\\r`, `\\\\`, `\\"`,
+/// `\\'`, `\\xHH`, `\\uHHHH`, `\\u{…}`; interpolation braces kept verbatim). `None` on any escape or
+/// literal it cannot decode (fail closed). A `'"'` character literal is skipped.
+pub(crate) fn decoded_lean_string_literals(code: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut chars = code.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\'' && code[i..].starts_with("'\"'") {
+            chars.next();
+            chars.next();
+            continue;
+        }
+        if c != '"' { continue; }
+        let mut lit = String::new();
+        loop {
+            let (_, c) = chars.next()?;
+            match c {
+                '"' => break,
+                '\\' => {
+                    let (_, e) = chars.next()?;
+                    match e {
+                        'n' => lit.push('\n'), 't' => lit.push('\t'), 'r' => lit.push('\r'),
+                        '\\' | '"' | '\'' | '{' | '}' => lit.push(e),
+                        'x' => {
+                            let h: String = (0..2).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?;
+                            lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
+                        }
+                        'u' => {
+                            let h: String = if chars.peek().is_some_and(|(_, c)| *c == '{') {
+                                chars.next();
+                                let mut h = String::new();
+                                loop { let (_, c) = chars.next()?; if c == '}' { break; } h.push(c); }
+                                h
+                            } else {
+                                (0..4).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?
+                            };
+                            lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
+                        }
+                        '\n' => { while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) { chars.next(); } }
+                        _ => return None,
+                    }
+                }
+                c => lit.push(c),
+            }
+        }
+        out.push(lit);
+    }
+    Some(out)
+}
+
+/// Whether `olean` holds `content` as a persistent Lean string object: header rc 0, `m_cs_sz` 1,
+/// `m_other` 0, tag 249 at an 8-byte-aligned offset, then size = capacity = bytes + 1, UTF-8 length,
+/// the bytes and NUL (the layout of 64-bit little-endian Lean 4.36 `.olean`s; other targets fail closed).
+#[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+pub(crate) fn olean_embeds_lean_string(olean: &[u8], content: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(content) else { return false };
+    let size = (content.len() as u64 + 1).to_le_bytes();
+    let mut needle = Vec::with_capacity(content.len() + 25);
+    needle.extend_from_slice(&size);
+    needle.extend_from_slice(&size);
+    needle.extend_from_slice(&(text.chars().count() as u64).to_le_bytes());
+    needle.extend_from_slice(content);
+    needle.push(0);
+    let mut from = 0;
+    while let Some(i) = olean.get(from..).and_then(|h| h.windows(needle.len()).position(|w| w == needle.as_slice())) {
+        let at = from + i;
+        if at >= 8 && (at - 8) % 8 == 0 && olean[at - 8..at] == [0, 0, 0, 0, 1, 0, 0, 249] { return true; }
+        from = at + 1;
+    }
+    false
+}
+
+#[cfg(not(all(target_pointer_width = "64", target_endian = "little")))]
+pub(crate) fn olean_embeds_lean_string(_olean: &[u8], _content: &[u8]) -> bool { false }
+
+thread_local! {
+    static HOST_EFFECT_AUDITS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn host_effect_audits_disabled() -> bool { HOST_EFFECT_AUDITS_DISABLED.with(|c| c.get()) }
+
+/// Whether reusing this clean pinned module's Lake `.olean` relies on Mechanism A or B (it is eligible,
+/// but would not be without them). Such an `.olean` is reused locally only, never flattened into a
+/// trusted publication (review B04-p2a item 6).
+pub(crate) fn reuse_relies_on_host_effect_audits(cfg: &ProjectConfig, pkg_root: &Path, module_name: &str, src_path: &Path, src_raw: &str) -> bool {
+    if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) { return false; }
+    HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(true));
+    let without = source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw);
+    HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(false));
+    without
 }
 
 pub(crate) fn source_ineligible_for_stamp_reuse(
@@ -449,18 +618,23 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     if clean_pinned && crate::splitter::host_effects_trusted(module_name) {
         return false;
     }
+    // H-B11a' Mechanism B: the same reviewed-digest rule as the cached path.
+    if clean_pinned && !cfg.is_untrusted && !host_effect_audits_disabled() && crate::splitter::audited_pinned_module(module_name, blake3::hash(src_raw.as_bytes()).as_bytes()).is_some() {
+        return false;
+    }
     let reads_host = if clean_pinned {
         crate::splitter::pinned_dep_source_may_read_host_state(src_raw)
     } else {
         crate::splitter::source_may_read_host_state(src_raw)
     };
     reads_host
-        || !std::iter::once(&cfg.root_pkg)
+        || !(std::iter::once(&cfg.root_pkg)
             .chain(cfg.dep_pkgs.iter())
             .find(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|root| root == pkg_root))
             .is_some_and(|pkg| {
                 module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, src_raw)
             })
+            || (clean_pinned && pinned_includes_embedded_in_lake_olean(cfg, &pkg_root, module_name, src_path, src_raw)))
 }
 
 /// `canon_pkg_root` (already canonical) is a non-root dependency whose checkout is a clean Git

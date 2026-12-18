@@ -762,6 +762,168 @@ pub fn allow_macro_cmd_enabled() -> bool {
 }
 
 /// Whether `[host_effects] trust` covers dependency module `module`.
+/// H-B11a' Mechanism B: a clean git-pinned dependency module whose exact source (BLAKE3) was reviewed at
+/// a pinned revision. Contract of an entry (review B04-2B-02/03):
+/// * Own elaboration: elaborating the module itself performs no host read; every host interaction
+///   is deferred into functions, command/tactic handlers or registered callbacks.
+/// * Effect inventory (`review`): direct filesystem/environment reads, timing and scheduling,
+///   output-only effects, and invocation of externally supplied code, each with its trigger.
+/// * Reachability: those effects run in a user's elaboration only through the listed invoking
+///   syntax (`invoked_by`) or by calling a listed public helper (`host_helpers`, every public name
+///   whose body performs or schedules one of them, including deprecated aliases), or - for a
+///   registered linter - through the linter runner, which restores the command state except
+///   messages and trace state (Lean `Elab/Command.lean`, stateful linters), so it can change
+///   diagnostics and build success, never an importer's environment or `.olean`.
+/// An entry admits the module's Lake `.olean` like a `[host_effects] trust` entry, only at that exact
+/// source digest, clean-pinned, never in untrusted mode; every source using an invoking syntax or
+/// able to resolve a helper is itself treated as reading host state, so importers keep the taint
+/// the module used to pass down. A Lake `.olean` admitted this way is reused locally only.
+pub(crate) struct AuditedPinnedModule {
+    pub(crate) module: &'static str,
+    /// BLAKE3 (hex) of the exact reviewed source.
+    pub(crate) source_blake3: &'static str,
+    /// Syntax whose use runs the module's host interactions at the user's elaboration.
+    pub(crate) invoked_by: &'static [&'static str],
+    /// Public host-interacting definitions another source could call itself, with their namespace: a
+    /// source can only resolve one if it names it and every segment of that namespace (qualified,
+    /// opened, renamed, or in an enclosing `namespace`); a re-exporter or wrapper names it too. EVERY
+    /// name under which the audited file itself exposes such a definition must be listed - each
+    /// in-module `alias`, `abbrev`, `export` or secondary `namespace` declaration, with its own
+    /// namespace (e.g. Frontend's deprecated `Batteries.Tactic.Lint` aliases) - because the audited
+    /// module is not tainted and so cannot pass the taint on through them.
+    pub(crate) host_helpers: &'static [(&'static str, &'static str)],
+    /// Package, revision and the reviewed effect inventory.
+    pub(crate) review: &'static str,
+}
+
+const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Linter.Header",
+        source_blake3: "45b42cafffa9ad581ba5d41a1570d9d8842c83308cd595a7722ed60030f3afab",
+        invoked_by: &[],
+        host_helpers: &[("isInLibraryRoot", "Mathlib.Linter"), ("inLibraryRootMutex", "Mathlib.Linter"), ("headerLinter", "Mathlib.Linter.Style.Header")],
+        review: "mathlib b19a33db (Lean v4.37.0). Own elaboration: no host read; `initialize inLibraryRootMutex` \
+            and the `registerStatefulLinter` registration run when an importer loads the module. Registered \
+            linter `headerLinter` (runs after each command of an importer, first relevant command only): \
+            direct reads - `pathExists`/`readFile` of the library root (`isInLibraryRoot`, cached in the \
+            mutex) and, through `directoryDependencyCheck` (Mathlib.Tactic.Linter.DirectoryDependency), the \
+            current file's imports, `scripts/forbiddenDirs.json` (cached in an `IO.Ref`; can raise an error \
+            when required configuration is missing) and `Mathlib/Init.lean`'s imports; output - \
+            `Linter.logLint` warnings, `logWarningAt` import suggestions (`formatImports`), errors, \
+            profiling; no external callbacks. The stateful linter runner restores the command state except \
+            messages and trace state (Elab/Command.lean:457), so these change diagnostics and build success, \
+            never an importer's environment or `.olean`.",
+    },
+    AuditedPinnedModule {
+        module: "Batteries.Linter.Frontend",
+        source_blake3: "d1f843e2b497b51707278e9ce583995f9dde28f39673f7bc1ca686dd74f49645",
+        invoked_by: &["#lint", "#list_linters"],
+        host_helpers: &[
+            ("lintCore", "Batteries.Linter"), ("mapOnWorkers", "Batteries.Linter"), ("lintDecl", "Batteries.Linter"),
+            ("groupedByFilename", "Batteries.Linter"), ("formatLinterResults", "Batteries.Linter"),
+            ("traceLintCore", "Batteries.Linter"), ("traceLint", "Batteries.Linter"),
+            ("lintCore", "Batteries.Tactic.Lint"), ("mapOnWorkers", "Batteries.Tactic.Lint"), ("lintDecl", "Batteries.Tactic.Lint"),
+            ("groupedByFilename", "Batteries.Tactic.Lint"), ("formatLinterResults", "Batteries.Tactic.Lint"),
+            ("traceLintCore", "Batteries.Tactic.Lint"), ("traceLint", "Batteries.Tactic.Lint"),
+        ],
+        review: "batteries 18769424. Own elaboration: no host read (`initialize registerTraceClass` only). \
+            Direct reads - `LEAN_NUM_THREADS` and hardware concurrency (`lintCore`), the source search path \
+            and `findWithExt` (`groupedByFilename`, via `formatLinterResults` with error format); timing and \
+            scheduling - `IO.monoMsNow`, `IO.mkRef`, dedicated `EIO.asTask` workers (`lintCore`, \
+            `mapOnWorkers`); output - stdout via `IO.println` (`traceLintCore`, `traceLint`); external \
+            callbacks - each registered linter's test (`lintDecl`; linters resolved by `getLinter`, each \
+            linter module judged on its own). All run only inside `#lint` (`logError`/`logInfoAt`: \
+            diagnostics and build success) or the listed helpers, including their deprecated \
+            `Batteries.Tactic.Lint` aliases; `#list_linters` only reads the linter extension.",
+    },
+];
+
+#[cfg(test)]
+thread_local! {
+    static AUDITED_PINNED_MODULES_OVERRIDE: std::cell::Cell<Option<&'static [AuditedPinnedModule]>> = const { std::cell::Cell::new(None) };
+}
+
+/// The audited-module table in force (tests may substitute one to prove policy invalidation).
+pub(crate) fn audited_pinned_modules() -> &'static [AuditedPinnedModule] {
+    #[cfg(test)]
+    if let Some(t) = AUDITED_PINNED_MODULES_OVERRIDE.with(|c| c.get()) {
+        return t;
+    }
+    AUDITED_PINNED_MODULES_BUILTIN
+}
+
+#[cfg(test)]
+pub(crate) fn with_audited_pinned_modules<R>(table: &'static [AuditedPinnedModule], f: impl FnOnce() -> R) -> R {
+    AUDITED_PINNED_MODULES_OVERRIDE.with(|c| c.set(Some(table)));
+    let r = f();
+    AUDITED_PINNED_MODULES_OVERRIDE.with(|c| c.set(None));
+    r
+}
+
+/// The audit entry for `module` at exactly `source_blake3`.
+pub(crate) fn audited_pinned_module(module: &str, source_blake3: &[u8; 32]) -> Option<&'static AuditedPinnedModule> {
+    let hex = blake3::Hash::from(*source_blake3).to_hex();
+    audited_pinned_modules().iter().find(|a| a.module == module && a.source_blake3 == hex.as_str())
+}
+
+/// Canonical, versioned digest of the audited-module table (review B04-2B-04): entry count, then per
+/// entry tagged, length-prefixed fields and an explicit length for each collection.
+pub(crate) fn audited_pinned_modules_policy() -> String {
+    let mut h = blake3::Hasher::new();
+    let mut put = |tag: &str, v: &str| {
+        h.update(&(tag.len() as u64).to_le_bytes());
+        h.update(tag.as_bytes());
+        h.update(&(v.len() as u64).to_le_bytes());
+        h.update(v.as_bytes());
+    };
+    put("version", "turbo-lean-audited-pinned-modules-v2");
+    let table = audited_pinned_modules();
+    put("entries", &table.len().to_string());
+    for a in table {
+        put("module", a.module);
+        put("source_blake3", a.source_blake3);
+        put("review", a.review);
+        put("invoked_by.len", &a.invoked_by.len().to_string());
+        for t in a.invoked_by { put("invoked_by", t); }
+        put("host_helpers.len", &a.host_helpers.len().to_string());
+        for (n, ns) in a.host_helpers { put("helper.name", n); put("helper.namespace", ns); }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Policy identity of every persistent record whose validity depends on host-effect eligibility
+/// (review B04-2B-01): the kernel policy digest (user allowlists and trust lists, empty by default and
+/// kept byte-compatible) together with the built-in audited-module table. Never empty.
+pub(crate) fn current_policy_identity() -> String {
+    policy_identity_of(&current_kernel_policy_digest())
+}
+
+/// [`current_policy_identity`] with an explicit transitive `csimp` posture.
+pub(crate) fn current_policy_identity_with_posture(posture_override: Option<&str>) -> String {
+    policy_identity_of(&current_kernel_policy_digest_with_posture(posture_override))
+}
+
+fn policy_identity_of(kernel_policy: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-policy-identity-v1\n");
+    h.update(&(kernel_policy.len() as u64).to_le_bytes());
+    h.update(kernel_policy.as_bytes());
+    h.update(audited_pinned_modules_policy().as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+/// Whether comment- and string-free `unquoted` source uses an audited module's invoking syntax, or
+/// can resolve one of its host-interacting helpers (names it and every segment of its namespace,
+/// anywhere in the file: fail closed).
+fn invokes_audited_host_effects(unquoted: &str) -> bool {
+    audited_pinned_modules().iter().any(|a| {
+        a.invoked_by.iter().any(|t| contains_lean_word(unquoted, t))
+            || a.host_helpers.iter().any(|(name, ns)| {
+                contains_lean_ident_segment(unquoted, name) && ns.split('.').all(|seg| contains_lean_ident_segment(unquoted, seg))
+            })
+    })
+}
+
 pub(crate) fn host_effects_trusted(module: &str) -> bool {
     normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV)
         .iter()
@@ -4864,7 +5026,7 @@ pub(crate) fn source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
-    if has_unterminated_guillemet || binds_host_reader(&unquoted, false) {
+    if has_unterminated_guillemet || binds_host_reader(&unquoted, false) || invokes_audited_host_effects(&unquoted) {
         return true;
     }
     if ["#eval", "#eval!"]
@@ -5115,7 +5277,7 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
-    if has_unterminated_guillemet || binds_host_reader(&unquoted, true) {
+    if has_unterminated_guillemet || binds_host_reader(&unquoted, true) || invokes_audited_host_effects(&unquoted) {
         return true;
     }
     // `#eval` can run imported host readers this single-file scan cannot see: always fail closed.
@@ -5321,6 +5483,66 @@ pub(crate) fn extract_include_relative_paths(src_raw: &str) -> Option<Vec<std::p
             }
             out.push(p);
         }
+    }
+    Some(out)
+}
+
+/// The path of every `include_str` site of a source, by one strict scan of the comment-free text
+/// (H-B11a' Mechanism A; review B04-p2a item 1). Every occurrence of `include_str` anywhere (inside an
+/// identifier, guillemets, a string, after `.`) must be a standalone `include_str`, followed by
+/// `"seg" (/ "seg")*` on one line (each segment one plain path component: no `/`, `\`, `{`), then a
+/// proven end of its argument: `,` `)` `}` `]` on the same line, or the end of the line with the next
+/// non-blank line starting an identifier, `@`, `#`, `,` `)` `}` `]` (never an operator such as `++`,
+/// `/`, `<|`, `|>`, `$`, which would continue the argument). Any other occurrence, and any
+/// `include_bin`, rejects the whole source (`None`).
+pub(crate) fn extract_include_str_paths_strict(src_raw: &str) -> Option<Vec<std::path::PathBuf>> {
+    let code = strip_lean_comments(src_raw);
+    if code.contains("include_bin") {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = code[from..].find("include_str") {
+        let at = from + rel;
+        let after = at + "include_str".len();
+        from = after;
+        if code[..at].chars().next_back().is_some_and(|c| is_lean_id_rest(c) || matches!(c, '.' | '«' | '»' | '`' | '"' | '\'' | '\\')) {
+            return None;
+        }
+        let mut rest = &code[after..];
+        if !rest.starts_with([' ', '\t']) {
+            return None; // `include_str?`, `include_str«p»`, `include_str(`, `include_str\n...`
+        }
+        let mut path = std::path::PathBuf::new();
+        loop {
+            rest = rest.trim_start_matches([' ', '\t']);
+            let body = rest.strip_prefix('"')?;
+            let end = body.find('"')?;
+            let seg = &body[..end];
+            if seg.is_empty() || seg == "." || seg.contains(['/', '\\', '{', '}', '\n', ':']) {
+                return None;
+            }
+            path.push(seg);
+            rest = body[end + 1..].trim_start_matches([' ', '\t']);
+            if let Some(next) = rest.strip_prefix('/') {
+                rest = next;
+                continue;
+            }
+            break;
+        }
+        let same_line_end = rest.starts_with([',', ')', '}', ']']);
+        let line_end = rest.is_empty() || rest.starts_with(['\n', '\r']);
+        if !same_line_end {
+            if !line_end {
+                return None;
+            }
+            match rest.split('\n').skip(1).map(str::trim_start).find(|l| !l.is_empty()) {
+                None => {}
+                Some(next) if next.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '@' | '#' | ',' | ')' | '}' | ']' | '«')) => {}
+                Some(_) => return None,
+            }
+        }
+        out.push(path);
     }
     Some(out)
 }

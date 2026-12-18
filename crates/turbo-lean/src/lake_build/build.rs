@@ -244,7 +244,7 @@ pub(super) fn executable_closure_is_fresh(
         }
     }
     let read_lake_hex = |p: &Path| -> Option<String> {
-        let d = format!("{:016x}", crate::module_builder::lake_hash_bytes(&fs::read(p).ok()?));
+        let d = lake_hex_of(p).ok()?;
         (fs::read_to_string(format!("{}.hash", p.display())).ok()?.trim() == d).then_some(d)
     };
     for exe_t in exe_targets {
@@ -505,7 +505,18 @@ fn visit_workspace_outputs(
     let (mut protected, mut refresh) = (std::collections::HashSet::new(), BTreeSet::new());
     if let Some(cfg) = config {
         let all = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
-        anyhow::ensure!(packages == all().map(|p| p.pkg_root.clone()).collect(), "cannot resolve Lake output ownership for all active packages");
+        // Every configured package must be active. Another active package is one configuration
+        // resolution left out (a refused config nothing imports, H-B9/H-B10): it owns its subtree only
+        // when its output directories are known the way Lake reads them, and each must stay inside it
+        // like a dependency's (H-B10b; #819's unknown-output cases still refuse).
+        let configured: BTreeSet<PathBuf> = all().map(|p| p.pkg_root.clone()).collect();
+        anyhow::ensure!(configured.is_subset(&packages), "cannot resolve Lake output ownership for all active packages");
+        for extra in packages.difference(&configured) {
+            let entry = cfg.manifest_packages.iter().find(|m| m.dir.canonicalize().ok().as_ref() == Some(extra));
+            let dirs = entry.and_then(|m| crate::module_builder::left_out_package_output_dirs(extra, m.config_file.as_deref()));
+            let Some(dirs) = dirs.filter(|_| extra != project) else { anyhow::bail!("cannot resolve Lake output ownership for all active packages") };
+            for dir in &dirs { check_dir(extra, dir)?; }
+        }
         for pkg in all().filter(|p| p.pkg_root.starts_with(project)) {
             let root = pkg.pkg_root.as_path();
             check_metadata(root, true)?;
@@ -1666,9 +1677,13 @@ pub(super) fn executable_link_cache_key(
     for st in stamps { put(st.as_bytes()); }
     for (object, c_file) in &closure {
         let Ok(rel) = object.strip_prefix(project) else { return Ok(None) };
-        let Some(c) = regular(c_file)? else { return Ok(None) };
+        match fs::symlink_metadata(c_file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(m) => anyhow::ensure!(m.is_file(), "ambiguous executable link input {}", c_file.display()),
+        }
         put(rel.to_string_lossy().as_bytes());
-        put(blake3::hash(&c).as_bytes());
+        put(&crate::module_builder::hash_single_artifact_file_cached(c_file, false, true)?.blake3);
     }
     Ok(Some(h.finalize().to_hex().to_string()))
 }
@@ -1723,6 +1738,40 @@ pub(super) fn link_args_confined(args: &[String], tc_root: &Path, project: &Path
     })
 }
 
+/// Lake's 64-bit content hash of a regular file, through the stat-validated artifact hash cache, so the
+/// executable freshness check, the link-contract check and a later build reuse one read (H-B4'').
+fn lake_hex_of(path: &Path) -> Result<String> {
+    // At a transactional acceptance boundary (restore validation, publication) every digest comes
+    // from one fresh read of the file being judged, memoized only within that check, never from the
+    // cross-process stat cache (review B04-p1 §3).
+    if let Some(hit) = EXE_TXN_HASHES.with(|m| m.borrow().as_ref().map(|m| m.get(path).cloned())) {
+        if let Some(d) = hit { return Ok(d); }
+        let d = format!("{:016x}", crate::module_builder::lake_hash_bytes(&fs::read(path)?));
+        EXE_TXN_HASHES.with(|m| { if let Some(m) = m.borrow_mut().as_mut() { m.insert(path.to_owned(), d.clone()); } });
+        return Ok(d);
+    }
+    Ok(format!("{:016x}", crate::module_builder::hash_single_artifact_file_cached(path, false, true)?.lake_hash))
+}
+
+thread_local! {
+    /// Transaction-local Lake hashes (`Some` inside an [`ExeTxnHashScope`]).
+    static EXE_TXN_HASHES: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, [`lake_hex_of`] reads each file fresh once instead of consulting the stat cache.
+struct ExeTxnHashScope;
+
+impl ExeTxnHashScope {
+    fn enter() -> Self {
+        EXE_TXN_HASHES.with(|m| *m.borrow_mut() = Some(std::collections::HashMap::new()));
+        ExeTxnHashScope
+    }
+}
+
+impl Drop for ExeTxnHashScope {
+    fn drop(&mut self) { EXE_TXN_HASHES.with(|m| *m.borrow_mut() = None); }
+}
+
 /// Every file of `target`'s Lake link, as [`linked_executable_paths`] publishes it.
 fn executable_link_output_set(
     cfg: &crate::module_builder::ProjectConfig, target: &crate::module_builder::ResolvedExeLinkTarget,
@@ -1756,6 +1805,7 @@ pub(super) fn restore_cached_executable(
     // the previous files. Every filesystem error propagates.
     let txn = OutputTxn::begin(canon_dir, restored.iter())?;
     let verdict = (|| -> Result<bool> {
+        let _fresh = ExeTxnHashScope::enter();
         store.materialize_into_worktree(canon_dir, project_name, &outputs)?;
         #[cfg(unix)]
         let runnable = { use std::os::unix::fs::PermissionsExt; binary.symlink_metadata()?.permissions().mode() & 0o111 != 0 && binary.symlink_metadata()?.is_file() };
@@ -1834,6 +1884,7 @@ pub(super) fn publish_linked_executable(
     key: &str, target: &crate::module_builder::ResolvedExeLinkTarget, domain: &str, pin_level: i64, trusted_audit: bool,
 ) -> Result<bool> {
     anyhow::ensure!(executable_link_cache_key(cfg, toolchain, target)?.as_deref() == Some(key), "executable link inputs changed while linking `{}`", target.lake_spec);
+    let _fresh = ExeTxnHashScope::enter();
     let Some(paths) = linked_executable_paths(cfg, target)? else { return Ok(false) };
     if !executable_closure_is_fresh(canon_dir, cfg, std::slice::from_ref(target)) { return Ok(false); }
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
@@ -1898,7 +1949,7 @@ pub(super) fn linked_executable_paths(
     let args: BTreeSet<PathBuf> = ordered.iter().cloned().collect();
     anyhow::ensure!(args.len() == ordered.len() && args == expected && ordered == traced && traced.len() == expected.len(), "unsupported executable object set for {}", target.lake_spec);
     let (file, hash) = (checked(&binary, "")?, checked(&binary, ".hash")?);
-    let digest = format!("{:016x}", lake_hash_bytes(&fs::read(&file)?));
+    let digest = lake_hex_of(&file)?;
     anyhow::ensure!(link["outputs"] == format!("{digest}{}", std::env::consts::EXE_SUFFIX) && fs::read_to_string(&hash)?.trim() == digest, "inconsistent executable {}", file.display());
     let mut paths = vec![file, hash, trace, rsp];
     for entry in objects {
@@ -1926,7 +1977,7 @@ pub(super) fn linked_executable_paths(
             return Ok(None);
         }
         let (file, hash) = (checked(&object, "")?, checked(&object, ".hash")?);
-        let d = format!("{:016x}", lake_hash_bytes(&fs::read(&file)?));
+        let d = lake_hex_of(&file)?;
         anyhow::ensure!(entry[1] == d && fs::read_to_string(&hash)?.trim() == d && meta["outputs"] == format!("{d}.o"), "inconsistent link object {}", file.display());
         if meta["synthetic"] != false { return Ok(None); }
         paths.extend([file, hash, trace]);
@@ -1966,7 +2017,13 @@ impl BuildCoverage {
                 anyhow::ensure!(owners.next().is_none() && spec_olean_path(&spec) == *path && crate::module_builder::earlier_pkg_lib_shadows(cfg, Some(&spec.build_lib_lean_dir), name).is_none(), "ambiguous flattened module {name}");
                 plan.sources.push(spec.src_path.clone());
                 if spec.precompile_modules { plan.unsupported = true; continue; }
-                let (rel, header) = (module_name_to_rel_slash(name), crate::module_builder::parse_header_info(&fs::read_to_string(&spec.src_path)?));
+                let src_text = fs::read_to_string(&spec.src_path)?;
+                // A Lake `.olean` reused only because of H-B11a' Mechanism A/B is local evidence, never
+                // flattened into a trusted publication (review B04-p2a): keep the build local-only.
+                if trusted_audit && crate::module_builder::reuse_relies_on_host_effect_audits(cfg, &spec.pkg_root, name, &spec.src_path, &src_text) {
+                    plan.unsupported = true;
+                }
+                let (rel, header) = (module_name_to_rel_slash(name), crate::module_builder::parse_header_info(&src_text));
                 anyhow::ensure!(header.header_error.is_none(), "invalid header for {name}");
                 let mut members = vec![clean_path(path), clean_path(&path.with_extension("ilean"))];
                 if header.is_module { for ext in ["olean.server", "olean.private", "ir"] { members.push(clean_path(&path.with_extension(ext))); } }
@@ -2311,11 +2368,17 @@ fn run_build(
         if exe_targets.is_empty() || is_untrusted || (targets.is_empty() && worktree_auto_link_disabled(&canon_dir)) { return Ok(0); }
         let (mut misses, mut restored) = (Vec::new(), 0usize);
         for t in exe_targets {
+            let t_key = std::time::Instant::now();
             let key = if exe_cache_enabled {
                 executable_link_cache_key(cfg, &toolchain, t).unwrap_or_else(|e| { eprintln!("[turbo-lean] executable cache key for `{}` unavailable: {e:#}", t.lake_spec); None })
             } else { None };
             if let Some(k) = &key {
-                match restore_cached_executable(store, &canon_dir, &project_name, cfg, k, &effective_trust_domain, t) {
+                let t_restore = std::time::Instant::now();
+                let restored_now = restore_cached_executable(store, &canon_dir, &project_name, cfg, k, &effective_trust_domain, t);
+                if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
+                    eprintln!("[turbo-lean][profile] exe_link {}: key={}ms restore={}ms ({:?})", t.lake_spec, t_key.elapsed().saturating_sub(t_restore.elapsed()).as_millis(), t_restore.elapsed().as_millis(), restored_now.as_ref().map_err(|e| e.to_string()));
+                }
+                match restored_now {
                     Ok(true) => { restored += 1; continue; }
                     Ok(false) => {}
                     Err(e) => eprintln!("[turbo-lean] executable cache restore of `{}` failed; relinking with Lake: {e:#}", t.lake_spec),
@@ -2588,7 +2651,7 @@ fn hydrate_missing_lake_traces_for_verified_modules(
     }
 
     let allowed_axioms = crate::splitter::allowed_axioms();
-    let kernel_policy_digest = crate::splitter::current_kernel_policy_digest();
+    let kernel_policy_digest = crate::splitter::current_policy_identity();
     let mut verified_manifests: std::collections::HashMap<PathBuf, serde_json::Value> =
         std::collections::HashMap::new();
     for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {

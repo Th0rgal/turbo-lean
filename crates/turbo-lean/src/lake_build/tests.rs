@@ -1345,7 +1345,7 @@ mod check_ownership {
                 lake_inputs_digest: crate::module_builder::workspace_lake_inputs_digest(&cfg)?,
                 workspace_config_digest: cfg.canonical_config_digest.clone(),
                 allowed_axioms: crate::splitter::allowed_axioms(),
-                kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                kernel_policy_digest: crate::splitter::current_policy_identity(),
                 modules: std::collections::BTreeMap::from([(
                     "P/A.lean".into(),
                     crate::module_builder::VerifiedDepModuleEntry {
@@ -1687,7 +1687,7 @@ mod check_ownership {
                 lake_inputs_digest: crate::module_builder::workspace_lake_inputs_digest(&cfg)?,
                 workspace_config_digest: cfg.canonical_config_digest.clone(),
                 allowed_axioms: crate::splitter::allowed_axioms(),
-                kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                kernel_policy_digest: crate::splitter::current_policy_identity(),
                 modules: entry
                     .into_iter()
                     .map(|e| ("Smoke/A.lean".to_string(), e))
@@ -2636,7 +2636,7 @@ mod check_ownership {
                 lake_inputs_digest: inputs_digest.to_string(),
                 workspace_config_digest: cfg.canonical_config_digest.clone(),
                 allowed_axioms: crate::splitter::allowed_axioms(),
-                kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                kernel_policy_digest: crate::splitter::current_policy_identity(),
                 modules: std::collections::BTreeMap::from([(
                     "Smoke/A.lean".to_string(),
                     crate::module_builder::VerifiedDepModuleEntry {
