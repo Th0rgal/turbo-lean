@@ -7470,25 +7470,30 @@ fn package_qualified_need(entry: &str) -> bool {
     entry.starts_with('@')
 }
 
-/// Whether one in-cone target's configuration reaches work the cone walk never read: an
-/// unsupported or unread configuration, or ANY non-empty `target_needs`. The two reviews worded
-/// the needs trigger differently (#856: "non-empty target_needs"; #857: "@-qualified"), and
-/// fail-closed takes the broader: Lake's `+Mod` module keys are workspace-wide, so a bare entry
-/// is not proof of same-package work, and a bare need naming a sibling `lean_lib` nothing
-/// imports is elaborated by the stock `lake build` while the per-dep scan reads only the
-/// import-cone map. ProofWidgets' bare `needs := #[widgetJsAll]` rides a `target` RECIPE, so
-/// `dp.unsupported` fires before any needs entry is read and the broad trigger costs it nothing.
+/// Whether one target's configuration reaches work the scan never read: an unsupported or
+/// unread configuration, or a `target_needs` entry `needs_policy` counts. The one shared
+/// predicate, so the two triggers cannot drift apart when a new mark is added: the in-cone
+/// check passes `|_| true` (the broader #856 wording) and the untracked exemption's Condition
+/// 3b passes [`package_qualified_need`] (#857's wording, narrower by design). Fail-closed takes
+/// the broader for the cone: a bare need naming a sibling `lean_lib` nothing imports is
+/// elaborated by the stock `lake build` while the per-dep scan reads only the import-cone map.
+/// (For configs this reader parsed, a recorded `target_needs` comes with the target already
+/// marked unsupported and `+Module` keys are rejected outright, so the extra breadth mostly
+/// matters for configs tests build by hand; the sibling-lib reach is the grounds either way.)
+/// ProofWidgets' bare `needs := #[widgetJsAll]` rides a `target` RECIPE, so `dp.unsupported`
+/// fires before any needs entry is read and the broad trigger costs it nothing.
 fn target_reaches_unscanned(
     target_needs: &[String],
     unread_field: Option<&String>,
     unsupported: Option<&String>,
+    needs_policy: impl Fn(&str) -> bool,
 ) -> bool {
-    unsupported.is_some() || unread_field.is_some() || !target_needs.is_empty()
+    unsupported.is_some() || unread_field.is_some() || target_needs.iter().any(|n| needs_policy(n))
 }
 
 /// Whether dependency `dp` has an in-cone target whose build can reach more than the cone shows:
 /// a non-empty `target_needs` (Lake builds the named targets before the target's own modules;
-/// `+Mod` keys are workspace-wide, so even a bare entry can reach work outside the cone), an
+/// even a bare entry can name a sibling library nothing in the cone imports), an
 /// unread field (`extraDepTargets`, ...: what Lake builds for it is unknown), a target config
 /// the reader could not take like Lake, or such a package config (`dp.unsupported`). The cone
 /// walk follows `import` headers only, so none of these edges is in any cone and no cone can be
@@ -7515,6 +7520,7 @@ fn dep_pkg_unscanned_reach_in_cone(
             &lib.target_needs,
             lib.unread_field.as_ref(),
             lib.unsupported.as_ref(),
+            |_| true,
         );
         // A lib without globs is treated as owning every module (fail closed).
         if reaches_unscanned
@@ -7531,6 +7537,7 @@ fn dep_pkg_unscanned_reach_in_cone(
             &exe.target_needs,
             exe.unread_field.as_ref(),
             exe.unsupported.as_ref(),
+            |_| true,
         );
         if reaches_unscanned && cone_mods.contains(&exe.root) {
             return Some(format!("exe:{}", exe.name));
@@ -7559,10 +7566,7 @@ fn pkg_unscanned_reach(pkg: &crate::module_builder::PackageConfig) -> Option<Str
                 .map(|e| (e.name.as_str(), &e.target_needs, &e.unread_field, &e.unsupported)),
         )
     {
-        if unsupported.is_some()
-            || unread.is_some()
-            || needs.iter().any(|n| package_qualified_need(n))
-        {
+        if target_reaches_unscanned(needs, unread.as_ref(), unsupported.as_ref(), package_qualified_need) {
             return Some(format!("dep_unscanned_reach({},{t_name})", pkg.name));
         }
     }
@@ -8135,10 +8139,10 @@ fn compute_dep_import_cone(
         }
     }
 
-    // A `needs` edge (bare or `@pkg/...`: `+Mod` keys are workspace-wide), an unread target
-    // field or an unsupported package config can make Lake build targets no `import` header
-    // names, so once an in-cone target carries one, no cone (of any dependency) can be proven
-    // complete: fail closed to a full scan everywhere.
+    // A `needs` edge (bare or `@pkg/...`: even a bare entry can name a sibling library nothing
+    // in the cone imports), an unread target field or an unsupported package config can make
+    // Lake build targets no `import` header names, so once an in-cone target carries one, no
+    // cone (of any dependency) can be proven complete: fail closed to a full scan everywhere.
     for (dp, mods) in cfg.dep_pkgs.iter().zip(per_dep_mods.iter()) {
         if let Some(target) = dep_pkg_unscanned_reach_in_cone(dp, mods) {
             return DepImportCone::full_scan(
@@ -31058,8 +31062,8 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             let mut second = cfg.dep_pkgs[0].clone();
             second.name = "dep_pkg_b".to_string();
             cfg.dep_pkgs.push(second);
-            // ANY non-empty `target_needs` fails every cone closed (`+Mod` keys are
-            // workspace-wide, so a bare entry is not proof of same-package work).
+            // ANY non-empty `target_needs` fails every cone closed (even a bare entry can
+            // name a sibling library nothing in the cone imports).
             cfg.dep_pkgs[0].libs[0].target_needs = vec!["someTarget".to_string()];
             let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
             assert!(cone.get(0).is_err());
@@ -31091,9 +31095,10 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
         res
     }
 
-    /// Condition 3b of the untracked-file exemption mirrors the cone check's triggers on every
-    /// package: an unsupported package config, a target-level unsupported config or unread field,
-    /// and a package-qualified `target_needs` entry each reject the exemption with a
+    /// Condition 3b of the untracked-file exemption is narrower than the cone check's triggers
+    /// by design (`@`-qualified `target_needs` only, where the cone check counts any entry):
+    /// an unsupported package config, a target-level unsupported config or unread field, and a
+    /// package-qualified `target_needs` entry each reject the exemption with a
     /// `dep_unscanned_reach` reason, and a clean package (the root included) passes.
     #[test]
     fn test_untracked_exemption_rejects_unscanned_reach_configs() -> Result<()> {

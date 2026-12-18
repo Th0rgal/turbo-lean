@@ -9158,9 +9158,9 @@ impl SourceImports {
     /// puts on `LEAN_PATH`) is a hit: verso's `Verso/Parser/Lean.lean` is `Verso.Parser.Lean`,
     /// never `Lean`. Otherwise every path suffix counts (`may_name_module_under`). A source whose
     /// header does not parse leaves only import head pieces; those get two targeted reads the
-    /// exact head compare misses (a prebuilt first component under the default build tree, and
-    /// a guillemet claim's identifier pieces), never the whole-tree fallback, which would
-    /// reintroduce the #819 false positive the claims rule out.
+    /// exact head compare misses (the default build tree's top level, each entry's stem compared
+    /// piece by piece, and a guillemet claim's identifier pieces), never the whole-tree fallback,
+    /// which would reintroduce the #819 false positive the claims rule out.
     pub(super) fn may_import_package(&self, dir: &Path, config_file: Option<&str>) -> bool {
         if !self.read_all { return true; }
         let claims = package_config_path(dir, config_file).ok().flatten()
@@ -9180,16 +9180,25 @@ impl SourceImports {
             // two reads. A whole-tree fallback is not one of them: matching heads against
             // every path component would reintroduce #819's false positive (any `Lean`-headed
             // import meeting verso's `Verso/Parser/Lean.lean`), which the claims exist to
-            // rule out. First targeted read: a prebuilt module under the default build tree
-            // whose first component is a head (present, or not provably absent, B02-02).
-            || self.heads.iter().any(|h| {
-                let p = dir.join(".lake/build/lib/lean").join(h);
-                let probe = |p: &Path| match fs::symlink_metadata(p) {
-                    Ok(_) => true,
+            // rule out. First targeted read: the TOP LEVEL of the default build tree, one
+            // `read_dir` with no recursion, each entry's file stem compared piece by piece
+            // against the heads, so a stale prebuilt under a directory stem the heads meet
+            // only piece-wise (`Dep-Extra/X.olean` against heads {Dep, Extra}, the claim gone
+            // with a renamed library) still counts, while a deep `Verso/Parser/Lean.olean`
+            // never meets a bare `Lean` head. An unreadable directory or entry is not
+            // provably absent and counts (B02-02).
+            || (!self.heads.is_empty()
+                && match fs::read_dir(dir.join(".lake/build/lib/lean")) {
                     Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-                };
-                probe(&p.with_extension("olean")) || probe(&p)
-            })
+                    Ok(entries) => entries.into_iter().any(|ent| match ent {
+                        Err(_) => true,
+                        Ok(ent) => {
+                            let name = ent.file_name();
+                            let stem = Path::new(&name).file_stem().unwrap_or_else(|| name.as_os_str());
+                            names_meet_import_heads(&[stem.to_string_lossy().into_owned()], &self.heads)
+                        }
+                    }),
+                })
             // Second: a guillemet claim («Dep-Extra») whose identifier pieces meet a head,
             // which no exact head compare can.
             || claims.iter().any(|c| c.head().is_some_and(|ch| names_meet_import_heads(&[ch.to_string()], &self.heads)))
@@ -9872,7 +9881,17 @@ pub(crate) fn input_bearing_libs_for_module(cfg: &ProjectConfig, mod_name: &str)
 /// `resolve_requested_exe_link_targets` has always spelled it), where dropping the `«»` for a
 /// name that is no plain identifier would give the same target two spellings.
 pub(crate) fn exe_lake_build_spec(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
-    format!("@{}/{}:exe", pkg_target_base_name(pkg), exe.name)
+    format!("{}:exe", exe_lake_target_base(pkg, exe))
+}
+
+/// The Lake build key of `exe`'s package-default facet: `@<pkg>/<exe>:default`, on the same
+/// `@<pkg>/<exe>` spelling as [`exe_lake_build_spec`].
+pub(crate) fn exe_lake_default_spec(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
+    format!("{}:default", exe_lake_target_base(pkg, exe))
+}
+
+fn exe_lake_target_base(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
+    format!("@{}/{}", pkg_target_base_name(pkg), exe.name)
 }
 
 /// The `(:exe, :default)` Lake build keys of every executable of `pkg` that `filter` admits,
@@ -9887,7 +9906,7 @@ pub(crate) fn pkg_exe_lake_build_specs<'a>(
     pkg.exes
         .iter()
         .filter(move |e| e.unsupported.is_none() && filter(e))
-        .map(move |e| (exe_lake_build_spec(pkg, e), format!("@{}/{}:default", pkg_target_base_name(pkg), e.name)))
+        .map(move |e| (exe_lake_build_spec(pkg, e), exe_lake_default_spec(pkg, e)))
 }
 
 /// Every `lean_exe` target (formatted as `@<pkg>/<exe>:exe`) whose root module is `mod_name`.
@@ -9901,18 +9920,12 @@ pub(crate) fn pkg_exe_lake_build_specs<'a>(
 /// duplicate root in a dependency) is never returned: its build key would have Lake evaluate
 /// the very configuration the reader refused.
 pub(crate) fn exe_targets_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for exe in &cfg.root_pkg.exes {
-        if exe.unsupported.is_none() && exe.root == mod_name {
-            out.push(exe_lake_build_spec(&cfg.root_pkg, exe));
-        }
-    }
+    // Built on the one spec source, so the unsupported filter cannot drift from it.
+    let mut out: Vec<String> = pkg_exe_lake_build_specs(&cfg.root_pkg, |e| e.root == mod_name)
+        .map(|(exe, _)| exe)
+        .collect();
     for dp in &cfg.dep_pkgs {
-        for exe in &dp.exes {
-            if exe.unsupported.is_none() && exe.root == mod_name {
-                out.push(exe_lake_build_spec(dp, exe));
-            }
-        }
+        out.extend(pkg_exe_lake_build_specs(dp, |e| e.root == mod_name).map(|(exe, _)| exe));
     }
     out
 }
@@ -9921,23 +9934,22 @@ pub(crate) fn exe_targets_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec
 /// whose root module is `mod_name`; an `unsupported` executable is left out, as in
 /// [`exe_targets_for_module`].
 pub(crate) fn input_bearing_exes_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec<String> {
+    // Built on the one spec source, like [`exe_targets_for_module`].
     let mut out = Vec::new();
     if !cfg.root_pkg.inputs.is_empty() {
-        for exe in &cfg.root_pkg.exes {
-            if exe.unsupported.is_none() && !exe.needs.is_empty() && exe.root == mod_name {
-                out.push(exe_lake_build_spec(&cfg.root_pkg, exe));
-            }
-        }
+        out.extend(
+            pkg_exe_lake_build_specs(&cfg.root_pkg, |e| !e.needs.is_empty() && e.root == mod_name)
+                .map(|(exe, _)| exe),
+        );
     }
     for dp in &cfg.dep_pkgs {
         if dp.inputs.is_empty() {
             continue;
         }
-        for exe in &dp.exes {
-            if exe.unsupported.is_none() && !exe.needs.is_empty() && exe.root == mod_name {
-                out.push(exe_lake_build_spec(dp, exe));
-            }
-        }
+        out.extend(
+            pkg_exe_lake_build_specs(dp, |e| !e.needs.is_empty() && e.root == mod_name)
+                .map(|(exe, _)| exe),
+        );
     }
     out
 }
@@ -11326,10 +11338,21 @@ pub(crate) fn resolve_requested_exe_link_targets(
         }
     };
     let push_default_pkg_exes =
-        |pkg: &PackageConfig, push: &mut dyn FnMut(&PackageConfig, &LeanExeConfig)| {
+        |pkg: &PackageConfig, push: &mut dyn FnMut(&PackageConfig, &LeanExeConfig)| -> Result<()> {
             if !pkg.default_targets.is_empty() {
                 for dt in &pkg.default_targets {
                     if let Some(exe) = pkg.exes.iter().find(|e| e.name == *dt) {
+                        // A default-target entry naming an executable the reader refused gets
+                        // the same error as an explicit request: Lake would build and link it
+                        // for this request, and a silent drop would report success without
+                        // the binary.
+                        if let Some(why) = &exe.unsupported {
+                            anyhow::bail!(
+                                "cannot build `{}` (a default target of `{}`): {why}",
+                                exe.name,
+                                pkg_target_base_name(pkg)
+                            );
+                        }
                         push(pkg, exe);
                     }
                 }
@@ -11338,6 +11361,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                     push(pkg, exe);
                 }
             }
+            Ok(())
         };
     if normalized.is_empty() {
         let mut push_non_excluded = |pkg: &PackageConfig, exe: &LeanExeConfig| {
@@ -11345,7 +11369,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                 push_exe(pkg, exe);
             }
         };
-        push_default_pkg_exes(root_pkg, &mut push_non_excluded);
+        push_default_pkg_exes(root_pkg, &mut push_non_excluded)?;
         return Ok((exe_targets, Vec::new()));
     }
     let mut module_prep_targets = Vec::with_capacity(normalized.len());
@@ -11403,7 +11427,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
         if let Some(pf) = pkg_filter {
             if let Some(pkg) = find_pkg(pf.strip_prefix('@').unwrap_or(pf)) {
                 if item_raw.is_empty() && facet_opt.is_none() {
-                    push_default_pkg_exes(pkg, &mut push_exe);
+                    push_default_pkg_exes(pkg, &mut push_exe)?;
                 } else if !item_raw.is_empty() {
                     let lib_shadows = pkg.libs.iter().any(|l| l.name == item_name);
                     if !lib_shadows {
@@ -11424,12 +11448,12 @@ pub(crate) fn resolve_requested_exe_link_targets(
         } else if explicit_pkg {
             if facet_opt.is_none() {
                 if let Some(pkg) = find_pkg(item_raw) {
-                    push_default_pkg_exes(pkg, &mut push_exe);
+                    push_default_pkg_exes(pkg, &mut push_exe)?;
                 }
             }
         } else if item_raw.is_empty() {
             if facet_opt.is_none() {
-                push_default_pkg_exes(root_pkg, &mut push_exe);
+                push_default_pkg_exes(root_pkg, &mut push_exe)?;
             }
         } else if let Some(pkg) = ws_pkgs().find(|p| pkg_declares_target(p, &item_name)) {
             let lib_shadows = pkg.libs.iter().any(|l| l.name == item_name);
@@ -11448,7 +11472,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
             }
         } else if facet_opt.is_none() {
             if let Some(pkg) = find_pkg(item_body) {
-                push_default_pkg_exes(pkg, &mut push_exe);
+                push_default_pkg_exes(pkg, &mut push_exe)?;
             }
         }
         if matched_exe_with_exe_facet {
@@ -15281,20 +15305,24 @@ mod tests {
     fn duplicate_exe_roots_fail_only_the_executables_in_a_dependency() -> Result<()> {
         let dir = prescan_fixture()?;
         let lf = dir.0.join("lakefile.lean");
-        let dup = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\ninput_file data where\n  path := \"d.txt\"\nlean_exe first where\n  root := `Main\n  needs := #[data]\nlean_exe second where\n  root := `Main\n  needs := #[data]\nlean_exe tool where\n  root := `Tool\n  needs := #[data]\n";
+        let dup = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\ninput_file data where\n  path := \"d.txt\"\n@[default_target] lean_exe first where\n  root := `Main\n  needs := #[data]\nlean_exe second where\n  root := `Main\n  needs := #[data]\nlean_exe tool where\n  root := `Tool\n  needs := #[data]\n";
         fs::write(dir.0.join("d.txt"), "x\n")?;
         fs::write(&lf, dup)?;
         let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
         assert!(err.contains("Duplicate Lake executable root"), "{err}");
         let dep = parse_lakefile_lean(&dir.0, &lf, false)?;
-        assert_eq!(dep.exes.len(), 2);
-        for exe in &dep.exes {
+        assert_eq!(dep.exes.len(), 3);
+        assert_eq!(dep.exes.iter().filter(|e| e.root == "Main").count(), 2);
+        for exe in dep.exes.iter().filter(|e| e.root == "Main") {
             let why = exe.unsupported.as_deref().unwrap_or_default();
             assert!(why.contains("Duplicate Lake executable root `Main`"), "{}: {why}", exe.name);
         }
+        let tool = dep.exes.iter().find(|e| e.name == "tool").unwrap();
+        assert!(tool.unsupported.is_none(), "the clean sibling executable stays supported: {:?}", tool.unsupported);
         // Resolve a workspace that requires (and imports) the ambiguous package: the spec
-        // builders and the link-target resolver exclude both executables, the sibling library
-        // still resolves, and an explicit request is not rewritten to `:default`.
+        // builders and the link-target resolver exclude both ambiguous executables, the sibling
+        // library still resolves, and an explicit request for an ambiguous executable errors
+        // with the reader's recorded reason.
         let root = dir.0.join("proj");
         let dep_dir = root.join(".lake/packages/dup");
         fs::create_dir_all(&root)?;
@@ -15322,6 +15350,14 @@ mod tests {
         assert_eq!(specs, vec![("@dup/tool:exe".to_string(), "@dup/tool:default".to_string())]);
         let err = resolve_requested_exe_link_targets(&cfg, &["@dup/first:exe".to_string()]).unwrap_err().to_string();
         assert!(err.contains("Duplicate Lake executable root"), "an explicit request carries the reader's reason: {err}");
+        // A request selecting the dependency through its default targets gets the same error
+        // (`first` is `@[default_target]`): Lake would build and link it, so a silent drop
+        // would report success without the binary.
+        let err = resolve_requested_exe_link_targets(&cfg, &["@dup".to_string()]).unwrap_err().to_string();
+        assert!(
+            err.contains("Duplicate Lake executable root") && err.contains("default target"),
+            "a default-target entry naming a refused executable errors like an explicit request: {err}"
+        );
         let (exes, _) = resolve_requested_exe_link_targets(&cfg, &["@dup/tool:exe".to_string()])?;
         assert_eq!(exes.len(), 1, "a clean explicit request still links");
         Ok(())
@@ -16813,9 +16849,14 @@ mod tests {
     fn source_imports_dangling_symlink_is_not_incomplete() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("tl-srcimp-dangle-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
+        // The link targets live OUTSIDE the walked root: creating one later must not move the
+        // walked directory's own signature, so only the dangling entry's `None`-signature watch
+        // can explain the re-read below.
+        let out = std::env::temp_dir().join(format!("tl-srcimp-dangle-out-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(&out)?;
         fs::write(dir.join("A.lean"), "import Foo\n")?;
-        std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("gone.lean"))?;
-        std::os::unix::fs::symlink(dir.join("missing-dir"), dir.join("gonedir"))?;
+        std::os::unix::fs::symlink(out.join("missing-target"), dir.join("gone.lean"))?;
+        std::os::unix::fs::symlink(out.join("missing-dir"), dir.join("gonedir"))?;
         let si = SourceImports::of_packages([dir.as_path()]);
         assert!(si.read_all, "a dangling symlink is an absence, not an unreadable source");
         assert!(!si.may_import_package(&dir.join("nonexistent-dep"), None), "complete imports stay usable");
@@ -16828,10 +16869,11 @@ mod tests {
         SourceImports::of_packages([dir.as_path()]);
         SourceImports::of_packages([dir.as_path()]);
         assert_eq!(SOURCE_IMPORT_WALKS.with(|c| c.get()) - w, 2, "a dangling entry blocks memoization");
-        fs::write(dir.join("missing-target"), "import NewDep\n")?;
+        fs::write(out.join("missing-target"), "import NewDep\n")?;
         let si2 = SourceImports::of_packages([dir.as_path()]);
         assert!(si2.rels.contains("NewDep"), "a target that appears after the aged read is seen");
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&out);
         Ok(())
     }
 
@@ -16860,13 +16902,24 @@ mod tests {
         fs::write(src.join("B.lean"), "import all «Dep-Extra».X\n")?;
         let si2 = SourceImports::of_packages([src.as_path()]);
         assert!(si2.may_import_package(&dep, None), "a claim the heads name piece by piece counts");
-        // #819 regression: a head meeting only a source file's stem deep in the tree is no
-        // import of the package; the whole-tree fallback that read it as one is out.
+        // A stale prebuilt under a directory stem the heads meet only piece-wise, with no
+        // matching claim left (a renamed library), still counts: the build tree's top level
+        // is read once and each entry's stem is compared piece by piece.
+        fs::write(dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage dep\nlean_lib Other\n")?;
+        fs::create_dir_all(dep.join(".lake/build/lib/lean/Dep-Extra"))?;
+        fs::write(dep.join(".lake/build/lib/lean/Dep-Extra/X.olean"), b"")?;
+        assert!(si2.may_import_package(&dep, None), "a directory-stem prebuilt the heads meet piece-wise counts");
+        fs::remove_dir_all(dep.join(".lake"))?;
+        // #819 regression: a head meeting only a stem deep in the tree -- a source file's, or
+        // a prebuilt's below the build tree's top level -- is no import of the package; the
+        // whole-tree fallback that read it as one is out, and the top-level read never recurses.
         let src2 = dir.join("src2");
         fs::create_dir_all(&src2)?;
         fs::write(src2.join("C.lean"), "import all Lean.Elab\n")?;
         fs::create_dir_all(dep.join("Zed/Parser"))?;
         fs::write(dep.join("Zed/Parser/Lean.lean"), "import Lean\ndef p := 1\n")?;
+        fs::create_dir_all(dep.join(".lake/build/lib/lean/Zed/Parser"))?;
+        fs::write(dep.join(".lake/build/lib/lean/Zed/Parser/Lean.olean"), b"")?;
         let si3 = SourceImports::of_packages([src2.as_path()]);
         assert!(!si3.heads.is_empty() && !si3.may_import_package(&dep, None), "a stem hit is not an import");
         let _ = fs::remove_dir_all(&dir);
@@ -16879,20 +16932,31 @@ mod tests {
     /// re-add exactly what the exclude removed.
     #[test]
     fn all_excluded_glob_lib_seeds_empty_not_the_whole_library() -> Result<()> {
+        // Serialized and Drop-restored like the sibling exclude-env tests: the lock keeps a
+        // concurrent env reader out, and the guard restores on panic too, so a failing assert
+        // between set and restore cannot leak the exclude env into a sibling.
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreExcludeEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreExcludeEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+                    None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+                }
+            }
+        }
+        let _restore = RestoreExcludeEnv(std::env::var_os(crate::splitter::EXCLUDE_ENV));
         let dir = std::env::temp_dir().join(format!("tl-glob-excl-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         fs::create_dir_all(dir.join("src/Audit"))?;
         fs::write(dir.join("src/Audit.lean"), "def a := 1\n")?;
         fs::write(dir.join("src/Audit/Sub.lean"), "def s := 1\n")?;
         let mut pkg = mk_test_pkg(dir.clone());
         pkg.libs.push(mk_test_lib("Globbed", Some("src"), &[], vec![GlobSpec::AndSubmodules("Audit".into())]));
-        let prev = std::env::var_os(crate::splitter::EXCLUDE_ENV);
         std::env::set_var(crate::splitter::EXCLUDE_ENV, "src/Audit.lean,src/Audit/Sub.lean");
         let seeds = lib_kept_module_seeds(&pkg, &pkg.libs[0], "app");
         let whole = lib_sources_all_excluded(&pkg, &pkg.libs[0]);
-        match prev {
-            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
-            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
-        }
         assert_eq!(seeds, Some(Vec::new()), "every expanded module is excluded");
         assert!(!whole, "the whole-library predicate disagrees here (the directory is not excluded)");
         let _ = fs::remove_dir_all(&dir);
