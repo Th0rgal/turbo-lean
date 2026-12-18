@@ -1655,9 +1655,13 @@ mod check_ownership {
             let a_olean = proj.join(".lake/build/lib/lean/Lib/A.olean");
             fs::write(dep.join("Data/x.txt"), "two")?;
             assert!(lake_inputs_changed_since_manifest(&proj));
+            // Cold: the cone's own `.olean`s do not exist yet (review B06-02: the pre-refresh snapshot
+            // reads no build output, so the first refresh is attested and warm #1 reuses it).
+            fs::remove_dir_all(proj.join(".lake/build/lib/lean/Lib"))?;
             let c0 = counts();
             check()?;
             assert_eq!(counts(), (c0.0 + 1, c0.1 + 1), "the cone is refreshed and replayed once");
+            assert!(a_olean.is_file(), "the cold refresh built the cone");
             assert!(lake_inputs_changed_since_manifest(&proj), "Lib.D is deferred: the workspace digest stays unrecorded");
             // Warm, nothing changed: no Lake build and no replay.
             let c1 = counts();
@@ -1730,12 +1734,43 @@ mod check_ownership {
                 let got = refused_target_files_seeing_lake_inputs(&cfg, &dag, &closure, &[(f.clone(), "scripts.Cache".to_string())]);
                 assert_eq!(!got.is_empty(), stale, "{src}");
             }
-            // The cone state fails closed on an embedded file it cannot read.
+            // The input snapshot fails closed on an embedded file it cannot read.
             let mods = vec!["Lib.A".to_string()];
-            assert!(lake_inputs_cone_state(&proj, &cfg, &dag, &mods).is_some());
+            let inputs = lake_inputs_cone_inputs(&proj, &cfg, &dag, &mods).context("inputs")?;
             fs::rename(proj.join("src/Lib/note.txt"), proj.join("src/Lib/note.bak"))?;
-            assert!(lake_inputs_cone_state(&proj, &cfg, &dag, &mods).is_none(), "a missing embedded file");
+            assert!(lake_inputs_cone_inputs(&proj, &cfg, &dag, &mods).is_none(), "a missing embedded file");
             fs::rename(proj.join("src/Lib/note.bak"), proj.join("src/Lib/note.txt"))?;
+            // The refreshed set is bound apart from the import reach: refreshing Lib.A reaches Lib.B too,
+            // but a record of that refresh is not one of refreshing Lib.A and Lib.B.
+            let (ab, ao) = (vec!["Lib.A".to_string(), "Lib.B".to_string()], vec!["Lib.A".to_string(), "Dep.Other".to_string()]);
+            assert_ne!(inputs, lake_inputs_cone_inputs(&proj, &cfg, &dag, &ab).context("inputs")?);
+            assert_ne!(lake_inputs_cone_inputs(&proj, &cfg, &dag, &ab), lake_inputs_cone_inputs(&proj, &cfg, &dag, &ao), "same reach and size, different refreshed sets");
+            assert_eq!(lake_inputs_cone_outputs(&cfg, &dag, &mods), lake_inputs_cone_outputs(&cfg, &dag, &ab), "same reach, same outputs");
+            // A refresh whose inputs changed while it ran is never attested.
+            let outputs = lake_inputs_cone_outputs(&cfg, &dag, &mods);
+            // (the main store: it holds a replay key since the refreshes above.)
+            let other = &store;
+            let changed = format!("{inputs}-changed");
+            record_lake_inputs_cone(other, &cfg, Some(&inputs), Some(changed.clone()), outputs.clone());
+            assert!(!lake_inputs_cone_already_refreshed(other, &cfg, Some(&changed), outputs.as_deref()), "changed mid-refresh: the new state is not attested");
+            assert!(!lake_inputs_cone_already_refreshed(other, &cfg, Some(&inputs), outputs.as_deref()), "nor the old one");
+            record_lake_inputs_cone(other, &cfg, Some(&inputs), Some(inputs.clone()), outputs.clone());
+            assert!(lake_inputs_cone_already_refreshed(other, &cfg, Some(&inputs), outputs.as_deref()));
+            // Imported external `.olean`s (none in this fixture's DAG, so one is attached): their names are
+            // inputs and their artifacts outputs.
+            let ext = tmp.join("ext/Ext/M.olean");
+            fs::create_dir_all(ext.parent().context("ext dir")?)?;
+            fs::copy(dep.join(".lake/build/lib/lean/Dep/Other.olean"), &ext)?;
+            let mut dag_ext = dag.clone();
+            dag_ext.nodes.get_mut("Lib.A").context("Lib.A node")?.external_olean_deps.push(("Ext.M".to_string(), ext.clone()));
+            let (in_ext, out_ext) = (lake_inputs_cone_inputs(&proj, &cfg, &dag_ext, &mods), lake_inputs_cone_outputs(&cfg, &dag_ext, &mods));
+            assert!(in_ext.is_some() && in_ext.as_deref() != Some(inputs.as_str()), "an external import is an input");
+            let mut bytes = fs::read(&ext)?;
+            bytes.push(0);
+            fs::write(&ext, bytes)?;
+            assert!(lake_inputs_cone_outputs(&cfg, &dag_ext, &mods).is_some_and(|o| Some(o) != out_ext), "a changed external .olean changes the outputs");
+            fs::remove_file(&ext)?;
+            assert!(lake_inputs_cone_outputs(&cfg, &dag_ext, &mods).is_none(), "a missing external .olean fails closed");
             Ok(())
         })();
         crate::phase_timing::set_check_activity("");
