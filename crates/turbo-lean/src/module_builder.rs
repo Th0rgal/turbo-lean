@@ -5879,13 +5879,21 @@ lean_lib Smoke where
                 }
             }
         }
-        for expr_ln in ["helper", "\"a\" ++ \"b\""] {
-            fs::write(&lf, format!("import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := {expr_ln}\n"))?;
-            for is_root in [true, false] {
-                let mut pkg = parse_lakefile_lean(&dir, &lf, is_root)?;
-                let lib_a = pkg.libs.remove(0);
-                assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "{expr_ln}");
-            }
+        // The expression class is Passive (`lib_name` unset, `link_unsupported` records) in
+        // every reading that tolerates the lakefile. The bound-name form rides a top-level
+        // helper `def`, which the root's stricter gate refuses outright once the lakefile
+        // references it, so only the dependency reading carries the record there.
+        fs::write(&lf, "import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := helper\n")?;
+        let helper_err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
+        assert!(helper_err.contains("Unsupported top-level declaration `def helper"), "{helper_err}");
+        let mut pkg = parse_lakefile_lean(&dir, &lf, false)?;
+        let lib_a = pkg.libs.remove(0);
+        assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "helper");
+        fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"a\" ++ \"b\"\n")?;
+        for is_root in [true, false] {
+            let mut pkg = parse_lakefile_lean(&dir, &lf, is_root)?;
+            let lib_a = pkg.libs.remove(0);
+            assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "expr");
         }
         fs::write(&tf, "name = \"d\"\n[[lean_lib]]\nname = \"A\"\n")?; fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A\n")?;
         assert!(!dag::parse_lakefile_toml_without_disk_inputs(&dir, &tf, true)?.output_ownership_known && !dag::parse_lakefile_lean_without_disk_inputs(&dir, &lf, true)?.output_ownership_known);
