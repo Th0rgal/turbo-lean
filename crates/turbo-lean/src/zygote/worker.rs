@@ -929,6 +929,22 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn replayed_olean_ilean_specs",
             "fn compose_replayed_olean_ilean_digest",
             "fn transitive_env_digest",
+            // Director review of `77bd468`: the lookup helpers that verify stored authority.
+            "impl ReplayLookupBatchCache / fn new_with_extra_root_lib",
+            "impl ReplayLookupBatchCache / fn set_batch_read_only",
+            "impl ReplayLookupBatchCache / fn compute_env_digest_and_root",
+            "impl ReplayLookupBatchCache / fn capture_verified_closure_authority",
+            "impl ReplayLookupBatchCache / fn verify_fast_store_authority",
+            "impl ReplayLookupBatchCache / fn verified_dep_digest",
+            "impl ReplayLookupBatchCache / fn is_root_module_olean",
+            "impl ReplayLookupBatchCache / fn verify_replayed_in_store_authority",
+            "impl ReplayLookupBatchCache / fn verify_audited_in_store_authority",
+            "impl ReplayLookupBatchCache / fn disallowed_roots",
+            "impl ReplayLookupBatchCache / fn resolve_module_olean",
+            "impl ReplayLookupBatchCache / fn closure_memo_is_fresh",
+            "impl ReplayLookupBatchCache / fn ensure_node_closure",
+            "impl ReplayLookupBatchCache / fn is_root_olean",
+            "impl ReplayLookupBatchCache / fn refresh_replay_hmac_key",
             "fn compute_env_digest_with_binds_policy",
             "fn is_replayed_in_store_with_binds_policy",
             "fn is_audited_in_store_with_binds_policy",
@@ -940,6 +956,8 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
         include_str!("../db.rs"),
         &[
             "fn has_authority_row_with_key",
+            "fn has_kernel_replayed_olean_with_key",
+            "fn has_kernel_audited_olean_with_key",
             "fn has_verified_import_cone",
             "fn record_kernel_replayed_olean",
             "fn record_kernel_audited_olean",
@@ -5824,28 +5842,31 @@ mod worker_embed_tests {
         "zygote/audit.rs::audit_compiled_module_batch_exec_pinned",
         "zygote/budget.rs::audit_timeout_ms", "splitter.rs::audited_pinned_modules_policy",
         "db.rs::authority_row_mac", "?::begin", "zygote/audit.rs::bind_audit_closure",
-        "zygote/closure.rs::bind_failure_detail", "?::binding",
+        "zygote/closure.rs::bind_failure_detail", "?::binding", "module_builder/dag.rs::build_root",
         "zygote/dispatch.rs::build_synthetic_project_config", "db.rs::bytes",
         "zygote/audit.rs::cancel_all", "zygote/audit.rs::cancel_token",
         "module_builder/host_effects.rs::cancelled",
         "module_builder/freshness.rs::canonicalize_dir_cached",
         "module_builder/host_effects.rs::canonicalize_path_with_missing_tail",
+        "module_builder/freshness.rs::capture_verified_closure_authority",
         "module_builder/host_effects.rs::carry_failed_chunk_child_status",
         "authority_pack.rs::check_bundle_bounds", "zygote/budget.rs::child_rlimit_mb",
         "zygote/spine.rs::child_status", "module_builder/host_effects.rs::chunk_child_statuses",
-        "zygote/closure.rs::clear", "module_builder/freshness.rs::clone",
-        "zygote/closure.rs::closure_cache_base", "zygote/worker.rs::code",
+        "module_builder/freshness.rs::clone", "zygote/closure.rs::closure_cache_base",
+        "module_builder/freshness.rs::closure_memo_is_fresh", "zygote/worker.rs::code",
         "zygote/spine.rs::collect", "?::command", "lake_build/build.rs::commit",
-        "zygote/worker.rs::compiler_failure", "db.rs::compute_import_cone_mac",
-        "db.rs::compute_kernel_authority_mac",
+        "zygote/worker.rs::compiler_failure",
+        "module_builder/freshness.rs::compute_env_digest_and_root",
+        "db.rs::compute_import_cone_mac", "db.rs::compute_kernel_authority_mac",
         "module_builder/freshness.rs::compute_module_artifact_tier_digests_with_policy",
         "pack/manifest.rs::compute_pack_attestation_digest_with_version",
         "zygote/spine.rs::confirm", "zygote/closure.rs::ctime_ns",
         "splitter.rs::current_policy_identity", "pack/manifest.rs::decode_hex_fixed", "?::default",
         "module_builder/host_effects.rs::deliver", "module_builder/host_effects.rs::delivered",
-        "module_builder/dep_cone.rs::dep_cone_set",
+        "module_builder/dep_cone.rs::dep_cone_set", "module_builder/freshness.rs::disallowed_roots",
         "module_builder/dag.rs::discover_host_installed_lean_githashes", "?::drop",
         "phase_timing.rs::elapsed", "db.rs::emit_replay_skip_note",
+        "module_builder/freshness.rs::ensure_node_closure",
         "zygote/worker.rs::ensure_zygote_binary_at", "?::enter",
         "zygote/budget.rs::error_names_definite_memory_cap",
         "zygote/budget.rs::error_names_memory_cap",
@@ -5854,43 +5875,56 @@ mod worker_embed_tests {
         "zygote/spine.rs::finish_one", "zygote/recovery.rs::for_attempt",
         "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/closure.rs::from_meta",
         "kernel.rs::from_str", "?::get", "db.rs::get_or_create_verified_replay_hmac_key_checked",
-        "zygote/budget.rs::inbound_setting", "trusted_tools.rs::invalidate_git_filter_memo",
-        "?::is_empty", "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
-        "db.rs::is_store_outside_disallowed_roots", "zygote/closure.rs::is_toolchain_dir_match",
-        "db.rs::is_well_formed", "module_builder/dep_cone.rs::lib_dirs",
-        "zygote/audit.rs::live_children", "?::load", "zygote/spine.rs::lock", "db.rs::mac_eq",
+        "module_builder/freshness.rs::host_rss_guard", "zygote/budget.rs::inbound_setting",
+        "module_builder/freshness.rs::intern_node", "trusted_tools.rs::invalidate_git_filter_memo",
+        "module_builder/freshness.rs::invalidate_memo", "?::is_empty",
+        "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
+        "module_builder/freshness.rs::is_root_module_olean",
+        "module_builder/freshness.rs::is_root_olean", "db.rs::is_store_outside_disallowed_roots",
+        "module_builder/freshness.rs::is_tc_olean_cached",
+        "zygote/closure.rs::is_toolchain_dir_match", "db.rs::is_well_formed",
+        "module_builder/dep_cone.rs::lib_dirs", "zygote/audit.rs::live_children", "?::load",
+        "db.rs::load_verified_replay_hmac_key", "zygote/spine.rs::lock", "db.rs::mac_eq",
         "zygote/closure.rs::materialize", "zygote/budget.rs::memory_kill_note",
+        "module_builder/freshness.rs::merge_reach_bits",
         "zygote/dispatch.rs::module_name_to_lean_paths",
-        "module_builder/dag.rs::module_name_to_rel_slash", "?::new", "?::next",
+        "module_builder/dag.rs::module_name_to_rel_slash", "?::new",
+        "module_builder/freshness.rs::new_with_extra_root_lib", "?::next",
         "zygote/dispatch.rs::normalized_policy_csv", "splitter.rs::normalized_policy_env_vec",
         "db.rs::note_authority_row", "db.rs::now_unix", "zygote/audit.rs::observe",
         "zygote/audit.rs::observed_mb", "?::of", "module_builder/dag.rs::olean_root_ptr_offset",
-        "zygote/recovery.rs::on_failure", "zygote/recovery.rs::on_success", "?::open",
-        "module_builder/dep_cone.rs::owner", "mcp.rs::parse",
-        "kernel.rs::parse_compiled_csimp_observation_json",
+        "module_builder/host_effects.rs::olean_search_dirs", "zygote/recovery.rs::on_failure",
+        "zygote/recovery.rs::on_success", "?::open", "module_builder/dep_cone.rs::owner",
+        "mcp.rs::parse", "kernel.rs::parse_compiled_csimp_observation_json",
+        "module_builder/freshness.rs::path_olean_stat_sig",
         "zygote/audit.rs::plan_memory_weighted_replay_slices", "zygote/audit.rs::preemption_victim",
         "zygote/audit.rs::preempts", "module_builder/host_effects.rs::probe_bwrap_sandbox",
-        "zygote/closure.rs::probe_ctime_fence", "?::read",
-        "zygote/closure.rs::read_file_digest_opts",
+        "zygote/closure.rs::probe_ctime_fence", "module_builder/freshness.rs::reach_bit_ids",
+        "?::read", "zygote/closure.rs::read_file_digest_opts",
         "module_builder/freshness.rs::read_olean_binary_imports_cached",
         "module_builder/dag.rs::read_olean_header_prefix",
         "zygote/budget.rs::reader_timeout_context", "zygote/closure.rs::rebind",
         "zygote/audit.rs::record", "shm_cache.rs::record_child_exit_status",
         "module_builder/publish.rs::record_scheduler_test_event",
+        "module_builder/freshness.rs::refresh_replay_hmac_key",
         "splitter.rs::reject_checking_weakening_for_module", "zygote/audit.rs::release",
         "check/identity.rs::remove", "?::replay", "zygote/audit.rs::replay_batch_byte_budget",
-        "zygote/audit.rs::replay_closure_batch_size", "zygote/budget.rs::replay_jobs_env",
-        "zygote/audit.rs::replay_memory_budget_mb", "zygote/audit.rs::replay_module_cost_lookup",
-        "zygote/audit.rs::replay_preemption_enabled", "zygote/spine.rs::replay_spine_enabled",
-        "zygote/audit.rs::replay_stall_window_s",
+        "module_builder/freshness.rs::replay_closure", "zygote/audit.rs::replay_closure_batch_size",
+        "zygote/budget.rs::replay_jobs_env", "zygote/audit.rs::replay_memory_budget_mb",
+        "zygote/audit.rs::replay_module_cost_lookup", "zygote/audit.rs::replay_preemption_enabled",
+        "zygote/spine.rs::replay_spine_enabled", "zygote/audit.rs::replay_stall_window_s",
         "zygote/budget.rs::replay_worker_budget_with_jobs", "zygote/budget.rs::request_policy",
-        "module_builder/host_effects.rs::requested", "?::resolve",
-        "module_builder/freshness.rs::resolve_artifact_bundle_hashes",
+        "module_builder/host_effects.rs::requested", "db.rs::reset_authority_snapshot",
+        "?::resolve", "module_builder/freshness.rs::resolve_artifact_bundle_hashes",
+        "module_builder/freshness.rs::resolve_module_along_dirs",
+        "module_builder/freshness.rs::resolve_module_along_dirs_cached",
+        "module_builder/freshness.rs::resolve_module_along_dirs_memoized",
+        "module_builder/freshness.rs::resolve_module_olean",
         "module_builder/dag.rs::resolve_olean_along_search_dirs",
         "module_builder/dag.rs::resolve_project_config", "?::retire", "zygote/spine.rs::routes",
-        "zygote/closure.rs::run",
-        "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
+        "main.rs::run", "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
         "zygote/closure.rs::run_digest_test_hook", "zygote/recovery.rs::rung", "?::send",
+        "module_builder/host_effects.rs::set", "module_builder/freshness.rs::set_batch_read_only",
         "zygote/audit.rs::set_pid", "zygote/audit.rs::set_resident", "zygote/daemon.rs::signal",
         "db.rs::skipped_replay_attestations_note", "zygote/dispatch.rs::snapshot_cone_digests",
         "?::spawn", "zygote/closure.rs::split_lean_path",
@@ -5900,8 +5934,11 @@ mod worker_embed_tests {
         "module_builder/host_effects.rs::try_build_lean_search_path",
         "c_abi.rs::turbo_spec_verify_hygiene_item_admitted",
         "module_builder/freshness.rs::update_lp", "db.rs::upsert",
-        "zygote/audit.rs::validate_untrusted_audit_caller_paths", "lake_build/build.rs::verify",
+        "zygote/audit.rs::validate_untrusted_audit_caller_paths",
+        "module_builder/freshness.rs::verified_dep_digest", "lake_build/build.rs::verify",
+        "module_builder/freshness.rs::verify_audited_in_store_authority",
         "module_builder/host_effects.rs::verify_package_module_source_hygiene",
+        "module_builder/freshness.rs::verify_replayed_in_store_authority",
         "zygote/spine.rs::wait_exit", "zygote/audit.rs::with_idle_headroom",
         "zygote/audit.rs::with_preemption_mb", "zygote/spine.rs::with_server", "?::write",
         "db.rs::write_tx", "zygote/worker.rs::zygote_scratch_lean_path",
@@ -5909,10 +5946,68 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "5816ab59b5ac271a256b4be8806d8a00dcdaa28b601049234e187a5255e5d2b5";
+        "ddb34d22f69bfa625e5c56d94ef9df8012be2a76ab58c8af7119d75d618d0ff5";
 
-    /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
-    /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.
+    /// Blank only the test module declaration or body. Keep every byte offset
+    /// and line number so subsequent writers are checked against the original spans.
+    fn mask_test_modules(text: &str) -> (String, Vec<String>) {
+        let masked = mask_rust_non_code(text);
+        let mut out = text.as_bytes().to_vec();
+        let mut external = Vec::new();
+        let mut skip_to = 0;
+        for (start, attr) in masked.match_indices("#[cfg(test)]") {
+            if start < skip_to {
+                continue;
+            }
+            let rest = masked[start + attr.len()..].trim_start();
+            let rest = rest.strip_prefix("pub(crate) ").or_else(|| rest.strip_prefix("pub ")).unwrap_or(rest);
+            let Some(decl) = rest.strip_prefix("mod ") else { continue };
+            let decl = decl.trim_start();
+            let name: String = decl.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let tail = decl[name.len()..].trim_start();
+            let at = masked.len() - tail.len();
+            let end = if tail.starts_with(';') {
+                external.push(name);
+                at + 1
+            } else if tail.starts_with('{') {
+                let mut depth = 0usize;
+                let Some(i) = tail.bytes().position(|b| {
+                    match b {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                }) else { continue };
+                at + i + 1
+            } else {
+                continue;
+            };
+            for byte in &mut out[start..end] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+            skip_to = end;
+        }
+        (String::from_utf8(out).unwrap(), external)
+    }
+
+    #[test]
+    fn production_after_test_mod_is_checked() {
+        for header in ["#[cfg(test)]\nmod tests;", "#[cfg(test)]\nmod tests { fn f() { let _ = \"}\"; } }"] {
+            let code = format!("{header}\nfn prod() {{ let write = Store::r#install_authority_rows; }}");
+            let (src, _) = mask_test_modules(&code);
+            assert_eq!(src.len(), code.len());
+            assert_eq!(src.find("fn prod"), code.find("fn prod"));
+            assert_eq!(unhashed_row_calls(&[], &[("z.rs".into(), src)], &["install_authority_rows"]), ["z.rs:3 install_authority_rows"]);
+        }
+    }
+
+    /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and the
+    /// files of `#[cfg(test)] mod name;` declarations are skipped, and every `#[cfg(test)] mod`
+    /// item is blanked in place (offsets and lines kept), so production code after a test module
+    /// is still scanned (Director review of `77bd468`).
     fn production_sources() -> Vec<(String, String)> {
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files: Vec<(String, String)> = Vec::new();
@@ -5928,29 +6023,21 @@ mod worker_embed_tests {
             }
         }
         files.sort();
-        // Modules declared `#[cfg(test)] mod name;` (e.g. `zygote/replay_model.rs`) are test-only:
-        // their names must not make production names ambiguous. Found on the full text, before
-        // the test tails are cut below.
-        let mut test_only: Vec<String> = Vec::new();
-        for (path, text) in &files {
-            let dir = path.strip_suffix(".rs").map(|d| if d == "main" { String::new() } else { format!("{d}/") }).unwrap_or_default();
-            for (i, _) in text.match_indices("#[cfg(test)]\n") {
-                let rest = text[i + "#[cfg(test)]\n".len()..].trim_start();
-                let rest = rest.strip_prefix("pub(crate) ").or_else(|| rest.strip_prefix("pub ")).unwrap_or(rest);
-                if let Some(decl) = rest.strip_prefix("mod ") {
-                    let name: String = decl.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                    if decl[name.len()..].starts_with(';') {
-                        test_only.push(format!("{dir}{name}.rs"));
-                    }
-                }
+        let mut test_only = Vec::new();
+        for (path, text) in &mut files {
+            let dir = match path.as_str() {
+                "main.rs" | "lib.rs" | "mod.rs" => String::new(),
+                _ if path.ends_with("/mod.rs") => path.trim_end_matches("mod.rs").to_string(),
+                _ => format!("{}/", path.trim_end_matches(".rs")),
+            };
+            let (production, names) = mask_test_modules(text);
+            *text = production;
+            for name in names {
+                test_only.push(format!("{dir}{name}.rs"));
+                test_only.push(format!("{dir}{name}/mod.rs"));
             }
         }
         files.retain(|(path, _)| !test_only.contains(path));
-        for (_, text) in files.iter_mut() {
-            if let Some(i) = text.find("\n#[cfg(test)]\nmod ") {
-                text.truncate(i);
-            }
-        }
         files
     }
 
@@ -6189,6 +6276,28 @@ mod worker_embed_tests {
                     [format!("{path}:{line} {writer}")],
                 );
             }
+        }
+    }
+
+    /// Director review of `77bd468`, on real files: production code after a test module.
+    /// `check.rs` declares `mod tests;` near its top and `freshness.rs` has inline test modules;
+    /// a writer appended after them was lost when the scan cut each file at its first test module,
+    /// and is caught now that only the test modules are blanked.
+    #[test]
+    fn production_after_real_test_modules_is_scanned() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let probe = "\nfn c05_after_tests_probe(store: &S) {\n    let _ = store.install_authority_rows(&[], &[]);\n}\n";
+        for path in ["check.rs", "module_builder/freshness.rs"] {
+            let raw = fs::read_to_string(src_dir.join(path)).unwrap() + probe;
+            let line = raw.matches('\n').count() - 1;
+            let first_test_mod = raw.find("\n#[cfg(test)]\nmod ").expect(path);
+            let old_cut = raw[..first_test_mod].to_string();
+            let (masked, _) = mask_test_modules(&raw);
+            assert_eq!(masked.len(), raw.len(), "{path}: offsets kept");
+            let calls = |text: String| unhashed_row_calls(VERIFIER_RUST_BOUNDARY, &[(path.to_string(), text)], AUTHORITY_ROW_CALLS);
+            let probe_hit = format!("{path}:{line} install_authority_rows");
+            assert!(!calls(old_cut).contains(&probe_hit), "{path}: the old truncation lost the probe");
+            assert!(calls(masked).contains(&probe_hit), "{path}: production after a test module is scanned");
         }
     }
 

@@ -204,6 +204,21 @@ Against the real guard, the Director's probes, re-run with a temporary scanner-o
 
 **Reconciled with Director `753b48c`** (`exp/multi-agent/director-writer-guard-f8df332e`, based on `f8df332`). That commit was not cherry-picked: its base still had the name-based test this branch had replaced, so it would conflict and duplicate. Instead, its stronger element is merged into the position guard: **function references** count as uses, so a path or receiver use without a call (`let write = Store::install_authority_rows;`, a method value passed on) must also lie in a hashed span. Its controls were added to `authority_row_writer_guard_mutations`: a block-comment gap before `(`, and `impl A` / `impl B` namesake methods under a qualified header. Against the real guard, scanner-only probes fail for `new_writer`, a namesake with a space, a function reference and a comment gap; a comment-only control passes.
 
+**Scanner and boundary after the Director's review of `77bd468` and `55f4d76`.**
+- **Raw identifiers** (`Store::r#install_authority_rows`) and a `fn` definition at the start of a file were misread (Director patch `c05-55f-raw.patch`, folded in `ed03f01`).
+- **Production code after a test module was never scanned.** `production_sources` cut each file at its first `#[cfg(test)] mod`, which dropped nearly all of `check.rs` (it declares `mod tests;` near the top) and everything after `freshness.rs`'s first inline test module. Following the Director draft, `mask_test_modules` now blanks only the test-module items, keeping offsets and lines. Files declared by `mod name;` stay excluded as test-only.
+- **Tests:**
+  - `production_after_test_mod_is_checked` (synthetic);
+  - `production_after_real_test_modules_is_scanned`: on the real `check.rs` and `freshness.rs`, a writer appended after their test modules is lost by the old truncation and reported by the new scan.
+- With the full scan, the writer guard still passes.
+- **Boundary.** The 15 `ReplayLookupBatchCache` lookup helpers are qualified boundary items, among them `verify_replayed_in_store_authority`, `verify_audited_in_store_authority`, `capture_verified_closure_authority` and `verified_dep_digest`. So are the row lookups `has_kernel_replayed_olean_with_key` and `has_kernel_audited_olean_with_key`, which choose the policy digest.
+- **Tripwire, reviewed delta (174 → 203; +31, −2):**
+  - 14 are the new hashed methods calling one another;
+  - 11 are their deep helpers, pinned by text: closure graph and memo, module resolution along directories, the stat signature, the RSS guard;
+  - `load_verified_replay_hmac_key` and `reset_authority_snapshot` are key and snapshot plumbing;
+  - `build_root` and `olean_search_dirs` are path plumbing;
+  - `run` and `set` are method names that the wider scan resolves to other files (−`clear`, −`run`).
+
 **At the #896 integration**, `AUTHORITY_ROW_CALLS` grows by:
 - the grouped sinks, `install_authority_rows_inner` and `install_verified_group_rows`;
 - explicitly, the selection and dispatch calls that an inner-sink check cannot see: `snapshot_authority_preparer` (`publish.rs:9024`) and `publish_verified_group` (`publish.rs:7079`).
