@@ -21943,6 +21943,13 @@ end Fixture
             fixture.update(body.as_bytes());
             fixture.update(&[0]);
         }
+        // A recipe change or a host toolchain swap must build a fresh template (a stale key
+        // would silently reuse another recipe's or another Lean's artifacts), and a host that
+        // LOSES `lake` must re-reach the NoLake skip instead of a marker-served Built.
+        fixture.update(PREFETCH_TEMPLATE_RECIPE_VERSION.as_bytes());
+        fixture.update(&[0]);
+        fixture.update(lake_version_for_template_key().as_bytes());
+        fixture.update(&[0]);
         let hex = fixture.finalize().to_hex();
         // CARGO_TARGET_TMPDIR is a compile-time constant cargo sets for integration tests and
         // benches only, never in a running test's environment, so it is read with `option_env!`.
@@ -21961,20 +21968,96 @@ end Fixture
         base.join(format!("import_prefetch_template_{}", &hex.as_str()[..16]))
     }
 
+    /// The template recipe's version: bump on any change to the fixture-write/build steps, so
+    /// an old key never serves a template an older recipe built.
+    const PREFETCH_TEMPLATE_RECIPE_VERSION: &str = "prefetch-template-recipe-v2";
+
+    /// `lake --version` on this host, one spawn per test process, for the template key.
+    fn lake_version_for_template_key() -> &'static str {
+        static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        V.get_or_init(|| match Command::new("lake").arg("--version").output() {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            Ok(o) => format!("lake-version-exit-{}", o.status),
+            Err(e) => format!("no-lake-{:?}", e.kind()),
+        })
+    }
+
+    /// Writes the fixture into `dir`, runs the Lake build there, and writes the ok marker.
+    /// `Ok(None)` = built; `Ok(Some(why))` = no usable `lake` (the NoLake skip); `Err` = failed.
+    fn build_prefetch_template_into(dir: &Path) -> Result<Option<String>> {
+        fs::create_dir_all(dir)?;
+        for (rel, body) in IMPORT_PREFETCH_FIXTURE {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, body)?;
+        }
+        // From `app/`, so that elan resolves the fixture's own `lean-toolchain`, not whatever
+        // the test process's directory or the default toolchain would select.
+        match Command::new("lake").arg("--version").current_dir(dir.join("app")).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Ok(Some(format!("`lake --version` failed ({}): {}", out.status, stderr.trim())));
+            }
+            Err(e) => return Ok(Some(format!("no `lake` on PATH ({e})"))),
+        }
+        let out = Command::new("lake")
+            .args(["build", "App"])
+            .env("LEAN_NUM_THREADS", "2")
+            .current_dir(dir.join("app"))
+            .output()?;
+        anyhow::ensure!(out.status.success(), "lake build App: {}", String::from_utf8_lossy(&out.stderr));
+        fs::write(dir.join(".template-ok"), "built\n")?;
+        Ok(None)
+    }
+
+    /// Builds into a process-private system-temp dir: the path no other process's locked sweep
+    /// scans, for platforms or states where the template lock cannot be held.
+    fn build_private_prefetch_template() -> PrefetchTemplate {
+        let private = std::env::temp_dir().join(format!(
+            "turbo_prefetch_template_private_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&private);
+        match build_prefetch_template_into(&private) {
+            Ok(None) => PrefetchTemplate::Built(private),
+            Ok(Some(why)) => {
+                let _ = fs::remove_dir_all(&private);
+                PrefetchTemplate::NoLake(why)
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&private);
+                PrefetchTemplate::Failed(format!("{e:#}"))
+            }
+        }
+    }
+
     fn build_import_prefetch_template() -> PrefetchTemplate {
         let stable = import_prefetch_template_dir();
         let ok_marker = |d: &Path| d.join(".template-ok");
         if ok_marker(&stable).is_file() {
             return PrefetchTemplate::Built(stable);
         }
+        // The lock file lives beside `stable`, whose parent cargo creates only for integration
+        // tests and benches: make it before locking, or `--lib` runs and relocated target dirs
+        // fail at the lock open.
+        if let Some(parent) = stable.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return PrefetchTemplate::Failed(format!("template dir {}: {e}", parent.display()));
+            }
+        }
         // One Lake build per fixture change across processes: hold an exclusive flock around the
         // build, re-check the marker under it, and sweep the `.build-*` siblings killed builders
-        // left (safe here: while the lock is held, any such sibling is unowned).
+        // left (safe ONLY while the lock is held: any such sibling is then unowned). A platform
+        // whose flock is a no-op (`Ok(None)`) or a failed lock take gets a process-private build
+        // instead - never a sweep, never a publish, without the lock.
         let lock_path = stable.with_extension("lock");
-        let _lock = match crate::shm_cache::acquire_flock(&lock_path, true, false) {
-            Ok(g) => g,
-            Err(e) => return PrefetchTemplate::Failed(format!("template lock {}: {e}", lock_path.display())),
+        let lock_guard = match crate::shm_cache::acquire_flock(&lock_path, true, false) {
+            Ok(Some(g)) => g,
+            Ok(None) | Err(_) => return build_private_prefetch_template(),
         };
+        let _held = lock_guard;
         if ok_marker(&stable).is_file() {
             return PrefetchTemplate::Built(stable);
         }
@@ -21991,32 +22074,7 @@ end Fixture
         // process never reads a half-built template.
         let dir = stable.with_extension(format!("build-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let built = (|| -> Result<Option<String>> {
-            fs::create_dir_all(&dir)?;
-            for (rel, body) in IMPORT_PREFETCH_FIXTURE {
-                let path = dir.join(rel);
-                fs::create_dir_all(path.parent().unwrap())?;
-                fs::write(path, body)?;
-            }
-            // From `app/`, so that elan resolves the fixture's own `lean-toolchain`, not whatever
-            // the test process's directory or the default toolchain would select.
-            match Command::new("lake").arg("--version").current_dir(dir.join("app")).output() {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    return Ok(Some(format!("`lake --version` failed ({}): {}", out.status, stderr.trim())));
-                }
-                Err(e) => return Ok(Some(format!("no `lake` on PATH ({e})"))),
-            }
-            let out = Command::new("lake")
-                .args(["build", "App"])
-                .env("LEAN_NUM_THREADS", "2")
-                .current_dir(dir.join("app"))
-                .output()?;
-            anyhow::ensure!(out.status.success(), "lake build App: {}", String::from_utf8_lossy(&out.stderr));
-            fs::write(ok_marker(&dir), "built\n")?;
-            Ok(None)
-        })();
+        let built = build_prefetch_template_into(&dir);
         match built {
             Ok(None) => {
                 if fs::rename(&dir, &stable).is_ok() {
@@ -22032,7 +22090,25 @@ end Fixture
                     if fs::rename(&dir, &stable).is_ok() {
                         PrefetchTemplate::Built(stable)
                     } else {
-                        PrefetchTemplate::Built(dir)
+                        // Never hand out a `.build-<pid>` path: it outlives this lock, and the
+                        // next process's locked sweep would delete it mid-use. Park the finished
+                        // build under a private system-temp name outside the sweep's parent.
+                        let private = std::env::temp_dir().join(format!(
+                            "turbo_prefetch_template_private_{}_{}",
+                            std::process::id(),
+                            crate::pack::next_tmp_id()
+                        ));
+                        let _ = fs::remove_dir_all(&private);
+                        match fs::rename(&dir, &private) {
+                            Ok(()) => PrefetchTemplate::Built(private),
+                            Err(e) => {
+                                let _ = fs::remove_dir_all(&dir);
+                                PrefetchTemplate::Failed(format!(
+                                    "template park {}: {e}",
+                                    private.display()
+                                ))
+                            }
+                        }
                     }
                 }
             }
@@ -23605,8 +23681,14 @@ lean_lib «Analysis» where
         }
         let walks = || super::dag::META_IF_SOURCE_WALKS.with(|c| c.get());
         in_one_window(|| {
-            // Idempotent per attempt: the memo window can move under the first tries.
-            fs::write(dir.join("App.lean"), "def a := 1\n")?;
+            let window = current_memo_window();
+            // Idempotent per attempt, WITHOUT undoing the aging above: rewrite (and re-age) only
+            // when a previous attempt left the import in place.
+            let base_src = "def a := 1\n";
+            if fs::read_to_string(dir.join("App.lean"))? != base_src {
+                fs::write(dir.join("App.lean"), base_src)?;
+                age_past_stat_trust_window();
+            }
             clear_project_config_memo();
             let w0 = walks();
             let first = resolve_project_config(&dir);
@@ -23615,6 +23697,11 @@ lean_lib «Analysis» where
             let w1 = walks();
             let again = resolve_project_config(&dir);
             assert!(again.is_ok(), "{:?}", again.err());
+            if current_memo_window() != window {
+                // A window move legitimately uncaches; return Ok so in_one_window retries
+                // (a panic here would end the test before the wrapper's own move check).
+                return Ok(());
+            }
             assert_eq!(walks(), w1, "positive control: the unchanged second resolution must be a memo hit (no source walk)");
             fs::write(dir.join("App.lean"), "import DocGen4.Output\ndef a := 1\n")?;
             let err = format!("{:#}", resolve_project_config(&dir).expect_err("a new import of the `meta if` package must refuse"));
