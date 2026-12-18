@@ -3818,7 +3818,45 @@ pub(super) struct AuditBatchWorkerResult {
         HashMap<String, (crate::kernel::CompiledModuleCsimpObservation, Vec<String>)>,
 }
 
-pub(super) type ModuleSnapshotAuthority = (std::sync::Arc<crate::zygote::ClosureSnapshot>, bool, bool);
+/// Authority a batch worker grants a module verified on a bound snapshot: which rows its pass may
+/// record. The fields are private to this module, so [`snapshot_pass_authority`] (hashed) is the
+/// only constructor: no caller can grant replay or audit rows by building one with other flags.
+pub(super) struct ModuleSnapshotAuthority {
+    snap: std::sync::Arc<crate::zygote::ClosureSnapshot>,
+    record_rep: bool,
+    record_aud: bool,
+}
+
+impl ModuleSnapshotAuthority {
+    /// The bound snapshot the module was verified on.
+    pub(super) fn snapshot(&self) -> &std::sync::Arc<crate::zygote::ClosureSnapshot> {
+        &self.snap
+    }
+
+    /// `(snapshot, record replay row, record audit row)`, as `zygote::SnapshotRecordPlan::accept`
+    /// takes them.
+    pub(super) fn parts(&self) -> (std::sync::Arc<crate::zygote::ClosureSnapshot>, bool, bool) {
+        (std::sync::Arc::clone(&self.snap), self.record_rep, self.record_aud)
+    }
+}
+
+/// The snapshot authority a batch worker grants a module whose pass on the bound snapshot `snap`
+/// was accepted (C05 selection extraction, hashed; the five constructors of the batch worker
+/// call it). `replayed_now`: this pass replayed the module (an audit pass replays it too);
+/// `audited_now`: this pass policy-audited it; `already_replayed`: the snapshot's replay rows
+/// already cover it. A replay row is recorded only for a module replayed now, in a trusted build,
+/// that no row covers yet; an audit row only for a module audited now in a trusted build.
+pub(super) fn snapshot_pass_authority(
+    snap: &std::sync::Arc<crate::zygote::ClosureSnapshot>,
+    replayed_now: bool,
+    audited_now: bool,
+    is_untrusted: bool,
+    already_replayed: bool,
+) -> ModuleAuditAuthority {
+    let record_rep = replayed_now && !is_untrusted && !already_replayed;
+    let record_aud = audited_now && !is_untrusted;
+    ModuleAuditAuthority::Snapshot(ModuleSnapshotAuthority { snap: std::sync::Arc::clone(snap), record_rep, record_aud })
+}
 pub(super) enum ModuleAuditAuthority {
     Snapshot(ModuleSnapshotAuthority),
     FastStore(VerifiedFastStoreAuthority),
@@ -4139,17 +4177,9 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                     crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_replay")?;
                 pre_replayed = true;
                 for m in &replay_sorted {
-                    let record_rep = !snap_replayed.contains(m);
                     per_mod.insert(
                         m.clone(),
-                        (
-                            Ok(()),
-                            Some(ModuleAuditAuthority::Snapshot((
-                                std::sync::Arc::clone(snap),
-                                record_rep,
-                                false,
-                            ))),
-                        ),
+                        (Ok(()), Some(snapshot_pass_authority(snap, true, false, is_untrusted, snap_replayed.contains(m)))),
                     );
                 }
                 replay_sorted.clear();
@@ -4170,14 +4200,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         for m in &replay_sorted {
             per_mod.insert(
                 m.clone(),
-                (
-                    Ok(()),
-                    Some(ModuleAuditAuthority::Snapshot((
-                        std::sync::Arc::clone(snap),
-                        false,
-                        false,
-                    ))),
-                ),
+                (Ok(()), Some(snapshot_pass_authority(snap, false, false, is_untrusted, snap_replayed.contains(m)))),
             );
         }
         replay_sorted.clear();
@@ -4201,18 +4224,9 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             .map(crate::zygote::rlimit_mb_for_worker_share)
     };
     let record_snapshot_pass = |per_mod: &mut AuditBatchWorkerOutcome, m: &String| {
-        let record_rep = !is_untrusted && !snap_replayed.contains(m);
-        let record_aud = !is_untrusted;
         per_mod.insert(
             m.clone(),
-            (
-                Ok(()),
-                Some(ModuleAuditAuthority::Snapshot((
-                    std::sync::Arc::clone(snap),
-                    record_rep,
-                    record_aud,
-                ))),
-            ),
+            (Ok(()), Some(snapshot_pass_authority(snap, true, true, is_untrusted, snap_replayed.contains(m)))),
         );
     };
     // Retry `mods` one module at a time, recording each outcome; true when every
@@ -4402,14 +4416,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         if !is_untrusted && snap_replayed.contains(m) {
             per_mod.insert(
                 m.clone(),
-                (
-                    Ok(()),
-                    Some(ModuleAuditAuthority::Snapshot((
-                        std::sync::Arc::clone(snap),
-                        false,
-                        false,
-                    ))),
-                ),
+                (Ok(()), Some(snapshot_pass_authority(snap, false, false, is_untrusted, true))),
             );
             continue;
         }
@@ -4458,14 +4465,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             Ok(()) => {
                 per_mod.insert(
                     m.clone(),
-                    (
-                        Ok(()),
-                        Some(ModuleAuditAuthority::Snapshot((
-                            std::sync::Arc::clone(snap),
-                            true,
-                            false,
-                        ))),
-                    ),
+                    (Ok(()), Some(snapshot_pass_authority(snap, true, false, is_untrusted, snap_replayed.contains(m)))),
                 );
             }
             Err(e) => {

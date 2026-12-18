@@ -986,6 +986,8 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn take_terminal_single",
             "fn recover_capped_chunk",
             "fn recover_failed_chunk",
+            // Which rows a module's accepted pass may record (the five batch-worker constructors).
+            "fn snapshot_pass_authority",
         ],
     ),
     (

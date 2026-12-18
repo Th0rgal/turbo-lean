@@ -935,6 +935,25 @@ fn stat_olean_entry_matches(olean_path: &Path, entry: &OleanEntryDigest, fence: 
 }
 
 impl ClosureSnapshot {
+    /// An empty, unbound snapshot for tests that only need a value.
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            lean_path: String::new(),
+            toolchain_lib: None,
+            digest: String::new(),
+            complete: true,
+            entries: Default::default(),
+            taken_at_ns: 0,
+            fences: Default::default(),
+            materialized: None,
+            materialize_changed: false,
+            materialize_error: None,
+            materialize_io_error: None,
+            live_links_lease: None,
+        }
+    }
+
     /// Single pass: each module's entry is read once, and those same bytes feed both import
     /// discovery and the digest. Every entry is then re-read; if any changed meanwhile the
     /// closure was not stable and `complete` is `false`.

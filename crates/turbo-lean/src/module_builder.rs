@@ -16105,6 +16105,39 @@ fi
         assert!(accepted.is_empty(),"terminal chunk retried {accepted:?}");
     }
 
+    /// C05 selection extraction: the rows a batch worker's accepted pass may record, decided by
+    /// the hashed `snapshot_pass_authority` for all five constructors, and nowhere else (the
+    /// authority's fields are private to `host_effects`; its only struct literal is in that
+    /// function).
+    #[test]
+    fn snapshot_pass_authority_grants_only_new_trusted_rows() {
+        let snap = std::sync::Arc::new(crate::zygote::ClosureSnapshot::empty_for_test());
+        // (replayed_now, audited_now, untrusted, already_replayed) -> (record_rep, record_aud)
+        let table = [
+            ((true, false, false, false), (true, false)),
+            ((true, false, false, true), (false, false)),
+            ((true, false, true, false), (false, false)),
+            ((true, true, false, false), (true, true)),
+            ((true, true, false, true), (false, true)),
+            ((true, true, true, false), (false, false)),
+            ((false, false, false, false), (false, false)),
+            ((false, false, false, true), (false, false)),
+        ];
+        for ((rep_now, aud_now, untrusted, already), want) in table {
+            let super::host_effects::ModuleAuditAuthority::Snapshot(auth) =
+                super::host_effects::snapshot_pass_authority(&snap, rep_now, aud_now, untrusted, already)
+            else {
+                panic!("a snapshot authority");
+            };
+            let (_, rep, aud) = auth.parts();
+            assert_eq!((rep, aud), want, "{:?}", (rep_now, aud_now, untrusted, already));
+        }
+        let src = include_str!("module_builder/host_effects.rs");
+        let production = &src[..src.find("\n#[cfg(test)]\nmod ").unwrap_or(src.len())];
+        assert_eq!(production.matches("ModuleSnapshotAuthority {").count(), 3, "definition, impl, one literal");
+        assert_eq!(production.matches("ModuleSnapshotAuthority { snap:").count(), 1, "one constructor");
+    }
+
     #[cfg(unix)]
     #[test]
     fn recover_failed_chunk_withdraws_recovered_child_crashes_from_ledger() {

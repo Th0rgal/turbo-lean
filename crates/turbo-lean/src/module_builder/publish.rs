@@ -7873,7 +7873,8 @@ fn build_project_modules_native_inner(
                         let preserve_lake =
                             preserve_project || package_is_read_only(&canon_dir, &node.pkg_root);
                         let auth_dig_opt = match snap_auth_opt.as_ref() {
-                            Some(ModuleAuditAuthority::Snapshot((snap, _, _))) => {
+                            Some(ModuleAuditAuthority::Snapshot(auth)) => {
+                                let snap = auth.snapshot();
                                 crate::zygote::ensure_bound_audit_closure(
                                     snap,
                                     "sched_finalize_verify",
@@ -8399,7 +8400,7 @@ fn build_project_modules_native_inner(
                         match step_res {
                             Ok(Some((accepted_dig, cas_req_opt))) => {
                                 if let Some(ModuleAuditAuthority::Snapshot(ref auth)) = snap_auth_opt {
-                                    pending_snap_records.accept(kernel_audit, is_untrusted, &mod_name, auth);
+                                    pending_snap_records.accept(kernel_audit, is_untrusted, &mod_name, &auth.parts());
                                 }
                                 let mod_csimp_obs_pair = pending_csimp_obs.remove(&mod_name);
                                 if let Some((ref obs, ref raw_entries)) = mod_csimp_obs_pair {
