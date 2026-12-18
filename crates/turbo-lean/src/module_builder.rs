@@ -16074,6 +16074,11 @@ root = "Main"
             ("structured", r#"echo '{"ok":false,"audited":[],"violations":["reject"]}'; exit 1"#),
             ("kernel", "echo 'kernel exception: declaration type mismatch' >&2; exit 1"),
             ("foreign", "kill -9 $$"),
+            // Director pre-review: an invalid reply beside an allocation failure is not a
+            // resource failure (only blank stdout is).
+            ("garbage_alloc", "echo garbage; echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2; exit 1"),
+            ("truncated_alloc", r#"echo '{"ok":false,"violations":["reject"]'; echo "std::bad_alloc" >&2; exit 1"#),
+            ("schema_alloc", r#"echo '{"ok":"bad","violations":["reject"]}'; echo "std::bad_alloc" >&2; exit 1"#),
         ] {
             let stub = format!(r#"#!/bin/sh
 seen=0

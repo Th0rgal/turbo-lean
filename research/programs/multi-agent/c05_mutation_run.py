@@ -72,6 +72,13 @@ M = [
      "let record_rep = !is_untrusted && !already_replayed;", ["snapshot_pass_authority"]),
     ("snapshot_pass.untrusted_audit_row", "module_builder/host_effects.rs",
      "let record_aud = audited_now && !is_untrusted;", "let record_aud = audited_now;", ["snapshot_pass_authority"]),
+    ("incompatible.inner_unknown_fields", "zygote/audit.rs",
+     "    #[derive(serde::Deserialize)]\n    #[serde(deny_unknown_fields)]\n    struct Reason {",
+     "    #[derive(serde::Deserialize)]\n    struct Reason {", ["slice_incompatible_reply_is_exact_on_raw_bytes", "director_strict_incompatible"]),
+    ("incompatible.lossy_utf8", "zygote/audit.rs",
+     "serde_json::from_slice::<Reply>(lines.next()?)",
+     "serde_json::from_str::<Reply>(&String::from_utf8_lossy(lines.next()?))",
+     ["slice_incompatible_reply_is_exact_on_raw_bytes", "director_strict_incompatible"]),
     ("oom.attribution_needs_rise", "zygote/recovery.rs", "if at_reap > at_spawn =>", "if at_reap >= at_spawn =>",
      ["oom_evidence"]),
 ]

@@ -3416,9 +3416,10 @@ pub(super) fn replay_slice_incompatibility(out: &std::process::Output, slice: &[
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Reply { slice_incompatible: Reason }
-    let stdout = std::str::from_utf8(&out.stdout).ok()?;
-    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
-    let Reason { first, second, constant } = serde_json::from_str::<Reply>(lines.next()?).ok()?.slice_incompatible;
+    // Parsed from the raw bytes (never a lossy repair): exactly one non-blank line, typed with
+    // no unknown field at either level and no duplicate field; invalid UTF-8 fails the parse.
+    let mut lines = out.stdout.split(|&b| b == b'\n').map(<[u8]>::trim_ascii).filter(|l| !l.is_empty());
+    let Reason { first, second, constant } = serde_json::from_slice::<Reply>(lines.next()?).ok()?.slice_incompatible;
     if lines.next().is_some() {
         return None;
     }
@@ -6565,6 +6566,86 @@ mod memory_admission_tests {
         ] {
             assert_eq!(replay_slice_incompatibility(&out(code, stdout, stderr), &slice), None, "{why}");
         }
+    }
+
+    /// Director pre-review: the typed `slice_incompatible` reply is exact on the raw stdout bytes.
+    /// Unknown fields at either level (scalar or nested), duplicate fields at either level,
+    /// invalid UTF-8 (in a key, a value, outside strings, on another line), trailing data, a
+    /// second line, a missing field and a wrong type are all rejected; the exact form, with blank
+    /// or CRLF lines around it, is accepted.
+    #[cfg(unix)]
+    #[test]
+    fn slice_incompatible_reply_is_exact_on_raw_bytes() {
+        use std::os::unix::process::ExitStatusExt;
+        let slice = ["A".to_string(), "B".to_string()];
+        let out = |stdout: Vec<u8>| std::process::Output { status: std::process::ExitStatus::from_raw(3 << 8), stdout, stderr: Vec::new() };
+        let inner = r#""first":"A","second":"B","constant":"c""#;
+        let exact = format!(r#"{{"slice_incompatible":{{{inner}}}}}"#);
+        assert!(replay_slice_incompatibility(&out(exact.clone().into_bytes()), &slice).is_some());
+        assert!(replay_slice_incompatibility(&out(format!("\n  \r\n{exact}\r\n\n").into_bytes()), &slice).is_some());
+        let bad_utf8 = |s: &str, at: &str| {
+            let mut b = s.as_bytes().to_vec();
+            let i = s.find(at).unwrap();
+            b[i] = 0xff;
+            b
+        };
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("outer unknown scalar", format!(r#"{{"slice_incompatible":{{{inner}}},"x":1}}"#).into_bytes()),
+            ("outer unknown nested", format!(r#"{{"slice_incompatible":{{{inner}}},"x":{{"y":[1]}}}}"#).into_bytes()),
+            ("inner unknown scalar", format!(r#"{{"slice_incompatible":{{{inner},"x":0}}}}"#).into_bytes()),
+            ("inner unknown nested", format!(r#"{{"slice_incompatible":{{{inner},"x":{{"y":{{"z":1}}}}}}}}"#).into_bytes()),
+            ("inner duplicate", format!(r#"{{"slice_incompatible":{{{inner},"constant":"d"}}}}"#).into_bytes()),
+            ("outer duplicate", format!(r#"{{"slice_incompatible":{{{inner}}},"slice_incompatible":{{{inner}}}}}"#).into_bytes()),
+            ("invalid UTF-8 in a value", bad_utf8(&exact, "c\"}")),
+            ("invalid UTF-8 in a key", bad_utf8(&exact, "constant")),
+            ("invalid byte outside strings", bad_utf8(&exact, ":{")),
+            ("invalid UTF-8 on another line", [exact.as_bytes(), b"\n\xff"].concat()),
+            ("trailing data", format!("{exact} x").into_bytes()),
+            ("second line", format!("{exact}\n{exact}").into_bytes()),
+            ("missing field", r#"{"slice_incompatible":{"first":"A","second":"B"}}"#.as_bytes().to_vec()),
+            ("wrong type", r#"{"slice_incompatible":{"first":"A","second":"B","constant":1}}"#.as_bytes().to_vec()),
+        ];
+        for (why, stdout) in cases {
+            assert_eq!(replay_slice_incompatibility(&out(stdout), &slice), None, "{why}");
+        }
+    }
+
+    /// Director pre-review: an audit child's resource fallback needs empty or whitespace-only
+    /// stdout. Garbage, truncated JSON, a schema-invalid or unknown-shaped reply, a preamble line
+    /// or invalid UTF-8 on stdout, with `std::bad_alloc` on stderr and exit 1, is terminal (never
+    /// retried). Controls: blank or whitespace stdout with the same allocation failure is
+    /// `Resource`; a rejection beside the allocation marker is terminal; a valid reply passes.
+    #[cfg(unix)]
+    #[test]
+    fn audit_resource_fallback_requires_blank_stdout() {
+        use std::os::unix::process::ExitStatusExt;
+        let mods = ["A".to_string(), "B".to_string()];
+        let alloc = b"terminate called after throwing an instance of 'std::bad_alloc'".to_vec();
+        let out = |code: i32, stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        for (why, stdout) in [
+            ("garbage", &b"garbage"[..]),
+            ("truncated JSON", br#"{"ok":false,"violations":["reject"]"#),
+            ("schema-invalid", br#"{"ok":"bad","violations":["reject"]}"#),
+            ("unknown shape", br#"{"x":1}"#),
+            ("preamble line", b"starting audit\n\n"),
+            ("invalid UTF-8", b"\xff\xfe"),
+        ] {
+            assert!(
+                matches!(classify_audit_attempt(Ok(out(1, stdout, &alloc)), &mods, None), AuditAttempt::Terminal(_)),
+                "{why} + bad_alloc must not be retried"
+            );
+        }
+        for blank in [&b""[..], b"  \n\t\r\n"] {
+            assert!(matches!(classify_audit_attempt(Ok(out(1, blank, &alloc)), &mods, None), AuditAttempt::Resource(_)));
+        }
+        let rejected = [b"(kernel) declaration type mismatch\n".to_vec(), alloc.clone()].concat();
+        assert!(matches!(classify_audit_attempt(Ok(out(1, b"", &rejected)), &mods, None), AuditAttempt::Terminal(_)));
+        let ok = br#"{"ok":true,"audited":["A","B"],"violations":[]}"#;
+        assert!(matches!(classify_audit_attempt(Ok(out(0, ok, b"")), &mods, None), AuditAttempt::Pass));
     }
 
     /// The actual wait path (Director, on `6132bc7`).
