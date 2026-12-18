@@ -1611,6 +1611,61 @@ mod check_ownership {
         res
     }
 
+    /// A dependency's input-bearing executable the reader refused (a duplicate root) cannot be
+    /// refreshed, so the recheck path must not record the inputs digest over it: the digest
+    /// stays deferred (`lake_inputs_changed_since_manifest` keeps reading true) until the named
+    /// dependency config is fixed. Deleting the `unsupported_input_exes` deferral arm records
+    /// the digest here and fails this test.
+    #[test]
+    fn unsupported_input_exes_keep_the_inputs_digest_deferred() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let proj = std::env::temp_dir().join(format!(
+            "turbo_lake_inputs_dupdefer_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join("vendor/dep"))?;
+        fs::write(
+            proj.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n",
+        )?;
+        fs::write(proj.join("App.lean"), "def a : Nat := 1\n")?;
+        fs::write(
+            proj.join("vendor/dep/lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage dep\ninput_file hand where\n  path := \"data.txt\"\nlean_exe dupa where\n  root := `DupRoot\n  needs := #[hand]\nlean_exe dupb where\n  root := `DupRoot\n  needs := #[hand]\n",
+        )?;
+        fs::write(proj.join("vendor/dep/lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+        fs::write(proj.join("vendor/dep/data.txt"), "x\n")?;
+        fs::write(proj.join("vendor/dep/DupRoot.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#,
+        )?;
+        let built = crate::module_builder::resolve_project_config(&proj).is_ok()
+            && Command::new("lake").arg("build").arg("App").current_dir(&proj).output().is_ok_and(|o| o.status.success());
+        let res = (|| -> Result<()> {
+            if !built {
+                return Ok(());
+            }
+            let store = TurboStore::open(Some(&proj.join(".store")))?;
+            assert!(lake_inputs_changed_since_manifest(&proj), "no inputs digest is recorded yet");
+            recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("App.lean"), false, true, false, false)?;
+            assert!(
+                lake_inputs_changed_since_manifest(&proj),
+                "an unrefreshable input-bearing dependency executable must keep the inputs digest deferred"
+            );
+            Ok(())
+        })();
+        crate::phase_timing::set_check_activity("");
+        let _ = fs::remove_dir_all(&proj);
+        res
+    }
+
     /// #797: `--disallow-statement-changes` refuses a statement change against `HEAD` before any
     /// Lean or Lake run, and lets a proof-only edit through.
     #[test]
