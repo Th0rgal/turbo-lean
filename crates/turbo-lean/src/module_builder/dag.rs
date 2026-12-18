@@ -8989,7 +8989,9 @@ pub(super) fn walk_lean_names(dir: &Path, f: &mut dyn FnMut(&Path, &[String])) -
     walk_lean_names_watched(dir, f, &mut None, false)
 }
 
-/// `walk_lean_names`, also recording every directory it reads into `dirs`. `skip_lake_build`
+/// `walk_lean_names`, also recording every directory it reads, and every entry it skipped as a
+/// confirmed absence (a dangling symlink), into `dirs`: they are the caller's watch inputs, and
+/// an absent entry's signature reads `None` so nothing memoizes over it. `skip_lake_build`
 /// leaves the package's own `.lake/build` tree out: `of_packages` watches every directory it
 /// reads, and a build writes artifact directories there that hold no source, so watching them
 /// invalidates its memo on every build; `may_name_module_under` keeps the tree, since a
@@ -9012,11 +9014,17 @@ pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[Str
             if n == ".git" || ((n == "packages" || (skip_lake_build && n == "build")) && names.last().is_some_and(|l| l == ".lake")) { continue; }
             // A dangling symlink is a confirmed absence (`fs::metadata` follows it to a target
             // that is not there), like a missing directory above: a stale `.venv/bin/python3` or
-            // an editor's lock link must not read the whole walk as incomplete. Any other
-            // failure (race, permission, I/O) leaves the walk unknown.
+            // an editor's lock link must not read the whole walk as incomplete. It is still a
+            // watch input: its signature reads `None` while it dangles, so a caller's memo
+            // never stores a result that saw it, and a target that appears later is re-read
+            // instead of served stale. Any other failure (race, permission, I/O) leaves the
+            // walk unknown.
             let meta = match fs::metadata(&p) {
                 Ok(meta) => meta,
-                Err(e) if not_found(&e) => continue,
+                Err(e) if not_found(&e) => {
+                    if let Some(dirs) = dirs { dirs.push(p); }
+                    continue;
+                }
                 Err(_) => { ok = false; continue }
             };
             let is_dir = meta.is_dir();
@@ -9123,9 +9131,10 @@ impl SourceImports {
     /// prebuilt `.olean` at an imported path under the package's default build tree, which Lake
     /// puts on `LEAN_PATH`) is a hit: verso's `Verso/Parser/Lean.lean` is `Verso.Parser.Lean`,
     /// never `Lean`. Otherwise every path suffix counts (`may_name_module_under`). A source whose
-    /// header does not parse leaves only import head pieces, which an exact head compare cannot
-    /// cover (no prebuilt probe, and a `«Verso-Doc»` import splits into pieces no claim head
-    /// equals), so any such head also falls back to the package's own tree.
+    /// header does not parse leaves only import head pieces; those get two targeted reads the
+    /// exact head compare misses (a prebuilt first component under the default build tree, and
+    /// a guillemet claim's identifier pieces), never the whole-tree fallback, which would
+    /// reintroduce the #819 false positive the claims rule out.
     pub(super) fn may_import_package(&self, dir: &Path, config_file: Option<&str>) -> bool {
         if !self.read_all { return true; }
         let claims = package_config_path(dir, config_file).ok().flatten()
@@ -9141,10 +9150,23 @@ impl SourceImports {
         };
         self.rels.iter().any(|r| claimed(r) || prebuilt(r))
             || self.heads.iter().any(|h| claims.iter().any(|c| c.head() == Some(h.as_str())))
-            // Heads come from headers that did not parse, so the exact compare above misses a
-            // prebuilt `.olean` the import names and a guillemet name split into pieces: let
-            // the package's own tree decide, as it does when claims cannot be enumerated.
-            || (!self.heads.is_empty() && self.may_name_module_under(dir))
+            // Heads come from headers that did not parse, and the exact compare above misses
+            // two reads. A whole-tree fallback is not one of them: matching heads against
+            // every path component would reintroduce #819's false positive (any `Lean`-headed
+            // import meeting verso's `Verso/Parser/Lean.lean`), which the claims exist to
+            // rule out. First targeted read: a prebuilt module under the default build tree
+            // whose first component is a head (present, or not provably absent, B02-02).
+            || self.heads.iter().any(|h| {
+                let p = dir.join(".lake/build/lib/lean").join(h);
+                let probe = |p: &Path| match fs::symlink_metadata(p) {
+                    Ok(_) => true,
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                };
+                probe(&p.with_extension("olean")) || probe(&p)
+            })
+            // Second: a guillemet claim («Dep-Extra») whose identifier pieces meet a head,
+            // which no exact head compare can.
+            || claims.iter().any(|c| c.head().is_some_and(|ch| names_meet_import_heads(&[ch.to_string()], &self.heads)))
     }
 }
 
@@ -9827,6 +9849,21 @@ pub(crate) fn exe_lake_build_spec(pkg: &PackageConfig, exe: &LeanExeConfig) -> S
     format!("@{}/{}:exe", pkg_target_base_name(pkg), exe.name)
 }
 
+/// The `(:exe, :default)` Lake build keys of every executable of `pkg` that `filter` admits,
+/// in declaration order, skipping executables whose configuration the reader could not fully
+/// read (`unsupported`, e.g. a duplicate root in a dependency): their keys would have Lake
+/// evaluate what the reader refused. The one spec source for every seed and refresh list, so
+/// no caller hand-rolls the spelling or forgets the filter.
+pub(crate) fn pkg_exe_lake_build_specs<'a>(
+    pkg: &'a PackageConfig,
+    filter: impl Fn(&LeanExeConfig) -> bool + 'a,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    pkg.exes
+        .iter()
+        .filter(move |e| e.unsupported.is_none() && filter(e))
+        .map(move |e| (exe_lake_build_spec(pkg, e), format!("@{}/{}:default", pkg_target_base_name(pkg), e.name)))
+}
+
 /// Every `lean_exe` target (formatted as `@<pkg>/<exe>:exe`) whose root module is `mod_name`.
 ///
 /// Passing `<Mod>` directly to `lake build` only refreshes `<Mod>.olean` and never relinks
@@ -10160,16 +10197,29 @@ pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig)
 /// `@<base>/+Module` DAG seeds for the configured modules of `lib` outside `[project] exclude`, when
 /// some but not all of them are excluded (H-B8, verity's `Assurance`: root `UnionAxiomsControls`
 /// imports deliberately unsound negative-control fixtures, so seeding the whole library failed the
-/// DAG's hygiene gate and fell back to every project file). `None` when no module is excluded,
-/// every module is excluded, or the modules cannot be listed (the caller then seeds the whole
-/// library and fails closed).
+/// DAG's hygiene gate and fell back to every project file). `None` when no module is excluded
+/// or the modules cannot be listed (the caller then seeds the whole library and fails closed);
+/// a fully excluded library reads `Some(vec![])`, the exclude's intent (build nothing in
+/// scope), said on stderr rather than silently.
 pub(crate) fn lib_kept_module_seeds(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str) -> Option<Vec<String>> {
     let prefix = exclude_prefix_for_pkg(&pkg.pkg_root, !crate::splitter::active_exclude_patterns().is_empty())?;
     let excluded = |p: &Path| p.strip_prefix(&pkg.pkg_root).is_ok_and(|rel| pkg_file_rel_path_strictly_excluded(pkg, &prefix, rel, &crate::splitter::rel_path_excluded));
     let (dropped, kept): (Vec<_>, Vec<_>) = expand_lib_configured_modules(pkg, lib).ok()?.into_iter().partition(|(_, p)| excluded(p));
-    // All modules excluded is not a seed list: `Some(vec![])` would seed nothing and silently
-    // drop the library, where `None` makes the caller seed the whole library and fail closed.
-    (!dropped.is_empty() && !kept.is_empty()).then(|| kept.into_iter().map(|(m, _)| format!("@{base}/+{m}")).collect())
+    if dropped.is_empty() {
+        return None;
+    }
+    if kept.is_empty() {
+        // Every configured module is excluded: an empty seed list is the exclude's intent,
+        // said like a fully excluded library. `None` would have the caller seed the whole
+        // library, re-adding exactly what the exclude removed wherever this per-module read
+        // and `lib_sources_all_excluded` (root file and glob submodule directory) disagree:
+        // a glob library whose every expanded file is excluded while its directory is not.
+        eprintln!(
+            "[turbo-lean] every configured module of library `{}` is excluded; seeding none of it",
+            lib.name
+        );
+    }
+    Some(kept.into_iter().map(|(m, _)| format!("@{base}/+{m}")).collect())
 }
 
 /// Whether every source `lib` can build lies strictly under an operator CLI `--exclude` pattern
@@ -11227,7 +11277,7 @@ fn pkg_declares_target(p: &PackageConfig, name: &str) -> bool {
 pub(crate) fn resolve_requested_exe_link_targets(
     cfg: &ProjectConfig,
     targets: &[String],
-) -> (Vec<ResolvedExeLinkTarget>, Vec<String>) {
+) -> Result<(Vec<ResolvedExeLinkTarget>, Vec<String>)> {
     let normalized = normalize_build_targets(cfg, targets);
     let root_pkg = &cfg.root_pkg;
     let ws_pkgs = || std::iter::once(root_pkg).chain(cfg.dep_pkgs.iter());
@@ -11267,7 +11317,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
             }
         };
         push_default_pkg_exes(root_pkg, &mut push_non_excluded);
-        return (exe_targets, Vec::new());
+        return Ok((exe_targets, Vec::new()));
     }
     let mut module_prep_targets = Vec::with_capacity(normalized.len());
     for raw_target in &normalized {
@@ -11329,8 +11379,13 @@ pub(crate) fn resolve_requested_exe_link_targets(
                     let lib_shadows = pkg.libs.iter().any(|l| l.name == item_name);
                     if !lib_shadows {
                         if let Some(exe) = pkg.exes.iter().find(|e| e.name == item_name) {
+                            // An explicit request for an executable the reader refused is an
+                            // error carrying the reader's reason, never a silent skip.
+                            if let Some(why) = &exe.unsupported {
+                                anyhow::bail!("cannot build `{raw_trimmed}`: {why}");
+                            }
                             push_exe(pkg, exe);
-                            if facet_opt == Some("exe") && exe.unsupported.is_none() {
+                            if facet_opt == Some("exe") {
                                 matched_exe_with_exe_facet = true;
                             }
                         }
@@ -11351,8 +11406,13 @@ pub(crate) fn resolve_requested_exe_link_targets(
             let lib_shadows = pkg.libs.iter().any(|l| l.name == item_name);
             if !lib_shadows {
                 if let Some(exe) = pkg.exes.iter().find(|e| e.name == item_name) {
+                    // An explicit request for an executable the reader refused is an error
+                    // carrying the reader's reason, never a silent skip.
+                    if let Some(why) = &exe.unsupported {
+                        anyhow::bail!("cannot build `{raw_trimmed}`: {why}");
+                    }
                     push_exe(pkg, exe);
-                    if facet_opt == Some("exe") && exe.unsupported.is_none() {
+                    if facet_opt == Some("exe") {
                         matched_exe_with_exe_facet = true;
                     }
                 }
@@ -11369,7 +11429,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
             module_prep_targets.push(raw_target.clone());
         }
     }
-    (exe_targets, module_prep_targets)
+    Ok((exe_targets, module_prep_targets))
 }
 
 /// First module, in import order from `spec`, of a clean git-pinned dependency in `spec`'s
@@ -15131,7 +15191,8 @@ mod tests {
     fn duplicate_exe_roots_fail_only_the_executables_in_a_dependency() -> Result<()> {
         let dir = prescan_fixture()?;
         let lf = dir.0.join("lakefile.lean");
-        let dup = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\nlean_exe first where\n  root := `Main\nlean_exe second where\n  root := `Main\n";
+        let dup = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\ninput_file data where\n  path := \"d.txt\"\nlean_exe first where\n  root := `Main\n  needs := #[data]\nlean_exe second where\n  root := `Main\n  needs := #[data]\nlean_exe tool where\n  root := `Tool\n  needs := #[data]\n";
+        fs::write(dir.0.join("d.txt"), "x\n")?;
         fs::write(&lf, dup)?;
         let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
         assert!(err.contains("Duplicate Lake executable root"), "{err}");
@@ -15152,17 +15213,27 @@ mod tests {
         fs::write(root.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dup\"\npath = \".lake/packages/dup\"\n[[lean_lib]]\nname = \"App\"\n")?;
         fs::write(root.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "dup", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/dup", "configFile": "lakefile.lean"}]}"#)?;
         fs::write(dep_dir.join("lakefile.lean"), dup)?;
+        fs::write(dep_dir.join("d.txt"), "x\n")?;
         fs::write(dep_dir.join("Lib.lean"), "def l := 1\n")?;
         fs::write(dep_dir.join("Main.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(dep_dir.join("Tool.lean"), "def main : IO Unit := pure ()\n")?;
         fs::write(root.join("App.lean"), "import Lib\n")?;
         let cfg = crate::module_builder::resolve_project_config(&root)?;
         assert_eq!(cfg.dep_pkgs.len(), 1, "the ambiguous dependency still resolves");
-        assert!(cfg.dep_pkgs[0].libs.iter().any(|l| l.name == "Lib" && l.unsupported.is_none()), "the sibling library is untouched");
+        let dep_pkg = &cfg.dep_pkgs[0];
+        assert!(dep_pkg.libs.iter().any(|l| l.name == "Lib" && l.unsupported.is_none()), "the sibling library is untouched");
+        assert!(!dep_pkg.inputs.is_empty(), "the input target resolves, so the refresh paths are live");
         assert!(crate::module_builder::exe_targets_for_module(&cfg, "Main").is_empty(), "no build key for an ambiguous executable");
-        assert!(crate::module_builder::input_bearing_exes_for_module(&cfg, "Main").is_empty());
-        let (exes, prep) = resolve_requested_exe_link_targets(&cfg, &["@dup/first:exe".to_string()]);
-        assert!(exes.is_empty(), "an ambiguous executable is never a link target");
-        assert_eq!(prep, vec!["@dup/first:exe".to_string()], "and its request is not rewritten to :default");
+        assert_eq!(crate::module_builder::exe_targets_for_module(&cfg, "Tool"), vec!["@dup/tool:exe".to_string()], "a clean sibling executable keeps its key");
+        assert!(crate::module_builder::input_bearing_exes_for_module(&cfg, "Main").is_empty(), "needs-bearing ambiguous executables stay out of the input set");
+        assert_eq!(crate::module_builder::input_bearing_exes_for_module(&cfg, "Tool"), vec!["@dup/tool:exe".to_string()]);
+        // The one spec source every seed and refresh list reads filters the ambiguous pair.
+        let specs: Vec<_> = crate::module_builder::pkg_exe_lake_build_specs(dep_pkg, |e| !e.needs.is_empty()).collect();
+        assert_eq!(specs, vec![("@dup/tool:exe".to_string(), "@dup/tool:default".to_string())]);
+        let err = resolve_requested_exe_link_targets(&cfg, &["@dup/first:exe".to_string()]).unwrap_err().to_string();
+        assert!(err.contains("Duplicate Lake executable root"), "an explicit request carries the reader's reason: {err}");
+        let (exes, _) = resolve_requested_exe_link_targets(&cfg, &["@dup/tool:exe".to_string()])?;
+        assert_eq!(exes.len(), 1, "a clean explicit request still links");
         Ok(())
     }
 
@@ -16585,13 +16656,26 @@ mod tests {
         let si = SourceImports::of_packages([dir.as_path()]);
         assert!(si.read_all, "a dangling symlink is an absence, not an unreadable source");
         assert!(!si.may_import_package(&dir.join("nonexistent-dep"), None), "complete imports stay usable");
+        // The dangling entry is a watch input: its signature is `None` while it dangles, so
+        // nothing is memoized over it, and a target that appears later is read, never served
+        // stale from a memo that predates it.
+        let age = || std::thread::sleep(std::time::Duration::from_nanos(crate::zygote::STAT_TRUST_WINDOW_NS as u64 + 100_000_000));
+        age();
+        let w = SOURCE_IMPORT_WALKS.with(|c| c.get());
+        SourceImports::of_packages([dir.as_path()]);
+        SourceImports::of_packages([dir.as_path()]);
+        assert_eq!(SOURCE_IMPORT_WALKS.with(|c| c.get()) - w, 2, "a dangling entry blocks memoization");
+        fs::write(dir.join("missing-target"), "import NewDep\n")?;
+        let si2 = SourceImports::of_packages([dir.as_path()]);
+        assert!(si2.rels.contains("NewDep"), "a target that appears after the aged read is seen");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
-    /// B02-07: a source whose header does not parse leaves only import heads; an exact head
-    /// compare against the claims misses a prebuilt `.olean` under the dependency's build tree
-    /// and a guillemet name split into pieces, so heads fall back to the package's own tree.
+    /// B02-07: a source whose header does not parse leaves only import heads; the exact head
+    /// compare misses a prebuilt module under the dependency's build tree and a guillemet
+    /// claim split into pieces, but a head must never walk the whole package tree (#819: any
+    /// `Lean`-headed import would meet a `Parser/Lean.lean` source stem).
     #[test]
     fn unparseable_header_heads_fall_back_to_the_package_tree() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("tl-srcimp-heads-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
@@ -16603,19 +16687,51 @@ mod tests {
         fs::write(dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage dep\nlean_lib «Dep-Extra»\n")?;
         let si = SourceImports::of_packages([src.as_path()]);
         assert!(si.rels.is_empty() && !si.heads.is_empty(), "the header must not parse");
-        assert!(!si.may_import_package(&dep, None), "no claim, no source, no prebuilt: not imported");
-        // A prebuilt `.olean` at a path the heads name sits on `LEAN_PATH` and counts.
+        assert!(!si.may_import_package(&dep, None), "no claim, no prebuilt: not imported");
+        // A prebuilt module whose first component a head names sits on `LEAN_PATH` and counts.
         fs::create_dir_all(dep.join(".lake/build/lib/lean/Foo"))?;
         fs::write(dep.join(".lake/build/lib/lean/Foo/Bar.olean"), b"")?;
         assert!(si.may_import_package(&dep, None), "a prebuilt module the heads name counts");
-        fs::remove_file(dep.join(".lake/build/lib/lean/Foo/Bar.olean"))?;
-        // A guillemet import's pieces equal no claim head, but the package's own sources can
-        // meet them piece by piece.
+        fs::remove_dir_all(dep.join(".lake"))?;
+        // A guillemet claim's pieces equal no head verbatim, but meet them piece by piece.
         fs::write(src.join("B.lean"), "import all «Dep-Extra».X\n")?;
-        fs::create_dir_all(dep.join("Dep-Extra"))?;
-        fs::write(dep.join("Dep-Extra/X.lean"), "def x := 1\n")?;
         let si2 = SourceImports::of_packages([src.as_path()]);
-        assert!(si2.may_import_package(&dep, None), "a piece-named source under the package counts");
+        assert!(si2.may_import_package(&dep, None), "a claim the heads name piece by piece counts");
+        // #819 regression: a head meeting only a source file's stem deep in the tree is no
+        // import of the package; the whole-tree fallback that read it as one is out.
+        let src2 = dir.join("src2");
+        fs::create_dir_all(&src2)?;
+        fs::write(src2.join("C.lean"), "import all Lean.Elab\n")?;
+        fs::create_dir_all(dep.join("Zed/Parser"))?;
+        fs::write(dep.join("Zed/Parser/Lean.lean"), "import Lean\ndef p := 1\n")?;
+        let si3 = SourceImports::of_packages([src2.as_path()]);
+        assert!(!si3.heads.is_empty() && !si3.may_import_package(&dep, None), "a stem hit is not an import");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A glob library whose every expanded module is excluded while its submodule directory is
+    /// not: the per-module read and `lib_sources_all_excluded` disagree, and the seed list must
+    /// be empty (the exclude's intent), never `None`, which would seed the whole library and
+    /// re-add exactly what the exclude removed.
+    #[test]
+    fn all_excluded_glob_lib_seeds_empty_not_the_whole_library() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tl-glob-excl-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join("src/Audit"))?;
+        fs::write(dir.join("src/Audit.lean"), "def a := 1\n")?;
+        fs::write(dir.join("src/Audit/Sub.lean"), "def s := 1\n")?;
+        let mut pkg = mk_test_pkg(dir.clone());
+        pkg.libs.push(mk_test_lib("Globbed", Some("src"), &[], vec![GlobSpec::AndSubmodules("Audit".into())]));
+        let prev = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        std::env::set_var(crate::splitter::EXCLUDE_ENV, "src/Audit.lean,src/Audit/Sub.lean");
+        let seeds = lib_kept_module_seeds(&pkg, &pkg.libs[0], "app");
+        let whole = lib_sources_all_excluded(&pkg, &pkg.libs[0]);
+        match prev {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+        }
+        assert_eq!(seeds, Some(Vec::new()), "every expanded module is excluded");
+        assert!(!whole, "the whole-library predicate disagrees here (the directory is not excluded)");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -142,7 +142,7 @@ mod output_ownership {
         std::env::remove_var(crate::splitter::EXCLUDE_ENV);
         assert_eq!(partly, Some(vec!["@app/+Audit".to_string()]));
         assert_eq!(untouched, None, "a library with nothing excluded keeps its library seed");
-        assert_eq!(all_excluded, None, "a fully excluded library keeps its library seed (fail closed), never an empty seed list");
+        assert_eq!(all_excluded, Some(Vec::new()), "a fully excluded library seeds empty (the exclude's intent, logged), never the whole library");
         assert_eq!(crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, &lib("Assurance"), "app"), None, "no excludes, no change");
         let owned: Vec<String> = crate::lake_build::cache::collect_project_lean_files(&root, false, None).into_iter()
             .filter_map(|f| super::freshness::owned_root_module(&cfg, f)).map(|(_, m)| m).collect();
@@ -6373,8 +6373,8 @@ lean_lib «PrintAxioms» where
             fs::write(froot.join("lakefile.toml"), flat_toml("MainB"))?;
             crate::module_builder::clear_project_config_memo();
             let dup_cfg = crate::module_builder::resolve_project_config(&froot)?;
-            let (et_a, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_a".into()]);
-            let (et_b, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_b".into()]);
+            let (et_a, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_a".into()])?;
+            let (et_b, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_b".into()])?;
             assert!(super::build::collect_workspace_target_cone(&dup_cfg, &[], &et_a)?.1.iter().any(|s| s.src_path == froot.join("cmd_a/Main.lean")));
             assert!(super::build::collect_workspace_target_cone(&dup_cfg, &["FDep".into()], &et_b)?.1.iter().any(|s| s.src_path == froot.join("cmd_b/MainB.lean")));
             let mut fstore = TurboStore::open(Some(&base.join("fstore")))?;
@@ -6515,7 +6515,7 @@ lean_lib «PrintAxioms» where
         let collect = |raw: &str| -> Result<BTreeSet<PathBuf>> {
             let targets: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
             let mut files = BTreeSet::new();
-            for exe in resolve_requested_exe_link_targets(&cfg, &targets).0 { files.extend(linked_executable_paths(&cfg, &exe)?.context("local only")?); }
+            for exe in resolve_requested_exe_link_targets(&cfg, &targets)?.0 { files.extend(linked_executable_paths(&cfg, &exe)?.context("local only")?); }
             Ok(files)
         };
         let (ir, alpha) = (root.join(".lake/build/gen space"), collect("alpha")?);
