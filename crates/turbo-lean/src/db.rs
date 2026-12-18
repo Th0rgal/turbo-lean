@@ -5808,11 +5808,14 @@ pub fn batch_put_file_stats(
 // and full `fstat` tuple, and the BLAKE3 of the bytes read under it (plus the parsed `.olean`
 // import header). Rows are written and trusted only under `zygote::read_file_digest_opts`' rules
 // (see `zygote::DigestIndexSession`); this region only stores and authenticates them. Every row
-// is MAC'd with the store's replay HMAC key, bound to the row format version and the build epoch,
-// so an edited, foreign or stale row is a miss, never a hit.
+// is MAC'd with the store's replay HMAC key, bound to the index schema version and the `.olean`
+// import-header parser version, so an edited, foreign or stale-format row is a miss, never a hit.
+// Rows are NOT bound to the turbo-lean build (D04-04): a content digest does not depend on it,
+// and a Rust-only rebuild must not re-read the whole closure.
 
-/// Row format of `file_digest_index`; bump on any change of the stored columns' meaning.
-pub(crate) const FILE_DIGEST_INDEX_VERSION: i64 = 1;
+/// Row format of `file_digest_index` (columns and MAC framing); bump on any change of the stored
+/// columns' meaning. v1 rows (bound to the build epoch) are dropped on open, so they miss.
+pub(crate) const FILE_DIGEST_INDEX_SCHEMA_VERSION: i64 = 2;
 /// Most rows kept (oldest `seen_at` evicted first); about one row per indexed file.
 const FILE_DIGEST_INDEX_CAP: i64 = 1 << 20;
 /// More search prefixes than this load the whole table in one query instead of per-prefix ranges.
@@ -5829,7 +5832,7 @@ const FILE_DIGEST_INDEX_DDL: &str = "
         blake3 BLOB NOT NULL,
         imports TEXT,
         version INTEGER NOT NULL,
-        build_epoch TEXT NOT NULL,
+        parser_version INTEGER NOT NULL,
         row_mac BLOB NOT NULL,
         seen_at INTEGER NOT NULL,
         PRIMARY KEY (path, dev, ino)
@@ -5851,14 +5854,45 @@ pub(crate) struct FileDigestIndexRow {
     pub(crate) imports: Option<String>,
 }
 
-fn compute_file_digest_index_mac(key: &[u8; 32], row: &FileDigestIndexRow) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_keyed(key);
-    h.update(b"turbo-lean-file-digest-index-mac-v1\n");
-    h.update(&FILE_DIGEST_INDEX_VERSION.to_le_bytes());
-    for part in [crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(), row.path.as_slice()] {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
+#[cfg(test)]
+thread_local! {
+    /// Test-only stand-in for `(FILE_DIGEST_INDEX_SCHEMA_VERSION, OLEAN_IMPORT_PARSER_VERSION)`.
+    static FILE_DIGEST_INDEX_VERSIONS_OVERRIDE: std::cell::Cell<Option<(i64, i64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `(schema, parser)` versions this build writes and accepts digest index rows under.
+fn file_digest_index_versions() -> (i64, i64) {
+    #[cfg(test)]
+    if let Some(v) = FILE_DIGEST_INDEX_VERSIONS_OVERRIDE.with(|o| o.get()) {
+        return v;
     }
+    (FILE_DIGEST_INDEX_SCHEMA_VERSION, crate::module_builder::OLEAN_IMPORT_PARSER_VERSION)
+}
+
+/// Runs `f` as a build whose digest index schema and import parser versions are `versions`.
+#[cfg(test)]
+pub(crate) fn with_simulated_file_digest_index_versions<R>(versions: (i64, i64), f: impl FnOnce() -> R) -> R {
+    let prev = FILE_DIGEST_INDEX_VERSIONS_OVERRIDE.with(|o| o.replace(Some(versions)));
+    struct Restore(Option<(i64, i64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FILE_DIGEST_INDEX_VERSIONS_OVERRIDE.with(|o| o.set(self.0));
+        }
+    }
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Keyed MAC of one row: store key, versions, canonical path, `(dev, ino)`, stat tuple, digest
+/// and imports. No build identity (D04-04).
+fn compute_file_digest_index_mac(key: &[u8; 32], versions: (i64, i64), row: &FileDigestIndexRow) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"turbo-lean-file-digest-index-mac-v2\n");
+    h.update(&versions.0.to_le_bytes());
+    h.update(&versions.1.to_le_bytes());
+    h.update(&(row.path.len() as u64).to_le_bytes());
+    h.update(&row.path);
     for n in [row.dev, row.ino, row.size, row.mtime_ns as u64, row.ctime_ns as u64] {
         h.update(&n.to_le_bytes());
     }
@@ -5890,7 +5924,18 @@ impl TurboStore {
     /// table is created lazily. The connection uses the store's FUSE/NFS-aware pragmas.
     pub(crate) fn open_for_file_digest_index(root: &Path) -> Result<Self> {
         let conn = sqlite_busy_retry(|| Self::open_db(root))?;
-        sqlite_busy_retry(|| Ok(conn.execute_batch(FILE_DIGEST_INDEX_DDL)?))?;
+        sqlite_busy_retry(|| {
+            // Fail-closed migration: a pre-v2 table (rows bound to the build epoch) is dropped.
+            let legacy: bool = conn.query_row(
+                "SELECT count(*) > 0 FROM pragma_table_info('file_digest_index') WHERE name = 'build_epoch'",
+                [],
+                |r| r.get(0),
+            )?;
+            if legacy {
+                conn.execute_batch("DROP TABLE IF EXISTS file_digest_index;")?;
+            }
+            Ok(conn.execute_batch(FILE_DIGEST_INDEX_DDL)?)
+        })?;
         Ok(Self {
             root: root.to_path_buf(),
             conn,
@@ -5924,13 +5969,11 @@ impl TurboStore {
             return Ok(Vec::new());
         }
         let ranged = prefixes.len() <= FILE_DIGEST_INDEX_MAX_PREFIXES;
-        let mut binds: Vec<rusqlite::types::Value> = vec![
-            FILE_DIGEST_INDEX_VERSION.into(),
-            crate::TURBO_LEAN_BUILD_EPOCH.to_string().into(),
-        ];
+        let versions = file_digest_index_versions();
+        let mut binds: Vec<rusqlite::types::Value> = vec![versions.0.into(), versions.1.into()];
         let mut sql = String::from(
             "SELECT path, dev, ino, size, mtime_ns, ctime_ns, blake3, imports, row_mac FROM file_digest_index
-             WHERE version = ?1 AND build_epoch = ?2",
+             WHERE version = ?1 AND parser_version = ?2",
         );
         if ranged {
             let mut ranges = Vec::with_capacity(prefixes.len());
@@ -5970,7 +6013,7 @@ impl TurboStore {
         let mut out = Vec::new();
         for r in rows {
             let Some((row, mac)) = r? else { continue };
-            let expected = compute_file_digest_index_mac(key, &row);
+            let expected = compute_file_digest_index_mac(key, versions, &row);
             if mac.len() == 32 && mac.iter().zip(expected.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0 {
                 out.push(row);
             }
@@ -5989,6 +6032,7 @@ impl TurboStore {
             return Ok(0);
         }
         let now = now_unix();
+        let versions = file_digest_index_versions();
         let tx = write_tx(&self.conn)?;
         let mut written = 0usize;
         {
@@ -5996,12 +6040,12 @@ impl TurboStore {
                 "DELETE FROM file_digest_index WHERE path = ?1 AND (dev != ?2 OR ino != ?3)",
             )?;
             let mut ins = tx.prepare_cached(
-                "INSERT INTO file_digest_index (path, dev, ino, size, mtime_ns, ctime_ns, blake3, imports, version, build_epoch, row_mac, seen_at)
+                "INSERT INTO file_digest_index (path, dev, ino, size, mtime_ns, ctime_ns, blake3, imports, version, parser_version, row_mac, seen_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(path, dev, ino) DO UPDATE SET
                     size = excluded.size, mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns,
                     blake3 = excluded.blake3, imports = excluded.imports, version = excluded.version,
-                    build_epoch = excluded.build_epoch, row_mac = excluded.row_mac, seen_at = excluded.seen_at",
+                    parser_version = excluded.parser_version, row_mac = excluded.row_mac, seen_at = excluded.seen_at",
             )?;
             for row in rows {
                 let (dev, ino) = (row.dev as i64, row.ino as i64);
@@ -6015,9 +6059,9 @@ impl TurboStore {
                     row.ctime_ns,
                     row.blake3.as_slice(),
                     row.imports,
-                    FILE_DIGEST_INDEX_VERSION,
-                    crate::TURBO_LEAN_BUILD_EPOCH,
-                    compute_file_digest_index_mac(key, row).as_slice(),
+                    versions.0,
+                    versions.1,
+                    compute_file_digest_index_mac(key, versions, row).as_slice(),
                     now
                 ])?;
             }

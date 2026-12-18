@@ -15,7 +15,9 @@
 //!   `STAT_TRUST_WINDOW_NS` (the `FILE_DIGEST_MEMO` trust rule), and the opened object is on a
 //!   local filesystem, classified by `fstatfs` on its descriptor, never by re-resolving the path
 //!   (no NFS/FUSE attribute-cache staleness across processes);
-//! - the row's MAC verifies under the store's replay HMAC key, for this row format and build.
+//! - the row's MAC verifies under the store's replay HMAC key, for this index schema version and
+//!   `.olean` import parser version. Rows are not bound to the turbo-lean build (D04-04): a
+//!   Rust-only rebuild keeps them.
 //!
 //! Rows are recorded only where `read_file_digest_opts` fills the process memo: pre/post `fstat`
 //! equal, the trust rule held when the read began, and the opened object is local. Any store or
@@ -583,7 +585,11 @@ mod tests {
         // A row of the wrong column type is skipped, not fatal to the bulk load.
         db.execute(
             "INSERT INTO file_digest_index VALUES (?1, 1, 1, 1, 1, 1, 'not-a-blob', NULL, ?2, ?3, 'm', 0)",
-            rusqlite::params![path("z.bin"), crate::db::FILE_DIGEST_INDEX_VERSION, crate::TURBO_LEAN_BUILD_EPOCH],
+            rusqlite::params![
+                path("z.bin"),
+                crate::db::FILE_DIGEST_INDEX_SCHEMA_VERSION,
+                crate::module_builder::OLEAN_IMPORT_PARSER_VERSION
+            ],
         )
         .unwrap();
         fx.restart();
@@ -592,6 +598,123 @@ mod tests {
         assert_eq!(fx.read("b.bin").hash, hex(b"b-content"));
         assert_eq!(fx.read("d.bin").hash, hex(b"d-content"));
         assert_eq!(fx.reads(), 6, "every tampered row must be a miss");
+    }
+
+    /// D04-04: rows written by one turbo-lean build hit in another (different Rust code, epoch
+    /// and verifier); a schema or import-parser version change misses, and so does a row whose
+    /// version columns were relabeled to the reader's versions.
+    #[test]
+    fn digest_index_rows_survive_rebuild_but_not_version_change() {
+        use crate::db::{with_simulated_file_digest_index_versions as with_versions, FILE_DIGEST_INDEX_SCHEMA_VERSION as S};
+        use crate::module_builder::OLEAN_IMPORT_PARSER_VERSION as P;
+        use crate::zygote::{verifier_modules_with_edit as edit, with_simulated_verifier as build, VERIFIER_VERSIONS as V};
+        let fx = Fixture::new("rebuild");
+        fs::write(fx.dir.join("a.bin"), b"rebuild-bytes").unwrap();
+        age_past_trust_window();
+        let read = || {
+            fx.restart();
+            let _s = fx.session();
+            fx.read("a.bin").hash
+        };
+        build(V, &edit(0, "\n-- build A\n"), || read());
+        assert_eq!((fx.reads(), fx.rows()), (1, 1));
+        let cols: Vec<String> = fx
+            .db()
+            .prepare("SELECT name FROM pragma_table_info('file_digest_index')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(!cols.iter().any(|c| c == "build_epoch"), "{cols:?}");
+        assert_eq!(build(V, &edit(0, "\n-- build B\n"), || read()), hex(b"rebuild-bytes"));
+        assert_eq!(read(), hex(b"rebuild-bytes"));
+        assert_eq!(fx.reads(), 1, "another build must hit without reading");
+        // Relabeling the row to other versions does not make its MAC verify under them.
+        for v in [(S + 1, P), (S, P + 1)] {
+            fx.db().execute("UPDATE file_digest_index SET version = ?1, parser_version = ?2", [v.0, v.1]).unwrap();
+            let before = fx.reads();
+            assert_eq!(with_versions(v, || read()), hex(b"rebuild-bytes"));
+            assert_eq!(fx.reads(), before + 1, "{v:?}: a relabeled row must miss");
+        }
+        // Rows written under the current versions miss after a schema or parser bump.
+        for v in [(S + 1, P), (S, P + 1)] {
+            fx.db().execute("DELETE FROM file_digest_index", []).unwrap();
+            read();
+            let before = fx.reads();
+            assert_eq!(read(), hex(b"rebuild-bytes"));
+            assert_eq!(fx.reads(), before, "current versions hit");
+            assert_eq!(with_versions(v, || read()), hex(b"rebuild-bytes"));
+            assert_eq!(fx.reads(), before + 1, "{v:?}: a version bump must miss");
+        }
+    }
+
+    /// D04-04 migration: a v1 table (rows bound to the build epoch, valid under the v1 MAC of this
+    /// very build) is dropped on open, so its rows miss; the re-read is persisted in v2 and hits.
+    #[test]
+    fn digest_index_v1_epoch_bound_rows_migrate_by_missing() {
+        let fx = Fixture::new("legacy");
+        fs::write(fx.dir.join("a.bin"), b"legacy-bytes").unwrap();
+        age_past_trust_window();
+        let m = fs::metadata(fx.dir.join("a.bin")).unwrap();
+        let key = {
+            let _s = fx.session();
+            let store = TurboStore::open_for_file_digest_index(&fx.store).unwrap();
+            store.file_digest_index_key(&[]).unwrap()
+        };
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            fx.dir.join("a.bin").as_os_str().as_bytes().to_vec()
+        };
+        let (mtime_ns, ctime_ns) = (m.mtime() * 1_000_000_000 + m.mtime_nsec(), m.ctime() * 1_000_000_000 + m.ctime_nsec());
+        // The v1 MAC framing, verbatim.
+        let mut h = blake3::Hasher::new_keyed(&key);
+        h.update(b"turbo-lean-file-digest-index-mac-v1\n");
+        h.update(&1i64.to_le_bytes());
+        for part in [crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(), path.as_slice()] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        for n in [m.dev(), m.ino(), m.size(), mtime_ns as u64, ctime_ns as u64] {
+            h.update(&n.to_le_bytes());
+        }
+        // A forged digest: a v1 row served after the migration would be visible as a wrong hash.
+        h.update(blake3::hash(b"forged").as_bytes());
+        h.update(&[0u8]);
+        let db = fx.db();
+        db.execute_batch(
+            "DROP TABLE file_digest_index;
+             CREATE TABLE file_digest_index (path BLOB NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL,
+                size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, blake3 BLOB NOT NULL,
+                imports TEXT, version INTEGER NOT NULL, build_epoch TEXT NOT NULL, row_mac BLOB NOT NULL,
+                seen_at INTEGER NOT NULL, PRIMARY KEY (path, dev, ino));",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO file_digest_index VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 1, ?8, ?9, 0)",
+            rusqlite::params![
+                path,
+                m.dev() as i64,
+                m.ino() as i64,
+                m.size() as i64,
+                mtime_ns,
+                ctime_ns,
+                blake3::hash(b"forged").as_bytes().as_slice(),
+                crate::TURBO_LEAN_BUILD_EPOCH,
+                h.finalize().as_bytes().as_slice()
+            ],
+        )
+        .unwrap();
+        drop(db);
+        let read = || {
+            fx.restart();
+            let _s = fx.session();
+            fx.read("a.bin").hash
+        };
+        assert_eq!(read(), hex(b"legacy-bytes"));
+        assert_eq!((fx.reads(), fx.rows()), (1, 1), "the v1 row misses and is replaced by a v2 row");
+        assert_eq!(read(), hex(b"legacy-bytes"));
+        assert_eq!(fx.reads(), 1, "the v2 row hits");
     }
 
     /// A row is attributed only to its canonical path and opened inode: a symlink swapped in at

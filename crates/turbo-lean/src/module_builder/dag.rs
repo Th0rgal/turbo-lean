@@ -1124,6 +1124,11 @@ pub(super) fn read_olean_name_at(bytes: &[u8], base_addr: u64, mut ptr: u64) -> 
     Some(rev_parts.join("."))
 }
 
+/// Version of [`parse_olean_binary_imports`]' output for given bytes (and of its `ParsedImport`
+/// shape). Persisted parses (`file_digest_index` rows) are bound to it: bump on any change that
+/// can make the parser return something else for the same `.olean` bytes.
+pub(crate) const OLEAN_IMPORT_PARSER_VERSION: i64 = 1;
+
 /// Parse `(imports, is_module)` directly from a Lean v4 `.olean` binary header/heap
 /// (`ModuleData` root object), enabling transitive dependency discovery even when `.lean`
 /// sources or `.trace` sidecars are absent.
