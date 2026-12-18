@@ -1698,6 +1698,25 @@ mod check_ownership {
             })?;
             refreshes("a missing cone .olean (all of the cone's own outputs)", &|| Ok(fs::remove_dir_all(proj.join(".lake/build/lib/lean/Lib"))?))?;
             refreshes("the project config", &|| Ok(fs::write(proj.join("lakefile.toml"), format!("{lakefile}moreLeanArgs = [\"-DmaxRecDepth=600\"]\n"))?))?;
+            // Race both possible next checks against a change between replay and attestation.
+            // Separate input values prevent a prior store hit from satisfying either case.
+            let config = proj.join("lakefile.toml");
+            for restore in [true, false] {
+                let old = fs::read_to_string(&config)?;
+                let changed = format!("{lakefile}moreLeanArgs = [\"-DmaxRecDepth=701\"]\n");
+                fs::write(dep.join("Data/x.txt"), if restore { "race-old" } else { "race-new" })?;
+                REFRESH_CONFIG_EDIT.with(|c| c.set(Some(changed.clone())));
+                let before = counts();
+                check()?;
+                assert_eq!(fs::read_to_string(&config)?, changed);
+                assert_eq!(counts(), (before.0 + 1, before.1 + 1));
+                if restore { fs::write(&config, old)?; }
+                check()?;
+                assert_eq!(counts(), (before.0 + 2, before.1 + 2), "raced refresh must not attest either config, restore={restore}");
+                let after = counts();
+                check()?;
+                assert_eq!(counts(), after, "a stable refresh should be reusable");
+            }
             // A fresh store never attested anything: refresh and replay again.
             let fresh = TurboStore::open(Some(&tmp.join("store-fresh")))?;
             let before = counts();

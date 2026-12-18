@@ -2331,6 +2331,8 @@ pub(crate) fn lake_build_modules(
 
 #[cfg(test)]
 thread_local! {
+    /// One-shot configuration edit after replay but before the input snapshot is checked.
+    pub(super) static REFRESH_CONFIG_EDIT: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     /// Lake refresh builds started on this thread (tests of warm reuse).
     pub(super) static LAKE_REFRESH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Lake-input refreshes that replayed modules on this thread (tests of warm reuse).
@@ -5022,6 +5024,10 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 // inputs skips it (EXP-B06); deferred targets are not in it.
                 if cone_deferred && !cone_reused && !allow_sorry && !closure_mods.is_empty() {
                     if let Some(dag) = &cone_dag {
+                        #[cfg(test)]
+                        if let Some(text) = REFRESH_CONFIG_EDIT.with(|c| c.take()) {
+                            fs::write(dir.join("lakefile.toml"), text)?;
+                        }
                         // Configuration re-read so a config change during the refresh is seen.
                         if let Ok(cfg_after) = crate::module_builder::resolve_project_config(&dir) {
                             let inputs_after = lake_inputs_cone_inputs(&dir, &cfg_after, dag, &closure_mods);
