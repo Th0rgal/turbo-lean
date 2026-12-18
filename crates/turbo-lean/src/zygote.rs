@@ -11,7 +11,8 @@ pub use self::budget::*;
 pub use self::closure::*;
 pub use self::daemon::*;
 pub use self::dispatch::*;
-pub(crate) use self::sandbox::parse_landlock_mode_from;
+#[cfg(target_os = "linux")]
+pub(crate) use self::sandbox::{append_landlock_launcher, landlock_exec, use_landlock, LANDLOCK_EXEC};
 pub use self::sandbox::{
     probe_landlock_abi, LandlockOutcome, PreparedLandlockPolicy, SANDBOX_LANDLOCK_ENV,
 };
