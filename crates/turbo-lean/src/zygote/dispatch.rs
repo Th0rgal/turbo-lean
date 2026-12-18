@@ -3603,11 +3603,11 @@ pub fn try_local_zygote_eval_with_args(
             .and_then(|(_, exe_mtime_sec, exe_mtime_nsec, _, state_file)| {
                 check_store_daemon_json_ok(&store.root).ok()?;
                 #[cfg(test)]
-                if let Some(injected) = check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false) {
+                if let Some(injected) = check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec) {
                     return Some(injected);
                 }
-                check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, false)
-                    .or_else(|| check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false))
+                check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec)
+                    .or_else(|| check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec))
             })
             .or_else(|| ensure_local_zygote_daemon_with_token(store, env_vars))
     };
@@ -3718,7 +3718,7 @@ pub fn try_local_zygote_eval_with_args(
                 return Err(extract_http_error_detail(e));
             }
             if let Some((_, _, _, _, state_file)) = current_exe_daemon_paths(store) {
-                retire_dead_daemon_record(&store.root, &state_file);
+                retire_dead_daemon_record(&store.root, &state_file, &auth_token);
             }
             let Some((retry_url, retry_token)) =
                 ensure_local_zygote_daemon_with_token(store, env_vars)

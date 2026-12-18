@@ -13,7 +13,6 @@ use crate::pack::{
     CheckShardsBatchResponse, ExportDeltaRequest, FastCheckHttpRequest,
     FASTCHECK_NO_MAIN_SUFFIX, FASTCHECK_PRELUDE_HARNESS,
 };
-use crate::zygote::LocalZygoteDaemonInfo;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs;
@@ -706,18 +705,23 @@ pub fn serve_cas_http_with_auth(
         }
     }
     // One daemon per discovery record: a second one exits before touching the leader's socket
-    // or records, and the spawning client adopts the leader.
-    let mut leadership = if is_daemon {
-        match crate::zygote::claim_daemon_leadership() {
-            Some(guard) => guard,
-            None => {
-                eprintln!("turbo-lean: another daemon already serves this store; exiting");
-                return Ok(());
-            }
+    // or records, and the spawning client adopts the leader. A lock that cannot be established
+    // is an error: a daemon never serves (or unlinks a socket) unlocked (H-C3c-01).
+    let mut leadership = match crate::zygote::claim_daemon_leadership(is_daemon)
+        .context("Refusing to serve: daemon leadership cannot be established")?
+    {
+        crate::zygote::LeaderClaim::Acquired(guard) => Some(guard),
+        crate::zygote::LeaderClaim::Contended => {
+            eprintln!("turbo-lean: another daemon already serves this store; exiting");
+            return Ok(());
         }
-    } else {
-        None
+        crate::zygote::LeaderClaim::NotApplicable => None,
     };
+    // Identity before any socket is touched: a binary other than the one the spawner selected
+    // must not unlink or publish anything.
+    let mut publication = is_daemon
+        .then(|| crate::zygote::DaemonPublication::from_env(listen_addr, store_root))
+        .transpose()?;
     let startup_lifecycle = crate::zygote::lifecycle_lock(false)?;
     crate::zygote::ensure_staging_namespace_dir(true)?;
     let listener = TcpListener::bind(listen_addr)
@@ -733,24 +737,16 @@ pub fn serve_cas_http_with_auth(
         listener.set_nonblocking(true)?;
         Ok(listener)
     }).transpose()?;
-    if let Ok(state_path) = std::env::var("TURBO_LEAN_DAEMON_STATE_FILE") {
-        if let Ok(current_exe) = std::env::current_exe() {
-            let (exe_mtime_sec, exe_mtime_nsec) =
-                crate::zygote::current_exe_identity_stamp(&current_exe).unwrap_or((0, 0));
-            let info = LocalZygoteDaemonInfo {
-                addr: listen_addr.to_string(),
-                pid: std::process::id(),
-                exe_mtime_sec,
-                exe_mtime_nsec,
-                auth_token: std::env::var("TURBO_LEAN_DAEMON_TOKEN").unwrap_or_default(),
-                policy: crate::zygote::daemon_policy(),
-                build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
-            };
-            if let Ok(json_bytes) = serde_json::to_vec(&info) {
-                let _ = crate::zygote::write_daemon_state_file_private(store_root, Path::new(&state_path), &json_bytes);
+    // The leader is the only publisher of its records, once it listens (H-C3c-03).
+    if let Some(publication) = &publication {
+        if let Err(error) = publication.publish() {
+            if let Some(path) = &socket_path {
+                let _ = crate::zygote::unlink_daemon_socket_nofollow(store_root, path);
             }
+            return Err(error);
         }
     }
+    let health_identity = publication.as_ref().map(|p| serde_json::json!(p.identity));
     let store = TurboStore::open(store_root)?;
 
     // Automatic daemons warm workers on demand. A detached prewarm could still spawn
@@ -889,13 +885,11 @@ pub fn serve_cas_http_with_auth(
                     if let Some(path) = &socket_path {
                         let _ = crate::zygote::unlink_daemon_socket_nofollow(store_root_buf.as_deref(), path);
                     }
-                    for key in ["TURBO_LEAN_DAEMON_STATE_FILE", "TURBO_LEAN_DAEMON_PARENT_STATE_FILE"] {
-                        if let Some(path) = std::env::var_os(key) {
-                            let _ = crate::zygote::unlink_daemon_state_file_nofollow(store_root_buf.as_deref(), Path::new(&path));
-                        }
-                    }
-                    if let Some(root) = &store_root_buf {
-                        let _ = crate::zygote::unlink_daemon_state_file_nofollow(Some(root.as_path()), &root.join("zygote_daemon.json"));
+                    // Only records still naming this generation: an overlapping successor's
+                    // publication survives this shutdown (H-C3c-04).
+                    if let Some(publication) = &publication {
+                        let extra: Vec<_> = store_root_buf.iter().map(|root| root.join("zygote_daemon.json")).collect();
+                        publication.withdraw(&extra);
                     }
                     // Withdrawn and no longer serving: a successor may lead (and publish its own
                     // records, which this shutdown must not unlink) from here on. Released before
@@ -907,6 +901,9 @@ pub fn serve_cas_http_with_auth(
                     break;
                 }
                 drop(state);
+                if let Some(publication) = publication.as_mut() {
+                    publication.refresh();
+                }
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 continue;
             }
@@ -940,6 +937,7 @@ pub fn serve_cas_http_with_auth(
         let activity_guard = activity.clone();
         let store_root_clone = store_root_buf.clone();
         let expected_token_clone = expected_token.clone();
+        let health_identity_clone = health_identity.clone();
 
         std::thread::spawn(move || {
             // New request, new Lake-input memo window: a daemon must never answer from the input
@@ -1130,7 +1128,9 @@ pub fn serve_cas_http_with_auth(
                                     "schema_version": crate::shm_cache::SHM_CACHE_SCHEMA_VERSION,
                                     "arch": std::env::consts::ARCH,
                                     "gpu_enabled": gpu_enable,
-                                    "storage": st
+                                    "storage": st,
+                                    // Generation proof, for the token holder only (H-C3c-03).
+                                    "daemon": health_identity_clone.as_ref().filter(|_| token_verified),
                                 }),
                             );
                         }
