@@ -53,6 +53,8 @@ pub(crate) fn detect_toolchain(project_dir: &Path) -> String {
     "leanprover/lean4:v4.36.0".to_string()
 }
 
+use crate::module_builder::path_to_utf8_env_entry;
+
 /// Every entry a Lake env carries must be absolute BEFORE anything is cached or served: a
 /// relative entry would be checked against one directory and resolved by Lean against another
 /// (whatever cwd the consuming process has), and a cached relative entry would serve on the
@@ -61,9 +63,9 @@ pub(crate) fn detect_toolchain(project_dir: &Path) -> String {
 /// canonicalize when possible, keep an absolute path on canonicalize failure, absolutize a
 /// relative one against the cwd, and fail closed when neither works.
 fn absolute_project_dir(project_dir: &Path) -> Result<PathBuf> {
-    match project_dir.canonicalize() {
-        Ok(p) => Ok(p),
-        Err(_) if project_dir.is_absolute() => Ok(project_dir.to_path_buf()),
+    let p = match project_dir.canonicalize() {
+        Ok(p) => p,
+        Err(_) if project_dir.is_absolute() => project_dir.to_path_buf(),
         Err(_) => std::env::current_dir()
             .map(|cwd| cwd.join(project_dir))
             .with_context(|| {
@@ -71,11 +73,44 @@ fn absolute_project_dir(project_dir: &Path) -> Result<PathBuf> {
                     "project dir `{}` is relative and the process cwd is unreadable, so no absolute Lake env can be built",
                     project_dir.display()
                 )
-            }),
+            })?,
+    };
+    // Fail UP FRONT on a path-list separator in the project path itself: every search-path
+    // entry this module builds derives from it (Lean splits LEAN_PATH on `:`; the dynamic
+    // loader splits LD_LIBRARY_PATH on `:` and `;`), so such a project can never import or
+    // load from its own build dirs — and without this check the failure surfaces far
+    // downstream as "must be absolute: `<fragment the user never wrote>`". `;` is rejected
+    // although Lean itself tolerates it, because the LD entries are built from this path
+    // unconditionally and a fragmented loader entry resolves relative to the cwd.
+    for sep in [':', ';'] {
+        anyhow::ensure!(
+            !p.to_string_lossy().contains(sep),
+            "project dir `{}` contains `{sep}`, a path-list separator (LEAN_PATH splits on \
+             `:`; LD_LIBRARY_PATH on `:` and `;`), so search-path entries under it cannot \
+             work; use a project path without `{sep}`",
+            p.display()
+        );
     }
+    Ok(p)
 }
 
+/// Build a project's Lake env in its CACHE FORM: absolute, tool-derived entries only. This
+/// map (and so every SQLite row and shared-memory copy made from it) deliberately carries no
+/// per-process value — no caller `LEAN_PATH`, no inherited `LD_LIBRARY_PATH`. Nothing hands
+/// this map, a raw `get_lake_env` row or the shm JSON to a Lean process directly: a serve
+/// appends the per-process halves first, in the process that owns them. The `LEAN_PATH`
+/// entries are validated one by one as the map is built (`path_to_utf8_lean_path_entry` per
+/// entry, plus the absolute backstop at the end).
 pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
+    Ok(spawn_lake_env_with_pairs(project_dir)?.0)
+}
+
+/// `spawn_lake_env` plus the validated `(path, entry)` pairs its construction produced, for
+/// the resolver's fresh tier, which serves immediately and must not re-walk the disk the
+/// construction just checked. Private: every other caller wants the map alone.
+fn spawn_lake_env_with_pairs(
+    project_dir: &Path,
+) -> Result<(HashMap<String, String>, Vec<(PathBuf, String)>)> {
     crate::module_builder::ensure_caller_lean_path_utf8()?;
     let tc = detect_toolchain(project_dir);
     let tools = crate::module_builder::ToolchainExecutables::resolve(project_dir, &tc)?;
@@ -91,14 +126,17 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
     let mut lean_path_parts = Vec::new();
     for dir in collect_project_lean_lib_dirs(&canon_proj) {
         let s = crate::module_builder::path_to_utf8_lean_path_entry(&dir)?;
+        // Declared dirs (the project's own and manifest packages) fail hard, with the real
+        // cause, when their path carries the list separator; scan-only strays are skipped.
+        ensure_entry_has_no_separator(&s, &dir, "LEAN_PATH")?;
         if !lean_path_parts.contains(&s) {
             lean_path_parts.push(s);
         }
     }
-    let mut ld_parts = vec![canon_proj
-        .join(".lake/build/lib")
-        .to_string_lossy()
-        .to_string()];
+    let mut ld_parts = vec![path_to_utf8_env_entry(
+        &canon_proj.join(".lake/build/lib"),
+        "LD_LIBRARY_PATH",
+    )?];
     let pkgs_dir = canon_proj.join(".lake").join("packages");
     if let Ok(entries) = fs::read_dir(&pkgs_dir) {
         let mut pkg_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -106,7 +144,20 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
         for pkg_dir in pkg_dirs {
             let pkg_lib = pkg_dir.join(".lake/build/lib");
             if pkg_lib.is_dir() {
-                ld_parts.push(pkg_lib.to_string_lossy().to_string());
+                // A scan-only folder (not named by the manifest) must not break the resolve:
+                // an unrepresentable path is skipped with a warning, while a MANIFEST-LISTED
+                // package fails the spawn hard (the LEAN_PATH side's collect fires first;
+                // the manifest arm below is this variable's own check). The LD rule is
+                // DELIBERATELY weaker than the LEAN_PATH scan's symlink-chasing walk: the
+                // entry must be valid UTF-8 BYTES, but the loader resolves symlinks itself,
+                // so a validly NAMED dir symlinked into a non-UTF-8 target stays usable here
+                // while the LEAN_PATH side drops it (the straylink phase pins both sides).
+                match crate::module_builder::path_to_utf8_env_entry(&pkg_lib, "LD_LIBRARY_PATH")
+                    .and_then(|s| scanned_entry_no_separator(s, "LD_LIBRARY_PATH"))
+                {
+                    Ok(s) => ld_parts.push(s),
+                    Err(e) => warn_scan_skip_once(&pkg_lib, &e),
+                }
             }
         }
     }
@@ -120,7 +171,10 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
                 .unwrap_or(mp.dir)
                 .join(".lake/build/lib");
             if pkg_lib.is_dir() {
-                let s = pkg_lib.to_string_lossy().to_string();
+                let s = path_to_utf8_env_entry(&pkg_lib, "LD_LIBRARY_PATH")?;
+                // A manifest package is a declared dependency: a separator in its path
+                // fails hard with the cause (the scan arm above skips the same shape).
+                ensure_entry_has_no_separator(&s, &pkg_lib, "LD_LIBRARY_PATH")?;
                 if !ld_parts.contains(&s) {
                     ld_parts.push(s);
                 }
@@ -128,12 +182,13 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
         }
     }
     lean_path_parts.push(crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)?);
-    ld_parts.push(tc_lib_lean.to_string_lossy().to_string());
-    ld_parts.push(tc_lib.to_string_lossy().to_string());
-    let orig_ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-    if !orig_ld.is_empty() {
-        ld_parts.push(orig_ld);
-    }
+    ld_parts.push(path_to_utf8_env_entry(&tc_lib_lean, "LD_LIBRARY_PATH")?);
+    ld_parts.push(path_to_utf8_env_entry(&tc_lib, "LD_LIBRARY_PATH")?);
+    // The inherited LD_LIBRARY_PATH is deliberately NOT part of this map: the map is cached
+    // under the project's key, and an inherited value is per process. `serve_lake_env`
+    // appends the current process's filtered value on every serve, so the first caller's
+    // library path is never frozen into the cache and the drop warnings print for the
+    // process that owns the dropped entries.
 
     let mut env_map = HashMap::new();
     env_map.insert("LEAN_PATH".to_string(), lean_path_parts.join(":"));
@@ -148,7 +203,9 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
         std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".to_string()),
     );
     // Backstop for the absolute-entries contract above: nothing relative may leave this
-    // function, whatever source produced it, because callers cache this map as is.
+    // function, whatever source produced it, because callers cache this map as is. The pairs
+    // collected here are the validated view the serve reuses.
+    let mut pairs = Vec::new();
     for p in
         crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&env_map["LEAN_PATH"]))
     {
@@ -157,8 +214,13 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
             "Lake env LEAN_PATH entry must be absolute: `{}`",
             p.display()
         );
+        let s = p
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("non-UTF8 LEAN_PATH is unsupported"))?;
+        pairs.push((p, s));
     }
-    Ok(env_map)
+    Ok((env_map, pairs))
 }
 
 /// The caller-merge half of `serve_lake_env`: fold the caller's `LEAN_PATH` into the env's,
@@ -235,6 +297,9 @@ pub(crate) fn merge_caller_lean_path(env_map: &mut HashMap<String, String>) {
             crate::module_builder::INVALID_LEAN_PATH_SENTINEL.to_string(),
         );
     }
+    // The per-process LD append is not conditional on the caller's LEAN_PATH and cannot
+    // fail; a fresh spawn result no longer carries the inherited value itself.
+    append_inherited_ld_library_path(env_map);
 }
 
 pub(super) fn hardlink_tree_recursive(src: &Path, dst: &Path) -> usize {
@@ -700,14 +765,49 @@ fn validate_project_lean_path_entries(
     Ok(pairs)
 }
 
-/// The one way a resolved Lake env reaches a caller: validate the env's own entries, then
-/// merge the caller's `LEAN_PATH` when one is set. Every serve site goes through here so
-/// neither half can be skipped on one path and kept on another. The caller value is read
-/// once, up front.
+/// Append the CURRENT process's filtered inherited `LD_LIBRARY_PATH` to the env's tool-derived
+/// one. This runs at serve time, never at build time: the env map is cached per project, an
+/// inherited value is per process, and freezing the first caller's library path into the
+/// cache would hand it to every later caller (with the drop warnings printed only once, by
+/// the wrong process). For the same reason the append is skipped when this process is
+/// serving on someone else's behalf — in the daemon, or under a scoped caller env — since
+/// `var_os` would then read the DAEMON's value (whichever client started it), not the client
+/// being served: the `LEAN_PATH` side travels in the scoped caller env, no `LD_LIBRARY_PATH`
+/// travels with a request, and appending nothing beats freezing a stranger's library path
+/// into every answer.
+fn append_inherited_ld_library_path(env_map: &mut HashMap<String, String>) {
+    let Some(orig) = crate::module_builder::inherited_ld_library_path() else {
+        return;
+    };
+    let inherited =
+        crate::module_builder::split_inherited_utf8_env_entries(&orig, "LD_LIBRARY_PATH");
+    if inherited.is_empty() {
+        return;
+    }
+    let entry = env_map.entry("LD_LIBRARY_PATH".to_string()).or_default();
+    let mut parts: Vec<String> = entry
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for s in inherited {
+        if !parts.contains(&s) {
+            parts.push(s);
+        }
+    }
+    *entry = parts.join(":");
+}
+
+/// The one way a resolved Lake env reaches a caller: validate the env's own entries, merge
+/// the caller's `LEAN_PATH` when one is set, and append the process's inherited
+/// `LD_LIBRARY_PATH`. Every serve site goes through here so no half can be skipped on one
+/// path and kept on another. The caller value is read once, up front.
 pub(crate) fn serve_lake_env(env_map: &mut HashMap<String, String>) -> Result<()> {
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
     let pairs = validate_project_lean_path_entries(env_map)?;
-    merge_caller_lean_path_entries(env_map, &pairs, caller_lp.as_deref())
+    merge_caller_lean_path_entries(env_map, &pairs, caller_lp.as_deref())?;
+    append_inherited_ld_library_path(env_map);
+    Ok(())
 }
 
 /// Resolve `LEAN_PATH` and environment variables once via SQLite `lake_env_cache` (< 0.2 ms),
@@ -849,7 +949,7 @@ pub(crate) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
                 for pkg_dir in pkg_dirs {
                     let lib = crate::module_builder::resolve_package_lean_lib_dir(&pkg_dir, None);
                     if lib.is_dir() {
-                        push(lib);
+                        push_scanned(&mut push, lib);
                     }
                 }
             }
@@ -863,10 +963,92 @@ pub(crate) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
             .collect();
         pkg_libs.sort();
         for p in pkg_libs {
-            push(p);
+            push_scanned(&mut push, p);
         }
     }
     dirs
+}
+
+/// The separators that fragment an entry of `var` at consumption time: Lean splits
+/// `LEAN_PATH` (and `LEAN_SRC_PATH`) on `:`; the dynamic loader splits `LD_LIBRARY_PATH` on
+/// `:` AND `;` (glibc's ld.so treats both as separators).
+fn path_list_separators(var: &str) -> &'static [char] {
+    if var == "LD_LIBRARY_PATH" {
+        &[':', ';']
+    } else {
+        &[':']
+    }
+}
+
+/// A scanned dir is usable as a path-list ENTRY only when its string form carries none of
+/// the variable's separators: a legal-on-Linux `we:ird` package dir would otherwise join
+/// into the variable and split back out as fragments — one of them relative — failing the
+/// spawn's own absolute backstop (or the cache-form check on a cached copy, or the loader
+/// itself for `;` on LD) and taking the WHOLE resolve down, exactly the one-stray-dir
+/// breakage the scan skip exists to prevent.
+fn scanned_entry_no_separator(s: String, var: &'static str) -> Result<String> {
+    if let Some(sep) = s.chars().find(|c| path_list_separators(var).contains(c)) {
+        anyhow::bail!(
+            "the path contains `{sep}`, a {var} list separator, so it cannot be a list entry"
+        );
+    }
+    Ok(s)
+}
+
+/// The DECLARED-dir counterpart of `scanned_entry_no_separator`: the project's own dirs and
+/// manifest packages fail HARD with the real cause, up front, instead of surfacing far
+/// downstream as "must be absolute: `<fragment the user never wrote>`". A declared
+/// dependency that cannot be a list entry is a real error, where a scan-only stray is
+/// skipped.
+fn ensure_entry_has_no_separator(s: &str, dir: &Path, var: &str) -> Result<()> {
+    if let Some(sep) = s.chars().find(|c| path_list_separators(var).contains(c)) {
+        anyhow::bail!(
+            "`{}` cannot be a {var} entry: its path contains `{sep}`, a {var} list \
+             separator, so the search path built from it would fragment; use a path without \
+             `{sep}`",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Warn once per path per process about a scanned `.lake/packages` dir that was skipped.
+/// The scan runs in `spawn_lake_env`'s two collectors and again on every remote-path build,
+/// so an unconditional eprintln repeats per stray dir per resolve (three prints per resolve,
+/// re-printed on every remote check); and the skip's cause is the check's own error, not
+/// always a non-UTF-8 name, so the message carries it instead of asserting one cause.
+fn warn_scan_skip_once(lib: &Path, e: &anyhow::Error) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    if warned
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(lib.to_path_buf())
+    {
+        eprintln!(
+            "[turbo-lean] warning: skipping an unusable dir under .lake/packages: `{}`: {e:#}",
+            lib.display()
+        );
+    }
+}
+
+/// A dir found only by SCANNING `.lake/packages` (not named by the manifest) is skipped with
+/// a warning when it fails THE SAME check the spawn runs on every pushed entry
+/// (`path_to_utf8_lean_path_entry`: the path's own bytes, plus every ancestor and symlink
+/// hop canonicalized): a leftover folder is not necessarily a dependency, and the downstream
+/// conversion fails hard, so pushing anything that check would refuse — a non-UTF-8 NAME, or
+/// a valid name symlinked into a non-UTF-8 dir alike — would let one stray dir break every
+/// resolve. Manifest-listed packages are pushed unfiltered and still fail hard — they are
+/// declared dependencies.
+fn push_scanned(push: &mut impl FnMut(PathBuf), lib: PathBuf) {
+    match crate::module_builder::path_to_utf8_lean_path_entry(&lib)
+        .and_then(|s| scanned_entry_no_separator(s, "LEAN_PATH"))
+    {
+        Ok(_) => push(lib),
+        Err(e) => warn_scan_skip_once(&lib, &e),
+    }
 }
 
 pub(crate) fn try_resolve_remote_lean_path(
@@ -1120,6 +1302,77 @@ mod slice1b_leanpath_tests {
         Ok(())
     }
 
+    /// `try_build_lean_search_path` is the second `LD_LIBRARY_PATH` builder (module compiles
+    /// run under it); it must agree with `spawn_lake_env` on non-UTF-8 paths: inherited
+    /// entries are split, the valid ABSOLUTE ones kept, the non-UTF-8 and relative ones
+    /// dropped with a warning (a relative entry, `.`/`lib`/a lone space, resolves against the
+    /// loader's cwd, the hazard the split narrows), never the whole value silently emptied
+    /// (the old `if let Ok(env::var(..))` shape).
+    #[cfg(unix)]
+    #[test]
+    fn build_lean_search_path_keeps_valid_inherited_ld_entries_beside_non_utf8_ones() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("ld-inh-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join("keepme"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(dir.join("App.lean"), "def appValue : Nat := 1\n")?;
+        let dir = dir.canonicalize()?;
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let _restore_ld = crate::pack::tests::ScopedEnvVar::unset("LD_LIBRARY_PATH");
+        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+            return Ok(());
+        }
+        let cfg = resolve_project_config(&dir)?;
+        let (_, control_ld) = try_build_lean_search_path(&cfg, false)?;
+        assert!(
+            !control_ld.contains(char::REPLACEMENT_CHARACTER),
+            "control: {control_ld}"
+        );
+        let keep_dir = dir.join("keepme");
+        let mut inherited = keep_dir.as_os_str().as_bytes().to_vec();
+        inherited.extend_from_slice(b":.:lib: :$ORIGIN/../lib:");
+        inherited.extend_from_slice(dir.as_os_str().as_bytes());
+        inherited.extend_from_slice(b"/inh_\xff");
+        std::env::set_var("LD_LIBRARY_PATH", std::ffi::OsStr::from_bytes(&inherited));
+        let (_, mixed_ld) = try_build_lean_search_path(&cfg, false)?;
+        assert!(
+            std::env::split_paths(&mixed_ld).any(|p| p == keep_dir),
+            "the valid inherited entry must be kept: {mixed_ld}"
+        );
+        assert!(
+            !mixed_ld.contains(char::REPLACEMENT_CHARACTER),
+            "the non-UTF-8 inherited entry must be dropped, not converted: {mixed_ld}"
+        );
+        for rel in [".", "lib", " "] {
+            assert!(
+                !std::env::split_paths(&mixed_ld).any(|p| p == Path::new(rel)),
+                "the relative inherited entry {rel:?} must be dropped: {mixed_ld}"
+            );
+        }
+        assert!(
+            mixed_ld.split(':').any(|s| s == "$ORIGIN/../lib"),
+            "a loader-token inherited entry must be kept: {mixed_ld}"
+        );
+        // The untrusted builder ignores inherited values entirely, valid or not.
+        let (_, untrusted_ld) = try_build_lean_search_path(&cfg, true)?;
+        assert!(
+            !std::env::split_paths(&untrusted_ld).any(|p| p == keep_dir),
+            "untrusted builds must not take inherited entries: {untrusted_ld}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn end_to_end_lean_path_utf8_symlink_cwd_and_daemon_mcp_isolation() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
@@ -1188,7 +1441,12 @@ mod slice1b_leanpath_tests {
             let zctx = crate::zygote::try_resolve_zygote_context(&cfg.toolchain, "ext", &with_cwd, &cfg.lean_bin, "Std")?;
             assert!(zctx.lean_path.contains(&caller.join("ext").display().to_string()) && !zctx.lean_path.contains(&shadow.display().to_string()));
             {
-                let _mcp_guard = ScopedCallerEnvGuard::new(Some("ext".into()), Some(caller.clone()));
+                let _mcp_guard = ScopedCallerEnvGuard::new(crate::module_builder::ScopedCallerEnv {
+                    lean_path: Some("ext".into()),
+                    ld_library_path: None,
+                    lean_stack_size_kb: None,
+                    caller_cwd: Some(caller.clone()),
+                });
                 assert_eq!(caller_lean_path_utf8()?, Some(caller.join("ext").display().to_string()));
                 assert_eq!(try_trusted_lean_path_dirs(&cfg)?, vec![caller.join("ext")]);
             }

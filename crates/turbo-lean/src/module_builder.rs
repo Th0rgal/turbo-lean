@@ -11248,6 +11248,7 @@ globs = ["Demo.+"]
             &dummy_tmp.join("App/Main.setup.json"),
             &lp_env,
             &ld_env,
+            "262144",
             true,
             Some(Path::new("/usr/bin/bwrap")),
             1,
@@ -11293,6 +11294,7 @@ globs = ["Demo.+"]
             &dummy_tmp.join("App/Main.setup.json"),
             &lp_env,
             &ld_env,
+            "262144",
             true,
             None,
             1,
@@ -11316,6 +11318,7 @@ globs = ["Demo.+"]
             &dummy_tmp.join("App/Main.setup.json"),
             "/tmp/unbound_evil_lean_path",
             &ld_env,
+            "262144",
             true,
             Some(Path::new("/usr/bin/bwrap")),
             1,
@@ -11327,6 +11330,52 @@ globs = ["Demo.+"]
             "expected unbound search path rejection, got: {}",
             err_bad_lp
         );
+
+        // 7b. The stack size is a PARAMETER, resolved by the caller (on the scheduler's
+        // request thread, where the scoped carry lives) and landing on the child verbatim in
+        // the trusted arm: the builder reads no thread-local, so a pool-thread call cannot
+        // silently fall back to the default behind a forwarded override's back.
+        let cmd_trusted = build_module_compile_command(
+            &cfg,
+            main_untrusted,
+            &dummy_tmp,
+            &dummy_tmp.join("App/Main.olean"),
+            &dummy_tmp.join("App/Main.ilean"),
+            &dummy_tmp.join("App/Main.c"),
+            &dummy_tmp.join("App/Main.setup.json"),
+            &lp_env,
+            &ld_env,
+            "424242",
+            false,
+            None,
+            1,
+        )
+        .unwrap();
+        let stack_env_val = cmd_trusted
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("LEAN_STACK_SIZE_KB"))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().to_string());
+        assert_eq!(
+            stack_env_val.as_deref(),
+            Some("424242"),
+            "the trusted compile command must carry the caller-resolved stack size verbatim"
+        );
+
+        // 7c. A separator-carrying toolchain lib dir fails the module-compile LEAN_PATH
+        // build HARD, naming the dir: LEAN_PATH is this builder's own product, so the same
+        // entry the LD side drops with a warning splits the module search path here and must
+        // refuse instead (one `push_lp` closure guards the root, dep and toolchain pushes).
+        let mut cfg_sep = cfg.clone();
+        cfg_sep.toolchain_lib_lean = proj_dir.join("tc:lib");
+        let err_sep = try_build_lean_search_path(&cfg_sep, true)
+            .expect_err("a ':'-carrying toolchain dir must fail the LEAN_PATH build");
+        let msg_sep = format!("{err_sep:#}");
+        assert!(
+            msg_sep.contains("cannot be a LEAN_PATH entry"),
+            "the hard failure must name the rule: {msg_sep}"
+        );
+        assert!(msg_sep.contains("tc:lib"), "{msg_sep}");
 
         // 8. Execute a real 2-module untrusted build (`Shared.Util` + `App.Main`) through an executable `bwrap` shim.
         let fake_bwrap = ScopedTestBwrapOverride::write_fake_bwrap_script(&dir).unwrap();
@@ -15685,6 +15734,54 @@ root = "Main"
     }
 
     use crate::pack::tests::ScopedEnvVar;
+
+    /// The inherited-value splitter is pure logic over the given bytes, so it is pinned with
+    /// no toolchain and no fixture: absolute UTF-8 entries and — on `LD_LIBRARY_PATH` alone
+    /// — `$ORIGIN` entries pass (bare, braced, or with a tail); empty, relative and
+    /// non-UTF-8 entries are dropped (never converted or kept). `$LIB` and `$PLATFORM` drop
+    /// as relative in every spelling, `${LIB}/x` included — ld.so expands those tokens to
+    /// relative strings (`lib`/`lib64`, a CPU name), only `$ORIGIN` expands to an absolute
+    /// directory. ld.so also splits on SEMICOLONS, so `/abs/semi;rel` is two entries, the
+    /// absolute one kept and `rel` dropped, and a trailing `;` is an empty entry (the cwd
+    /// to the loader), dropped silently. The unbraced `$ORIGIN` counts only before `/` or
+    /// the end of the entry (narrower than glibc's any-non-word-character rule, the safe
+    /// direction): `$ORIGINAL/lib`, `$LIBRARY/x` and `$PLATFORMS` are dropped. On
+    /// `LEAN_PATH` the split follows LEAN's separators — `;` is a literal, and a loader
+    /// token means nothing to the module search — so `/abs/semi;rel` stays one absolute
+    /// entry and every `$ORIGIN` form drops as relative.
+    #[cfg(unix)]
+    #[test]
+    fn split_inherited_utf8_env_entries_keeps_absolute_and_origin_entries() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut value =
+            b"/abs/keep:.:lib: ::$ORIGIN:${ORIGIN}:$ORIGIN/../lib:${ORIGIN}/x:${LIB}/x:/abs/semi;rel:/abs/semi2;:$LIB:$PLATFORM/sub:$ORIGINAL/lib:$LIBRARY/x:$PLATFORMS:"
+                .to_vec();
+        value.extend_from_slice(b"/bad_\xff");
+        let parts = split_inherited_utf8_env_entries(
+            std::ffi::OsStr::from_bytes(&value),
+            "LD_LIBRARY_PATH",
+        );
+        assert_eq!(
+            parts,
+            [
+                "/abs/keep",
+                "$ORIGIN",
+                "${ORIGIN}",
+                "$ORIGIN/../lib",
+                "${ORIGIN}/x",
+                "/abs/semi",
+                "/abs/semi2"
+            ],
+            "kept set mismatch"
+        );
+        let lean_parts =
+            split_inherited_utf8_env_entries(std::ffi::OsStr::from_bytes(&value), "LEAN_PATH");
+        assert_eq!(
+            lean_parts,
+            ["/abs/keep", "/abs/semi;rel", "/abs/semi2;"],
+            "LEAN_PATH kept set mismatch"
+        );
+    }
 
     struct ScopedSchedulerTrace {
         _active: (),

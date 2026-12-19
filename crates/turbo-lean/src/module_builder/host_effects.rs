@@ -756,25 +756,72 @@ pub(crate) fn try_build_lean_search_path(
             vec.push(s);
         }
     };
+    // Every tool-derived LEAN_PATH push is held to the lake-entry rule, HARD, with the
+    // source dir named: LEAN_PATH is this builder's own product, so a `:`-carrying dep lib
+    // dir must fail the build instead of silently splitting into two bogus lookups — the
+    // same disposition the Lake-env spawn gives its declared LEAN_PATH entries. Empties
+    // skip first (`push_unique`'s shape): an unset toolchain dir is nothing to push, not a
+    // corrupt entry. The caller-anchored entries below keep `push_unique`: they are the
+    // caller's values, not this builder's products, and the anchor already shaped them.
+    let push_lp = |vec: &mut Vec<String>, s: String, dir: &Path| -> Result<()> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        if let Some(err) = lake_env_entry_error(&s, "LEAN_PATH") {
+            return Err(anyhow::anyhow!("{}", err.describe(&s, "LEAN_PATH"))
+                .context(format!("`{}` cannot be a LEAN_PATH entry", dir.display())));
+        }
+        if !vec.contains(&s) {
+            vec.push(s);
+        }
+        Ok(())
+    };
+    // Every tool-derived LD push goes through the shared gate (`checked_declared_ld_entry`):
+    // an entry the lake-entry rule rejects — a `;`-carrying package dir, say, legal on disk
+    // and a separator to ld.so — is dropped with the once-per-path warning instead of
+    // fragmenting the loader's search path, the same disposition the Lake-env spawn gives
+    // its declared LD entries. Empties skip BEFORE the gate: `toolchain_lib_lean` and
+    // `toolchain_lib` may legitimately be empty here, and an empty string is nothing to
+    // drop, not an entry to warn about.
+    let push_ld = |vec: &mut Vec<String>, s: String, dir: &Path| {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(s) = checked_declared_ld_entry(s, dir, "a module-compile") {
+            if !vec.contains(&s) {
+                vec.push(s);
+            }
+        }
+    };
+    // An LD-ONLY dir whose path cannot become a UTF-8 entry is DROPPED with the
+    // once-per-path warning, never a hard failure: the library path is best-effort
+    // augmentation (checked_declared_ld_entry's written contract), and the old `?` on
+    // these conversions failed the whole search-path build over exactly the variable
+    // whose own rule drops. Dirs that also feed LEAN_PATH keep the hard conversion
+    // there, where the rule IS hard.
+    let push_ld_dir = |vec: &mut Vec<String>, dir: &Path| match path_to_utf8_env_entry(dir, "LD_LIBRARY_PATH") {
+        Ok(s) => push_ld(vec, s, dir),
+        Err(e) => crate::module_builder::warn_dropped_ld_entry_once(dir, &format!("{e:#}"), "a module-compile"),
+    };
     let root_build = cfg.root_pkg.build_root();
     let root_lib_lean = root_build.join(&cfg.root_pkg.lean_lib_dir);
     let root_native_lib = root_build.join(&cfg.root_pkg.native_lib_dir);
     let root_lib = root_build.join("lib");
     let root_lp = path_to_utf8_lean_path_entry(&root_lib_lean)?;
-    push_unique(&mut lp_parts, root_lp.clone());
-    push_unique(&mut ld_parts, root_native_lib.to_string_lossy().to_string());
-    push_unique(&mut ld_parts, root_lib.to_string_lossy().to_string());
-    push_unique(&mut ld_parts, root_lp);
+    push_lp(&mut lp_parts, root_lp.clone(), &root_lib_lean)?;
+    push_ld_dir(&mut ld_parts, &root_native_lib);
+    push_ld_dir(&mut ld_parts, &root_lib);
+    push_ld(&mut ld_parts, root_lp, &root_lib_lean);
     for dp in &cfg.dep_pkgs {
         let dep_build = dp.build_root();
         let dep_lib_lean = dep_build.join(&dp.lean_lib_dir);
         let dep_native_lib = dep_build.join(&dp.native_lib_dir);
         let dep_lib = dep_build.join("lib");
         let dep_lp = path_to_utf8_lean_path_entry(&dep_lib_lean)?;
-        push_unique(&mut lp_parts, dep_lp.clone());
-        push_unique(&mut ld_parts, dep_native_lib.to_string_lossy().to_string());
-        push_unique(&mut ld_parts, dep_lib.to_string_lossy().to_string());
-        push_unique(&mut ld_parts, dep_lp);
+        push_lp(&mut lp_parts, dep_lp.clone(), &dep_lib_lean)?;
+        push_ld_dir(&mut ld_parts, &dep_native_lib);
+        push_ld_dir(&mut ld_parts, &dep_lib);
+        push_ld(&mut ld_parts, dep_lp, &dep_lib_lean);
     }
     if !is_untrusted {
         if let Some(caller_lp) = caller_lean_path_utf8()? {
@@ -785,24 +832,30 @@ pub(crate) fn try_build_lean_search_path(
         }
     }
     let tc_lp = path_to_utf8_lean_path_entry(&cfg.toolchain_lib_lean)?;
-    if !lp_parts.contains(&tc_lp) {
-        lp_parts.push(tc_lp.clone());
-    }
-    ld_parts.push(tc_lp);
-    ld_parts.push(cfg.toolchain_lib.to_string_lossy().to_string());
+    push_lp(&mut lp_parts, tc_lp.clone(), &cfg.toolchain_lib_lean)?;
+    push_ld(&mut ld_parts, tc_lp, &cfg.toolchain_lib_lean);
+    push_ld_dir(&mut ld_parts, &cfg.toolchain_lib);
     if !is_untrusted {
-        if let Ok(orig_ld) = std::env::var("LD_LIBRARY_PATH") {
-            if !orig_ld.trim().is_empty() {
-                ld_parts.push(orig_ld);
-            }
+        // One decision for both builders: under a scoped caller env this reads the SERVED
+        // client's carried value (the request travels with it), in the daemon outside any
+        // request scope it reads None, so a daemon-served module compile honors the library
+        // path of the caller being served and never the one of whichever client started the
+        // daemon (the serve-time append reads the same decision).
+        if let Some(orig_ld) = crate::module_builder::inherited_ld_library_path() {
+            ld_parts.extend(split_inherited_utf8_env_entries(&orig_ld, "LD_LIBRARY_PATH"));
         }
     }
     Ok((lp_parts.join(":"), ld_parts.join(":")))
 }
 
 pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) -> (String, String) {
-    try_build_lean_search_path(cfg, is_untrusted)
-        .unwrap_or_else(|_| (INVALID_LEAN_PATH_SENTINEL.to_string(), String::new()))
+    try_build_lean_search_path(cfg, is_untrusted).unwrap_or_else(|e| {
+        // The sentinel swallows the error object, so the dir name prints HERE once: a
+        // caller on this wrapper otherwise fails generically per module later — or not at
+        // all, when every module is a CAS hit — with no word about the source dir.
+        eprintln!("[turbo-lean] warning: the module search path did not build: {e:#}");
+        (INVALID_LEAN_PATH_SENTINEL.to_string(), String::new())
+    })
 }
 pub(crate) fn scrub_untrusted_env(cmd: &mut Command) {
     for (k, _) in std::env::vars() {
@@ -1468,6 +1521,7 @@ pub(super) fn build_module_compile_command(
     tmp_setup: &Path,
     lean_path_env: &str,
     ld_library_path_env: &str,
+    lean_stack_size_kb_env: &str,
     is_untrusted: bool,
     bwrap_bin: Option<&Path>,
     compile_pool_size: usize,
@@ -1482,6 +1536,7 @@ pub(super) fn build_module_compile_command(
         tmp_setup,
         lean_path_env,
         ld_library_path_env,
+        lean_stack_size_kb_env,
         is_untrusted,
         bwrap_bin,
         compile_pool_size,
@@ -1500,6 +1555,11 @@ pub(super) fn build_module_compile_command_with_priority(
     tmp_setup: &Path,
     lean_path_env: &str,
     ld_library_path_env: &str,
+    // Resolved ONCE on the request thread, beside the two env strings above, and passed
+    // down like them: this builder runs on the scheduler's POOL threads, where the scoped
+    // caller env (a thread-local) is absent, so a read here would silently fall through to
+    // the daemon arm and drop a daemon-served caller's carried override.
+    lean_stack_size_kb_env: &str,
     is_untrusted: bool,
     bwrap_bin: Option<&Path>,
     active_workers: usize,
@@ -1508,7 +1568,7 @@ pub(super) fn build_module_compile_command_with_priority(
     let stack_kb = if is_untrusted {
         "262144".to_string()
     } else {
-        std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".to_string())
+        lean_stack_size_kb_env.to_string()
     };
     let host_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1724,6 +1784,7 @@ pub(super) fn compile_single_module_staged(
     node: &ModuleNode,
     lean_path_env: &str,
     ld_library_path_env: &str,
+    lean_stack_size_kb_env: &str,
     is_untrusted: bool,
     bwrap_bin: Option<&Path>,
     preserve_lake: bool,
@@ -1736,6 +1797,7 @@ pub(super) fn compile_single_module_staged(
         &node.pkg_root,
         lean_path_env,
         ld_library_path_env,
+        lean_stack_size_kb_env,
         is_untrusted,
         bwrap_bin,
         preserve_lake,
@@ -1752,6 +1814,7 @@ pub(super) fn compile_single_module_staged_with_priority(
     stage_root: &Path,
     lean_path_env: &str,
     ld_library_path_env: &str,
+    lean_stack_size_kb_env: &str,
     is_untrusted: bool,
     bwrap_bin: Option<&Path>,
     preserve_lake: bool,
@@ -1800,6 +1863,7 @@ pub(super) fn compile_single_module_staged_with_priority(
         &tmp_setup,
         lean_path_env,
         ld_library_path_env,
+        lean_stack_size_kb_env,
         is_untrusted,
         bwrap_bin,
         active_workers,
@@ -4217,7 +4281,6 @@ pub(super) fn run_audit_or_replay_batch_worker(
     .map(|r| r.outcomes)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     store_root: &Path,

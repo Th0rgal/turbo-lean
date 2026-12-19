@@ -651,10 +651,11 @@ fn compile_overlay_module(
     node: &ModuleNode,
     lp: &str,
     ld: &str,
+    stack: &str,
     root: &Path,
 ) -> Result<()> {
     let staged = compile_single_module_staged_with_priority(
-        cfg, dag, node, root, lp, ld, false, None, true, 1, false,
+        cfg, dag, node, root, lp, ld, stack, false, None, true, 1, false,
     )?;
     // Publication and rollback both constrain filesystem operations to
     // pkg_root. Never feed this storage-only copy back into the DAG or Lean.
@@ -733,6 +734,7 @@ pub(crate) fn compile_posture_overlay(
     let mapped = |ps: Vec<PathBuf>| ps.iter().map(relocate).collect::<Result<Vec<_>>>();
     let lp = format!("{}:{}", lib.display(), cfg.toolchain_lib_lean.display());
     let ld = format!("{lp}:{}", cfg.toolchain_lib.display());
+    let stack_env = crate::module_builder::resolved_lean_stack_size_kb();
     let mut built = BTreeSet::new();
     let mut objects = BTreeMap::new();
     for name in &source.topological_order {
@@ -808,7 +810,7 @@ pub(crate) fn compile_posture_overlay(
             build_shared_object(cfg, &private, dst, &objs, &private_links)?;
             built.insert(dst.clone());
         }
-        compile_overlay_module(cfg, &private, node, &lp, &ld, root)?;
+        compile_overlay_module(cfg, &private, node, &lp, &ld, &stack_env, root)?;
         if node.needs_co_export {
             objects.insert(name.clone(), build_module_co_export(cfg, node)?);
         }
@@ -894,7 +896,9 @@ fn compile_overlay_modules(
         seeded_node.ilean_path = overlay_lib_dir.join(format!("{rel_slash}.ilean"));
         overlay_dag.nodes.insert(mod_name.clone(), seeded_node);
     }
-    let (base_lp, ld_lp) = build_lean_search_path(cfg, true);
+    // Propagate the lake-entry rule's named error (the sentinel wrapper would drop it).
+    let (base_lp, ld_lp) = crate::module_builder::try_build_lean_search_path(cfg, true)?;
+    let stack_env = crate::module_builder::resolved_lean_stack_size_kb();
     let overlay_lp = format!("{}:{}", overlay_lib_dir.display(), base_lp);
     for mod_name in dirty_mods {
         let orig_node = overlay_dag
@@ -910,7 +914,15 @@ fn compile_overlay_modules(
         node.olean_path = overlay_lib_dir.join(format!("{}.olean", rel_slash));
         node.ilean_path = overlay_lib_dir.join(format!("{}.ilean", rel_slash));
         node.c_path = overlay_ir_dir.join(format!("{}.c", rel_slash));
-        compile_overlay_module(cfg, &overlay_dag, &node, &overlay_lp, &ld_lp, overlay_root)?;
+        compile_overlay_module(
+            cfg,
+            &overlay_dag,
+            &node,
+            &overlay_lp,
+            &ld_lp,
+            &stack_env,
+            overlay_root,
+        )?;
         overlay_dag.nodes.insert(mod_name.clone(), node);
     }
     Ok(overlay_lib_dir)
@@ -924,7 +936,9 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
     let (root_lib_lean, root_ir_dir) = root_output_dirs(cfg);
     fs::create_dir_all(&root_lib_lean)?;
     fs::create_dir_all(&root_ir_dir)?;
-    let (lean_lp, ld_lp) = build_lean_search_path(cfg, false);
+    // Propagate the lake-entry rule's named error (the sentinel wrapper would drop it).
+    let (lean_lp, ld_lp) = crate::module_builder::try_build_lean_search_path(cfg, false)?;
+    let stack_env = crate::module_builder::resolved_lean_stack_size_kb();
     for mod_name in dirty_mods {
         let node = dag
             .nodes
@@ -943,8 +957,9 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
                 let _ = fs::remove_file(&p);
             }
         }
-        let staged =
-            compile_single_module_staged(cfg, dag, node, &lean_lp, &ld_lp, false, None, true, 1)?;
+        let staged = compile_single_module_staged(
+            cfg, dag, node, &lean_lp, &ld_lp, &stack_env, false, None, true, 1,
+        )?;
         let _ = publish_staged_module_compile_output(node, staged)?;
     }
     Ok(())
@@ -5989,7 +6004,15 @@ fn build_project_modules_native_inner(
             fs::create_dir_all(pkg.build_root().join(&pkg.ir_dir))?;
         }
     }
-    let (lean_path_env, ld_library_path_env) = build_lean_search_path(&cfg, is_untrusted);
+    // A `:`-carrying source dir fails HERE with the dir named; the infallible wrapper
+    // would sentinel the whole LEAN_PATH and surface only a generic per-module spawn
+    // failure — or none at all, when every module is a CAS hit.
+    let (lean_path_env, ld_library_path_env) =
+        crate::module_builder::try_build_lean_search_path(&cfg, is_untrusted)?;
+    // Resolved on the request thread: the scheduler's workers run on pool
+    // threads where the scoped caller carry is absent, so the stack size is
+    // decided here, once, and passed down like the two search paths.
+    let lean_stack_size_kb_env = crate::module_builder::resolved_lean_stack_size_kb();
     let bwrap_bin = if is_untrusted {
         probe_bwrap_sandbox(&canon_dir)
     } else {
@@ -6464,6 +6487,7 @@ fn build_project_modules_native_inner(
     let dag_ref = &dag;
     let lp_ref = lean_path_env.as_str();
     let ld_ref = ld_library_path_env.as_str();
+    let stack_ref = lean_stack_size_kb_env.as_str();
     let bwrap_ref = bwrap_bin.as_deref();
     let store_root_ref = store_root_buf.as_path();
 
@@ -6615,6 +6639,7 @@ fn build_project_modules_native_inner(
                     &node.pkg_root,
                     lp_ref,
                     ld_ref,
+                    stack_ref,
                     is_untrusted,
                     bwrap_ref,
                     preserve_lake,

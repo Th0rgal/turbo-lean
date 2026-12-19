@@ -2712,7 +2712,12 @@ fn lean_path_whitespace_is_never_trimmed_across_planners_and_search_paths() -> R
             for bad in ["missing/../rogue", "app/App.lean/../rogue", "sym_file/../rogue", "sym_broken/../rogue"] {
                 assert_eq!(anchor_lean_path_entry_with_base(PathBuf::from(bad), Some(&base))?, base.join(bad));
             }
-            let _sc = crate::module_builder::ScopedCallerEnvGuard::new(Some("missing/../rogue:app/App.lean/../rogue:sym_file/../rogue".into()), Some(base.clone()));
+            let _sc = crate::module_builder::ScopedCallerEnvGuard::new(crate::module_builder::ScopedCallerEnv {
+                lean_path: Some("missing/../rogue:app/App.lean/../rogue:sym_file/../rogue".into()),
+                ld_library_path: None,
+                lean_stack_size_kb: None,
+                caller_cwd: Some(base.clone()),
+            });
             assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty() && matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && BuildCoverage::plan(&cfg, &[], true, true).is_ok());
             drop(_sc);
         }

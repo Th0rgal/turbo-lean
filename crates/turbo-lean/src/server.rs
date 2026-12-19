@@ -1050,7 +1050,19 @@ pub fn serve_cas_http_with_auth(
                     v.get("policy_tags")
                         .cloned()
                         .and_then(|p| {
+                            let is_null = p.is_null();
                             serde_json::from_value::<std::collections::BTreeMap<String, String>>(p)
+                                .map_err(|_| {
+                                    // PRESENT but not a string-to-string map: the empty
+                                    // (untrusted) posture applies below, named once per
+                                    // process. An explicit `null` stays silent — the
+                                    // tolerated nothing-to-send spelling.
+                                    if !is_null {
+                                        crate::zygote::warn_malformed_policy_tags_once(
+                                            "the raw-body peek",
+                                        );
+                                    }
+                                })
                                 .ok()
                         })
                         .or_else(|| {
@@ -1073,27 +1085,33 @@ pub fn serve_cas_http_with_auth(
 
             match (method, path) {
                 ("POST", "/mcp") if local_transport && token_verified => {
-                    #[derive(serde::Deserialize)]
-                    struct McpRequest {
-                        request: serde_json::Value,
-                        project_dir: Option<std::path::PathBuf>,
-                        cache_dir: std::path::PathBuf,
-                        caller_cwd: std::path::PathBuf,
-                        #[serde(default)]
-                        lean_path: Option<String>,
-                    }
-                    let handled = serde_json::from_slice::<McpRequest>(&body).map_err(anyhow::Error::from).and_then(|mut req| {
-                        anyhow::ensure!(req.caller_cwd.is_absolute(), "MCP caller_cwd must be absolute");
-                        crate::module_builder::path_to_utf8_lean_path_entry(&req.caller_cwd)?;
-                        let scoped_lp = req.lean_path.as_deref()
-                            .map(|lp| crate::module_builder::anchor_lean_path_str(lp, Some(&req.caller_cwd)))
+                    // The whole body comes through the ONE shared struct the client
+                    // serializes (`McpForwardBody`, the carry flattened inside it), so
+                    // none of the wire names can drift between the two sides (a renamed
+                    // field used to drop the carry silently under serde's defaults). Its
+                    // `policy_tags` and `timeout_ms` are consumed by the raw-body peeks
+                    // above this match, which serve every POST path; the handler reads
+                    // the rest.
+                    let handled = serde_json::from_slice::<crate::zygote::McpForwardBody>(&body).map_err(anyhow::Error::from).and_then(|mut req| {
+                        anyhow::ensure!(req.carry.caller_cwd.is_absolute(), "MCP caller_cwd must be absolute");
+                        crate::module_builder::path_to_utf8_lean_path_entry(&req.carry.caller_cwd)?;
+                        let scoped_lp = req.carry.lean_path.as_deref()
+                            .map(|lp| crate::module_builder::anchor_lean_path_str(lp, Some(&req.carry.caller_cwd)))
                             .transpose()?;
-                        let _lp_guard = crate::module_builder::ScopedCallerEnvGuard::new(scoped_lp, Some(req.caller_cwd.clone()));
-                        let explicit_project_dir = normalize_mcp_workspace(&mut req.request, req.project_dir.as_deref(), &req.caller_cwd);
+                        let _lp_guard = crate::module_builder::ScopedCallerEnvGuard::new(crate::module_builder::ScopedCallerEnv {
+                            lean_path: scoped_lp,
+                            // Carried as sent: the serve-side consumers re-split the library
+                            // path through the same keep rule the client filtered with, so a
+                            // raw request from another client degrades to its valid subset.
+                            ld_library_path: req.carry.ld_library_path.take(),
+                            lean_stack_size_kb: req.carry.lean_stack_size_kb.take(),
+                            caller_cwd: Some(req.carry.caller_cwd.clone()),
+                        });
+                        let explicit_project_dir = normalize_mcp_workspace(&mut req.request, req.project_dir.as_deref(), &req.carry.caller_cwd);
                         apply_mcp_timeout(&mut req.request, request_timeout_ms);
                         Ok(crate::mcp::handle_mcp_jsonrpc_request(
                             &req.request,
-                            explicit_project_dir.as_deref().or(Some(&req.caller_cwd)),
+                            explicit_project_dir.as_deref().or(Some(&req.carry.caller_cwd)),
                             Some(&req.cache_dir),
                         ))
                     });

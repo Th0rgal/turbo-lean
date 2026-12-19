@@ -651,6 +651,230 @@ mod check_ownership {
         Ok(())
     }
 
+    /// `spawn_lake_env` builds `LD_LIBRARY_PATH` from tool-derived dirs only; the inherited
+    /// value is appended at serve time (the spawn and serve phases below pin each half). The
+    /// env map is `String -> String`, so a non-UTF-8 path cannot be represented, and the two
+    /// package sources split by trust: a MANIFEST-LISTED package fails the spawn hard (the
+    /// manifest phase), a scan-only `.lake/packages` dir with an unrepresentable NAME is
+    /// skipped with a warning on both variables — never converted with `to_string_lossy`
+    /// into a U+FFFD entry that names no directory — as is one whose name carries `:` (the
+    /// list separator cannot be an ENTRY; joined, it would fragment and fail the whole
+    /// resolve), while a `;` name splits the variables on the separator rule (KEPT on
+    /// `LEAN_PATH`, which Lean splits on `:` only; skipped on `LD_LIBRARY_PATH`, which
+    /// ld.so splits on `;` too), and the symlinked stray SPLITS the two
+    /// variables: dropped on `LEAN_PATH` (the full symlink-chasing rule) and KEPT on
+    /// `LD_LIBRARY_PATH` (the string rule; the loader resolves symlinks itself). A non-UTF-8
+    /// INHERITED entry is dropped at serve time with a warning, keeping the valid entries
+    /// beside it (the old `env::var(..).unwrap_or_default()` silently emptied them all). The
+    /// scan fixtures give their packages `.lake/build/lib/lean` so both variables' scan arms
+    /// see them; the manifest fixture pins the declared-dependency hard failure, whose
+    /// first-firing arm is the `LEAN_PATH` side's (collect validates every manifest
+    /// package's lib dir, existing or not, before the LD loops run) — the LD manifest arm is
+    /// the same rule's backstop on its own variable.
+    #[cfg(unix)]
+    #[test]
+    fn ld_library_path_sources_split_between_spawn_and_serve() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("ld-utf8-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join(".lake/packages"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(dir.join("App.lean"), "def appValue : Nat := 1\n")?;
+        let dir = dir.canonicalize()?;
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let _restore_ld = crate::pack::tests::ScopedEnvVar::unset("LD_LIBRARY_PATH");
+        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+            return Ok(());
+        }
+        // Control: no package dir, no inherited value, no lossy entry.
+        let control = spawn_lake_env(&dir)?;
+        assert!(
+            !control["LD_LIBRARY_PATH"].contains(char::REPLACEMENT_CHARACTER),
+            "control: {}",
+            control["LD_LIBRARY_PATH"]
+        );
+        // The inherited value is PER PROCESS and never cached: spawn's map must not carry it
+        // (a cached map would freeze the first caller's library path), and serving appends
+        // the current process's filtered value: the valid entry kept, the non-UTF-8 entry
+        // dropped with a warning (the old env::var(..).unwrap_or_default() silently emptied
+        // them all), and the empty entry dropped too (implicit cwd to the loader).
+        let keep_dir = dir.join("keepme");
+        fs::create_dir_all(&keep_dir)?;
+        let mut inherited = keep_dir.as_os_str().as_bytes().to_vec();
+        inherited.extend_from_slice(b"::");
+        inherited.extend_from_slice(dir.as_os_str().as_bytes());
+        inherited.extend_from_slice(b"/inh_\xff");
+        std::env::set_var("LD_LIBRARY_PATH", std::ffi::OsStr::from_bytes(&inherited));
+        let mut mixed = spawn_lake_env(&dir)?;
+        assert!(
+            !std::env::split_paths(&mixed["LD_LIBRARY_PATH"]).any(|p| p == keep_dir),
+            "spawn must not cache the per-process inherited value: {}",
+            mixed["LD_LIBRARY_PATH"]
+        );
+        assert!(
+            !mixed["LD_LIBRARY_PATH"].contains(char::REPLACEMENT_CHARACTER),
+            "spawn's tool-derived value must carry no lossy entry: {}",
+            mixed["LD_LIBRARY_PATH"]
+        );
+        serve_lake_env(&mut mixed)?;
+        assert!(
+            std::env::split_paths(&mixed["LD_LIBRARY_PATH"]).any(|p| p == keep_dir),
+            "serving must append the valid inherited entry: {}",
+            mixed["LD_LIBRARY_PATH"]
+        );
+        assert!(
+            !mixed["LD_LIBRARY_PATH"].contains(char::REPLACEMENT_CHARACTER),
+            "the non-UTF-8 inherited entry must be dropped, not converted: {}",
+            mixed["LD_LIBRARY_PATH"]
+        );
+        assert!(
+            !mixed["LD_LIBRARY_PATH"].contains("::") && !mixed["LD_LIBRARY_PATH"].ends_with(':'),
+            "the empty inherited entry (implicit cwd to the loader) must be dropped: {}",
+            mixed["LD_LIBRARY_PATH"]
+        );
+        std::env::remove_var("LD_LIBRARY_PATH");
+        // Inside the daemon the process's own inherited value belongs to whichever client
+        // started it, not the client being served (no LD_LIBRARY_PATH travels with a
+        // request), so the serve appends nothing there rather than freeze a stranger's
+        // library path into every answer.
+        let mut daemon_served = spawn_lake_env(&dir)?;
+        std::env::set_var("LD_LIBRARY_PATH", &keep_dir);
+        std::env::set_var("TURBO_LEAN_DAEMON", "1");
+        let serve_res = serve_lake_env(&mut daemon_served);
+        std::env::remove_var("TURBO_LEAN_DAEMON");
+        std::env::remove_var("LD_LIBRARY_PATH");
+        serve_res?;
+        assert!(
+            !std::env::split_paths(&daemon_served["LD_LIBRARY_PATH"]).any(|p| p == keep_dir),
+            "the daemon must not append its own process's inherited value: {}",
+            daemon_served["LD_LIBRARY_PATH"]
+        );
+        // A non-UTF-8 folder under .lake/packages that no manifest lists is scan-only: BOTH
+        // sides skip it with a warning instead of failing every resolve — the LD scan when it
+        // holds a built .lake/build/lib, and the LEAN_PATH scan when it holds a built
+        // lib/lean. (A manifest-listed package keeps the hard failure on both sides.)
+        let mut raw = dir.as_os_str().as_bytes().to_vec();
+        raw.extend_from_slice(b"/.lake/packages/d\xff");
+        let pkg = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+        fs::create_dir_all(pkg.join(".lake/build/lib/lean"))?;
+        assert!(
+            !dir.join("lake-manifest.json").exists(),
+            "fixture: no manifest may name the stray package"
+        );
+        let scanned = spawn_lake_env(&dir)?;
+        for var in ["LD_LIBRARY_PATH", "LEAN_PATH"] {
+            assert!(
+                !scanned[var].contains(char::REPLACEMENT_CHARACTER),
+                "a scan-only non-UTF-8 package dir must be skipped, not pushed lossily on {var}: {}",
+                scanned[var]
+            );
+        }
+        assert!(
+            !std::env::split_paths(&scanned["LD_LIBRARY_PATH"]).any(|p| p == pkg.join(".lake/build/lib")),
+            "the skipped package dir must not be on LD_LIBRARY_PATH: {}",
+            scanned["LD_LIBRARY_PATH"]
+        );
+        // A stray dir whose NAME is valid but which is symlinked INTO a non-UTF-8 dir must
+        // be skipped by the same rule — the skip and the hard check after it share
+        // path_to_utf8_lean_path_entry. A string-only skip passes this one, the spawn's own
+        // check then fails, and with self-healing rows that would refuse the project
+        // permanently: the exact outcome the skip exists to prevent.
+        let mut rawt = dir.as_os_str().as_bytes().to_vec();
+        rawt.extend_from_slice(b"/stray_target_\xff");
+        let stray_target = PathBuf::from(std::ffi::OsStr::from_bytes(&rawt));
+        fs::create_dir_all(stray_target.join(".lake/build/lib/lean"))?;
+        std::os::unix::fs::symlink(&stray_target, dir.join(".lake/packages/straylink"))?;
+        let linked = spawn_lake_env(&dir)?;
+        assert!(
+            !linked["LEAN_PATH"].contains("straylink"),
+            "a valid-name stray symlinked into a non-UTF-8 dir must be skipped on LEAN_PATH: {}",
+            linked["LEAN_PATH"]
+        );
+        assert!(
+            !linked["LEAN_PATH"].contains(char::REPLACEMENT_CHARACTER),
+            "{}",
+            linked["LEAN_PATH"]
+        );
+        // The LD side KEEPS the stray: its rule is string-only (valid UTF-8 bytes), and the
+        // loader resolves symlinks itself, so the validly named link is usable there while
+        // LEAN_PATH's symlink-chasing rule drops it. This pins the deliberate difference.
+        assert!(
+            std::env::split_paths(&linked["LD_LIBRARY_PATH"])
+                .any(|p| p == dir.join(".lake/packages/straylink/.lake/build/lib")),
+            "the validly named stray must STAY on LD_LIBRARY_PATH (the string rule): {}",
+            linked["LD_LIBRARY_PATH"]
+        );
+        // A stray dir whose NAME contains ':' — legal on Linux, but the path-list SEPARATOR —
+        // is skipped on BOTH variables: it is perfectly valid UTF-8, so the UTF-8 checks pass
+        // it, but joined into either variable it splits back out as fragments (one relative),
+        // and the spawn's absolute backstop would then fail the WHOLE resolve over a folder
+        // no manifest lists. The resolve must instead succeed without it.
+        fs::create_dir_all(dir.join(".lake/packages/we:ird/.lake/build/lib/lean"))?;
+        let coloned = spawn_lake_env(&dir)?;
+        assert!(
+            !coloned["LEAN_PATH"].contains("we:ird"),
+            "a ':'-named stray must be skipped on LEAN_PATH: {}",
+            coloned["LEAN_PATH"]
+        );
+        assert!(
+            !coloned["LD_LIBRARY_PATH"].contains("we:ird"),
+            "a ':'-named stray must be skipped on LD_LIBRARY_PATH: {}",
+            coloned["LD_LIBRARY_PATH"]
+        );
+        fs::remove_dir_all(dir.join(".lake/packages/we:ird"))?;
+        // A stray NAME with ';' SPLITS the two variables the way the symlinked stray does,
+        // on the separator rule instead of the symlink rule: Lean splits LEAN_PATH on ':'
+        // only, so the entry is usable there and KEPT, while ld.so splits LD_LIBRARY_PATH
+        // on ';' too, so the LD scan skips it.
+        fs::create_dir_all(dir.join(".lake/packages/we;ird/.lake/build/lib/lean"))?;
+        let semi = spawn_lake_env(&dir)?;
+        assert!(
+            std::env::split_paths(&semi["LEAN_PATH"])
+                .any(|p| p == dir.join(".lake/packages/we;ird/.lake/build/lib/lean")),
+            "a ';'-named stray is a valid LEAN_PATH entry and must be KEPT there: {}",
+            semi["LEAN_PATH"]
+        );
+        assert!(
+            !semi["LD_LIBRARY_PATH"].contains("we;ird"),
+            "a ';'-named stray must be skipped on LD_LIBRARY_PATH (ld.so splits on ';'): {}",
+            semi["LD_LIBRARY_PATH"]
+        );
+        fs::remove_dir_all(dir.join(".lake/packages/we;ird"))?;
+        // A MANIFEST-LISTED package resolving into a non-UTF-8 dir fails the spawn hard: a
+        // declared dependency is not skippable. The LEAN_PATH arm fires first by
+        // construction — collect_project_lean_lib_dirs validates every manifest package's
+        // lib dir, existing or not, before the LD loops run — and the LD manifest arm is
+        // the same trust rule's backstop on its own variable, unreachable for a whole-dir
+        // non-UTF-8 package exactly because this arm runs first.
+        // Last phase: the manifest changes every later spawn in this fixture.
+        let mut rawm = dir.as_os_str().as_bytes().to_vec();
+        rawm.extend_from_slice(b"/mani_target_\xff");
+        let mani_target = PathBuf::from(std::ffi::OsStr::from_bytes(&rawm));
+        fs::create_dir_all(mani_target.join(".lake/build/lib"))?;
+        std::os::unix::fs::symlink(&mani_target, dir.join(".lake/packages/manidep"))?;
+        fs::write(
+            dir.join("lake-manifest.json"),
+            r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"git","name":"manidep","inherited":false,"scope":""}]}"#,
+        )?;
+        let err = spawn_lake_env(&dir)
+            .expect_err("a manifest-listed package in a non-UTF-8 dir must fail the spawn");
+        assert!(
+            format!("{err:#}").contains("non-UTF8 LEAN_PATH is unsupported"),
+            "the declared-dependency failure fires on the LEAN_PATH arm first: {err:#}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_optout_installed_toolchain_env_child() -> Result<()> {
         use crate::worktree_test_support::snapshot;

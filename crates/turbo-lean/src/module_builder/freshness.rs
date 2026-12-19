@@ -670,14 +670,34 @@ pub(crate) enum ImportSite {
 
 pub(crate) const INVALID_LEAN_PATH_SENTINEL: &str = "\0__TURBO_INVALID_NON_UTF8_LEAN_PATH__\0";
 
-thread_local! {
-    static SCOPED_CALLER_ENV: std::cell::RefCell<Option<(Option<String>, Option<PathBuf>)>> = const { std::cell::RefCell::new(None) };
+/// The per-request caller environment a daemon serve answers under: the values the CLIENT
+/// process sent with its request, held on this thread for the request's duration so every
+/// per-process read inside the serve answers with the SERVED caller's values instead of the
+/// daemon's own (those belong to whichever client spawned the daemon). `lean_path` plus
+/// `caller_cwd` anchor the caller's module search path; `ld_library_path` is the client's
+/// split-filtered library path (absolute and `$ORIGIN` entries only, `:`-joined, so the
+/// serve-side re-split is a no-op); `lean_stack_size_kb` is the client's stack override. A
+/// None field means the client carried no value — never "fall through to this process's
+/// env". These four fields are the WHOLE carry: every other environment read a serve makes
+/// (`LEAN_NUM_THREADS`, `TURBO_LEAN_MODULE_TIMEOUT_SECS`) is deliberately still per
+/// process, so widening the carry means a field here, a funnel send, and a request field —
+/// never a quiet extra thread-local.
+#[derive(Clone)]
+pub(crate) struct ScopedCallerEnv {
+    pub(crate) lean_path: Option<String>,
+    pub(crate) ld_library_path: Option<String>,
+    pub(crate) lean_stack_size_kb: Option<String>,
+    pub(crate) caller_cwd: Option<PathBuf>,
 }
 
-pub(crate) struct ScopedCallerEnvGuard(Option<(Option<String>, Option<PathBuf>)>);
+thread_local! {
+    static SCOPED_CALLER_ENV: std::cell::RefCell<Option<ScopedCallerEnv>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct ScopedCallerEnvGuard(Option<ScopedCallerEnv>);
 impl ScopedCallerEnvGuard {
-    pub(crate) fn new(lean_path: Option<String>, caller_cwd: Option<PathBuf>) -> Self {
-        Self(SCOPED_CALLER_ENV.with(|c| c.replace(Some((lean_path, caller_cwd)))))
+    pub(crate) fn new(env: ScopedCallerEnv) -> Self {
+        Self(SCOPED_CALLER_ENV.with(|c| c.replace(Some(env))))
     }
 }
 impl Drop for ScopedCallerEnvGuard {
@@ -692,9 +712,74 @@ pub(crate) fn apply_scoped_caller_lean_path(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+/// The inherited `LD_LIBRARY_PATH` to fold into a built or served env, decided in ONE place
+/// so the two builders that use it cannot disagree: under a scoped caller env it is the
+/// SERVED client's carried value (the request travels with the client's split-filtered
+/// library path beside its `LEAN_PATH`, so a daemon-served run honors the same libraries a
+/// local run would); in the daemon outside any request scope it is None (the process's own
+/// value belongs to whichever client spawned the daemon, and no caller is being answered);
+/// and in an ordinary process it is that process's own value.
+pub(crate) fn inherited_ld_library_path() -> Option<std::ffi::OsString> {
+    if let Some(scoped) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return scoped.ld_library_path.map(std::ffi::OsString::from);
+    }
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
+        return None;
+    }
+    std::env::var_os("LD_LIBRARY_PATH")
+}
+
+/// The `LEAN_STACK_SIZE_KB` to apply to a built or served env, the stack-size twin of the
+/// library-path decision above: the SERVED client's carried override under a scoped caller
+/// env, None in the daemon outside any request scope (the daemon's own value is its spawning
+/// client's, which the process being served never set), and this process's own value
+/// otherwise. Callers fold None to the default, so an un-scoped daemon path runs the
+/// default instead of the first client's stale override.
+pub(crate) fn inherited_lean_stack_size_kb() -> Option<String> {
+    if let Some(scoped) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return scoped.lean_stack_size_kb;
+    }
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
+        return None;
+    }
+    std::env::var("LEAN_STACK_SIZE_KB").ok()
+}
+
+/// The resolved serve-time stack size with the default applied — the string the module
+/// compile commands take as a PARAMETER, resolved on the REQUEST thread beside the
+/// search-path strings: the scheduler's pool threads have no scoped caller env to read, so
+/// a read made there would silently fall through to the daemon arm and drop a daemon-served
+/// caller's carried override.
+pub(crate) fn resolved_lean_stack_size_kb() -> String {
+    // The carried value is caller input crossing a process boundary, validated at this ONE
+    // chokepoint: a NUL-carrying value fails every spawn in the request at env insertion,
+    // and an exported-but-empty or non-numeric one is no override Lean can read — both
+    // passed through before, because the default applied only on None. A trimmed positive
+    // integer passes; anything else falls back to the default with a once-per-process
+    // warning naming the value.
+    match inherited_lean_stack_size_kb() {
+        Some(raw) => {
+            let v = raw.trim();
+            if v.parse::<u64>().is_ok_and(|n| n > 0) {
+                v.to_string()
+            } else {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "[turbo-lean] warning: ignoring invalid LEAN_STACK_SIZE_KB {raw:?}; using the default 262144"
+                    );
+                }
+                "262144".to_string()
+            }
+        }
+        None => "262144".to_string(),
+    }
+}
+
 pub(crate) fn default_lean_path_anchor_cwd() -> Result<Option<PathBuf>> {
-    if let Some((_, cwd_opt)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
-        return Ok(cwd_opt);
+    if let Some(scoped) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return Ok(scoped.caller_cwd);
     }
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
         return Ok(None);
@@ -716,6 +801,223 @@ pub(crate) fn path_to_utf8_lean_path_entry(p: &Path) -> Result<String> {
         }
     }
     Ok(p.to_str().unwrap().to_owned())
+}
+
+/// Convert a dir the tool itself derives (project, package or toolchain lib dirs) into a `var`
+/// entry. The env maps are `String -> String`, so a non-UTF-8 path cannot be represented
+/// there; this checks exactly that the path's own bytes are valid UTF-8 and otherwise fails
+/// closed, instead of pushing a lossy (U+FFFD) entry that names no directory. That is a weaker
+/// check than `path_to_utf8_lean_path_entry`'s (no NUL or symlink-target chasing), and enough
+/// for `LD_LIBRARY_PATH`: the entry string is what the map must represent, and the dynamic
+/// loader treats entries as raw bytes and resolves symlinks itself, while the `LEAN_PATH`
+/// checker's extra steps guard Lean's own path handling. The message names the path, not only
+/// the variable: the cause is a dir on disk, not something the user set. Inherited values are
+/// not vetted this way; see `split_inherited_utf8_env_entries`.
+pub(crate) fn path_to_utf8_env_entry(p: &Path, var: &str) -> Result<String> {
+    p.to_str()
+        .map(str::to_owned)
+        .with_context(|| format!("non-UTF8 path cannot be put on {var}: {}", p.display()))
+}
+
+/// The separators that fragment an entry of `var` at consumption time: Lean splits
+/// `LEAN_PATH` (and `LEAN_SRC_PATH`) on `:`; the dynamic loader splits `LD_LIBRARY_PATH` on
+/// `:` AND `;` (glibc's ld.so treats both as separators). The first element is always `:`,
+/// the separator every consumer shares.
+pub(crate) fn path_list_separators(var: &str) -> &'static [char] {
+    if var == "LD_LIBRARY_PATH" {
+        &[':', ';']
+    } else {
+        &[':']
+    }
+}
+
+/// An `$ORIGIN` loader-token entry (brace form included): ld.so expands `$ORIGIN` to the
+/// loading object's own ABSOLUTE directory, so such an entry never resolves against the cwd
+/// although `is_absolute` is false for it. `$LIB` and `$PLATFORM` get no exemption: ld.so
+/// expands those to RELATIVE strings (`lib` or `lib64`, a CPU name), so an entry led by one
+/// is a relative path with extra steps; inside an absolute entry (`/usr/$LIB`) they ride
+/// through on `is_absolute`. The unbraced form here counts only before `/` or the end of
+/// the entry — NARROWER than glibc, which ends an unbraced token at any character outside
+/// `[A-Za-z0-9_]` — so a form like `$ORIGIN-libs` reads as relative; rejecting is the safe
+/// direction, since a rejected entry never adds a search path. `$ORIGINAL/lib` is not a
+/// token at all and reads the same way.
+pub(crate) fn is_loader_token_entry(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix("$ORIGIN") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return true;
+        }
+    }
+    s.starts_with("${ORIGIN}")
+}
+
+/// Why a search-path entry is unusable for its variable; `lake_env_entry_error` is the one
+/// place that decides. Sites choose their own DISPOSITION around it — fail the resolve
+/// (`LEAN_PATH` is the resolve's product), drop with a warning (`LD_LIBRARY_PATH` is
+/// best-effort augmentation; a scan-only stray is not a dependency), or drop silently (an
+/// inherited empty) — and `describe` is the shared wording for the sites that keep the
+/// plain sentence, so no two of them drift apart.
+pub(crate) enum LakeEnvEntryError {
+    Empty,
+    Nul,
+    Separator(char),
+    Relative,
+}
+
+impl LakeEnvEntryError {
+    pub(crate) fn describe(&self, entry: &str, var: &str) -> String {
+        // Neutral wording, deliberately: the same rule runs in the Lake-env spawn AND the
+        // module-compile builder, so "Lake env" here pointed a toolchain or dependency
+        // error at the wrong subsystem. The callers' own contexts name the source.
+        match self {
+            Self::Empty => format!("{var} entry is empty"),
+            Self::Nul => format!("{var} entry contains a NUL byte"),
+            Self::Separator(sep) => format!(
+                "{var} entry contains `{sep}`, one of its list separators: `{entry}`"
+            ),
+            Self::Relative => format!("{var} entry must be absolute: `{entry}`"),
+        }
+    }
+}
+
+/// THE lake-entry rule, in one place so no two sites can disagree: an entry of `var` is
+/// usable when it is non-empty, carries no NUL byte, carries none of `var`'s own list
+/// separators (`path_list_separators`), and is an absolute path — or, on `LD_LIBRARY_PATH`
+/// only, an `$ORIGIN` loader-token entry (`is_loader_token_entry`; the token means nothing
+/// to Lean's module search, so on `LEAN_PATH` it is a relative dir named `$ORIGIN...`).
+/// The callers: the spawn's declared pushes and final backstop, the cache-form validator,
+/// the `.lake/packages` scan skips, the module-compile builder's pushes, and the
+/// inherited-value splitter below.
+/// UTF-8 is a precondition, not a clause: callers hold a `&str` because the OS-string
+/// boundary (`path_to_utf8_env_entry`, `path_to_utf8_lean_path_entry`, the splitter's
+/// conversion) already failed or dropped a non-UTF-8 value with its own named reason.
+/// Why empties fail: the tool-derived builders never produce one (`spawn_lake_env` joins
+/// validated non-empty entries), so an empty element in a cached row is corruption; and
+/// Lean's own search-path parse KEEPS an empty element, making a module lookup through it a
+/// relative path against the cwd — the exact hazard the absolute clause exists for (the
+/// loader reads an empty `LD_LIBRARY_PATH` entry as the cwd the same way). The splitter
+/// alone drops an inherited empty SILENTLY (a trailing `:` in an exported value is routine,
+/// not a defect to warn about); every other site treats empty as invalid.
+pub(crate) fn lake_env_entry_error(entry: &str, var: &str) -> Option<LakeEnvEntryError> {
+    if entry.is_empty() {
+        return Some(LakeEnvEntryError::Empty);
+    }
+    if entry.contains('\0') {
+        return Some(LakeEnvEntryError::Nul);
+    }
+    if let Some(sep) = entry.chars().find(|c| path_list_separators(var).contains(c)) {
+        return Some(LakeEnvEntryError::Separator(sep));
+    }
+    if !Path::new(entry).is_absolute()
+        && !(var == "LD_LIBRARY_PATH" && is_loader_token_entry(entry))
+    {
+        return Some(LakeEnvEntryError::Relative);
+    }
+    None
+}
+
+/// Gate a tool-derived `LD_LIBRARY_PATH` entry through the lake-entry rule: Some(entry) to
+/// push, None when the rule rejected it — dropped with the once-per-path warning, never a
+/// hard failure, because the library path is best-effort augmentation where `LEAN_PATH` is
+/// the resolve's product (a separator-carrying package root fails there first, through the
+/// package's own lean-lib entry). Shared by the Lake-env spawn's declared pushes and the
+/// module-compile builder's, so the two cannot disagree on what a servable LD entry is;
+/// `builder` names which of the two dropped the entry in the warning, so a reader of the
+/// line knows whether a resolve or a module compile lost it.
+pub(crate) fn checked_declared_ld_entry(s: String, dir: &Path, builder: &str) -> Option<String> {
+    match lake_env_entry_error(&s, "LD_LIBRARY_PATH") {
+        None => Some(s),
+        Some(e) => {
+            warn_dropped_ld_entry_once(dir, &e.describe(&s, "LD_LIBRARY_PATH"), builder);
+            None
+        }
+    }
+}
+
+/// Warn once per path per process about a declared dir whose `LD_LIBRARY_PATH` entry was
+/// dropped (`checked_declared_ld_entry`'s reject arm). Once per path for the same reason
+/// the scan skip's warning is: the builders re-run on every fresh resolve and module
+/// compile. The dedup is keyed by path alone, so when both builders drop the same dir the
+/// first to run names itself and the second stays quiet — one line per hazard, not one per
+/// builder.
+pub(crate) fn warn_dropped_ld_entry_once(dir: &Path, reason: &str, builder: &str) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if warned
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(dir.to_path_buf())
+    {
+        eprintln!(
+            "[turbo-lean] warning: dropping {builder} LD_LIBRARY_PATH entry: `{}`: {reason}",
+            dir.display()
+        );
+    }
+}
+
+/// Split an INHERITED `var` value into entries, keeping the ones the lake-entry rule
+/// (`lake_env_entry_error`) admits. An inherited value is not a vetted input the way the
+/// tool's own dirs are: one stray entry in a caller's shell must not turn every build into
+/// an error (and must not silently empty the valid entries beside it, which is what
+/// `env::var(..).unwrap_or_default()` did). A dropped non-UTF-8 or relative entry is named
+/// in a warning, once per process per (variable, entry). Empty entries are dropped
+/// deliberately and silently: a trailing `:` in an exported value is routine, and an empty
+/// entry means the cwd to the loader — the relative hazard again. The value splits on ALL
+/// of `var`'s separators: kept whole, `/opt/lib;rel` would read as one absolute
+/// `LD_LIBRARY_PATH` entry here while the loader still searches `rel` from the cwd.
+pub(crate) fn split_inherited_utf8_env_entries(
+    value: &std::ffi::OsStr,
+    var: &str,
+) -> Vec<String> {
+    static WARNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, std::ffi::OsString)>>,
+    > = std::sync::OnceLock::new();
+    let warn_once = |reason: &str, p: &std::path::Path| {
+        let newly_seen = WARNED
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .map(|mut seen| seen.insert((var.to_owned(), p.as_os_str().to_os_string())))
+            .unwrap_or(true);
+        if newly_seen {
+            eprintln!(
+                "[turbo-lean] warning: dropping a {reason} inherited {var} entry: {}",
+                p.display()
+            );
+        }
+    };
+    // `split_paths` handles `:`, the separator every consumer shares; the variable's EXTRA
+    // separators (the loader's `;`; none for LEAN_PATH, where `;` is a literal) split here.
+    let extra: &[char] = match path_list_separators(var) {
+        [_, rest @ ..] => rest,
+        [] => &[],
+    };
+    let mut parts = Vec::new();
+    for p in std::env::split_paths(value) {
+        match p.to_str() {
+            Some(s) => {
+                for piece in s.split(|c: char| extra.contains(&c)) {
+                    match lake_env_entry_error(piece, var) {
+                        None => parts.push(piece.to_owned()),
+                        Some(LakeEnvEntryError::Empty) => {}
+                        Some(LakeEnvEntryError::Relative) => {
+                            warn_once("relative", Path::new(piece));
+                        }
+                        // Unreachable from real env input (an env value cannot carry a NUL
+                        // byte, and every separator was just split on), kept total so a new
+                        // rule clause cannot slip through here silently.
+                        Some(LakeEnvEntryError::Nul) => {
+                            warn_once("NUL-carrying", Path::new(piece));
+                        }
+                        Some(LakeEnvEntryError::Separator(_)) => {
+                            warn_once("separator-carrying", Path::new(piece));
+                        }
+                    }
+                }
+            }
+            None => warn_once("non-UTF8", &p),
+        }
+    }
+    parts
 }
 
 pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Path>) -> Result<PathBuf> {
@@ -767,8 +1069,8 @@ pub(crate) fn anchor_lean_path_str(raw: &str, base_opt: Option<&Path>) -> Result
 static INITIAL_CALLER_LEAN_PATH: std::sync::OnceLock<(Option<std::ffi::OsString>, Option<String>)> = std::sync::OnceLock::new();
 
 pub(crate) fn raw_caller_lean_path_os() -> Option<std::ffi::OsString> {
-    if let Some((lp_opt, _)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
-        return lp_opt.map(std::ffi::OsString::from);
+    if let Some(scoped) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return scoped.lean_path.map(std::ffi::OsString::from);
     }
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() { return None; }
     let cur = std::env::var_os("LEAN_PATH");
@@ -780,8 +1082,11 @@ pub(crate) fn raw_caller_lean_path_os() -> Option<std::ffi::OsString> {
 }
 
 pub(crate) fn caller_lean_path_utf8() -> Result<Option<String>> {
-    if let Some((lp_opt, cwd_opt)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
-        return lp_opt.map(|raw| anchor_lean_path_str(&raw, cwd_opt.as_deref())).transpose();
+    if let Some(scoped) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return scoped
+            .lean_path
+            .map(|raw| anchor_lean_path_str(&raw, scoped.caller_cwd.as_deref()))
+            .transpose();
     }
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
         return Ok(None);
