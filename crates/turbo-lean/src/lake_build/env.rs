@@ -53,6 +53,28 @@ pub(crate) fn detect_toolchain(project_dir: &Path) -> String {
     "leanprover/lean4:v4.36.0".to_string()
 }
 
+/// Every entry a Lake env carries must be absolute BEFORE anything is cached or served: a
+/// relative entry would be checked against one directory and resolved by Lean against another
+/// (whatever cwd the consuming process has), and a cached relative entry would serve on the
+/// first call and fail on every later hit. All of `spawn_lake_env`'s entries derive from the
+/// project dir or the toolchain root, so making the project dir absolute makes them absolute:
+/// canonicalize when possible, keep an absolute path on canonicalize failure, absolutize a
+/// relative one against the cwd, and fail closed when neither works.
+fn absolute_project_dir(project_dir: &Path) -> Result<PathBuf> {
+    match project_dir.canonicalize() {
+        Ok(p) => Ok(p),
+        Err(_) if project_dir.is_absolute() => Ok(project_dir.to_path_buf()),
+        Err(_) => std::env::current_dir()
+            .map(|cwd| cwd.join(project_dir))
+            .with_context(|| {
+                format!(
+                    "project dir `{}` is relative and the process cwd is unreadable, so no absolute Lake env can be built",
+                    project_dir.display()
+                )
+            }),
+    }
+}
+
 pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
     crate::module_builder::ensure_caller_lean_path_utf8()?;
     let tc = detect_toolchain(project_dir);
@@ -62,9 +84,7 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
         .parent()
         .and_then(Path::parent)
         .context("Missing toolchain prefix")?;
-    let canon_proj = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let canon_proj = absolute_project_dir(project_dir)?;
     let tc_lib_lean = tc_root.join("lib/lean");
     let tc_lib = tc_root.join("lib");
 
@@ -127,15 +147,34 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
         "LEAN_STACK_SIZE_KB".to_string(),
         std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".to_string()),
     );
+    // Backstop for the absolute-entries contract above: nothing relative may leave this
+    // function, whatever source produced it, because callers cache this map as is.
+    for p in
+        crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&env_map["LEAN_PATH"]))
+    {
+        anyhow::ensure!(
+            p.is_absolute(),
+            "Lake env LEAN_PATH entry must be absolute: `{}`",
+            p.display()
+        );
+    }
     Ok(env_map)
 }
 
-pub(crate) fn try_merge_caller_lean_path(env_map: &mut HashMap<String, String>) -> Result<()> {
-    let Some(caller_lp) = crate::module_builder::caller_lean_path_utf8()? else {
+/// The caller-merge half of `serve_lake_env`: fold the caller's `LEAN_PATH` into the env's,
+/// reusing the validated `(path, entry)` pairs instead of re-walking the project entries.
+/// The caller value is resolved ONCE by the caller and passed in, so one serve cannot read
+/// the environment twice and act on two different values.
+fn merge_caller_lean_path_entries(
+    env_map: &mut HashMap<String, String>,
+    project_pairs: &[(PathBuf, String)],
+    caller_lp: Option<&str>,
+) -> Result<()> {
+    let Some(caller_lp) = caller_lp else {
         return Ok(());
     };
     let caller_dirs: Vec<PathBuf> =
-        crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&caller_lp)).collect();
+        crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(caller_lp)).collect();
     if caller_dirs.is_empty() {
         return Ok(());
     }
@@ -147,18 +186,21 @@ pub(crate) fn try_merge_caller_lean_path(env_map: &mut HashMap<String, String>) 
             dst.push(s);
         }
     };
-    for p in crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(entry)) {
-        let anchored = crate::module_builder::anchor_lean_path_entry(p)?;
-        let s = crate::module_builder::path_to_utf8_lean_path_entry(&anchored)?;
-        let dst = if tc_lib.as_deref().is_some_and(|tc| crate::zygote::is_toolchain_dir_match(&anchored, Some(tc))) {
+    for (anchored, s) in project_pairs {
+        let dst = if tc_lib.as_deref().is_some_and(|tc| crate::zygote::is_toolchain_dir_match(anchored, Some(tc))) {
             &mut tc_tail
         } else {
             &mut merged
         };
-        push_unique(dst, s);
+        push_unique(dst, s.clone());
     }
+    // One base read, tolerating a missing cwd: an all-absolute caller LEAN_PATH must merge
+    // under a deleted cwd the way the project half already survives one; only a relative
+    // caller entry still needs the base, and errors through the anchor when there is none.
+    let caller_base = crate::module_builder::default_lean_path_anchor_cwd().ok().flatten();
     for p in caller_dirs {
-        let anchored = crate::module_builder::anchor_lean_path_entry(p)?;
+        let anchored =
+            crate::module_builder::anchor_lean_path_entry_with_base(p, caller_base.as_deref())?;
         push_unique(&mut merged, crate::module_builder::path_to_utf8_lean_path_entry(&anchored)?);
     }
     for s in tc_tail {
@@ -168,8 +210,26 @@ pub(crate) fn try_merge_caller_lean_path(env_map: &mut HashMap<String, String>) 
     Ok(())
 }
 
+/// Sentinel-on-error wrapper for envs handed out OUTSIDE the resolvers (a fresh
+/// `spawn_lake_env` result, whose entries are absolute by construction). With no caller
+/// `LEAN_PATH` this is a no-op, as it always was: the env was validated when it was built,
+/// and callers that never merge must not start paying the walk or turning validation errors
+/// into the sentinel. The caller value is read once.
 pub(crate) fn merge_caller_lean_path(env_map: &mut HashMap<String, String>) {
-    if try_merge_caller_lean_path(env_map).is_err() {
+    let res = (|| -> Result<()> {
+        let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
+        let has_caller_entries = caller_lp.as_deref().is_some_and(|lp| {
+            crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(lp))
+                .next()
+                .is_some()
+        });
+        if !has_caller_entries {
+            return Ok(());
+        }
+        let pairs = validate_project_lean_path_entries(env_map)?;
+        merge_caller_lean_path_entries(env_map, &pairs, caller_lp.as_deref())
+    })();
+    if res.is_err() {
         env_map.insert(
             "LEAN_PATH".to_string(),
             crate::module_builder::INVALID_LEAN_PATH_SENTINEL.to_string(),
@@ -581,6 +641,75 @@ pub(crate) fn auto_hardlink_worktree_oleans_from_main_repo(project_dir: &Path) -
     linked
 }
 
+/// Validate a served Lake env's own `LEAN_PATH` entries and return them with the path each
+/// names. `serve_lake_env` runs this on every serve, caller `LEAN_PATH` or not: an entry can
+/// stop being usable after it was cached (a lib dir replaced by a symlink to a non-UTF-8
+/// dir, say), and whether the env is served must depend on the env's validity, not on
+/// whether the caller happens to have a `LEAN_PATH` set (the caller-merge was the only
+/// re-check before, so exactly that dependence existed). Every entry must be absolute —
+/// `spawn_lake_env` guarantees that before anything is cached, so one rule covers hits and
+/// misses alike, and a served env's raw string always names the directory that was checked.
+/// The disk check is one `canonicalize` per entry on a built tree (the fast path), and an
+/// entry whose leaf is not built yet goes through `path_to_utf8_lean_path_entry`, the same
+/// check the spawn uses (every existing ancestor canonicalized, symlink hops on the missing
+/// components chased), so a DANGLING symlink chain to a non-UTF-8 target fails here before a
+/// later build makes the leaf real, a hit and a miss answer by one rule, and a hit stays
+/// near the resolver doc's "< 0.2 ms".
+fn validate_project_lean_path_entries(
+    env_map: &HashMap<String, String>,
+) -> Result<Vec<(PathBuf, String)>> {
+    let Some(entry) = env_map.get("LEAN_PATH") else {
+        return Ok(Vec::new());
+    };
+    let mut pairs = Vec::new();
+    for p in crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(entry)) {
+        let entry_label = p.display().to_string();
+        let pair = (|| -> Result<(PathBuf, String)> {
+            anyhow::ensure!(
+                p.to_str().is_some_and(|s| !s.contains('\0')),
+                "non-UTF8 LEAN_PATH is unsupported"
+            );
+            anyhow::ensure!(p.is_absolute(), "Lake env LEAN_PATH entry must be absolute");
+            // One rule for hits and misses: a built entry canonicalizes in one syscall, and
+            // an unbuilt leaf falls back to the spawn's own check, which canonicalizes every
+            // existing ancestor and chases symlink hops on the missing components — a string
+            // read of one hop's target is not enough, since a valid-UTF-8 link can point
+            // through further hops into a non-UTF-8 dir.
+            match fs::canonicalize(&p) {
+                Ok(canon) => {
+                    anyhow::ensure!(
+                        canon.to_str().is_some_and(|s| !s.contains('\0')),
+                        "non-UTF8 LEAN_PATH is unsupported"
+                    );
+                }
+                Err(_) => {
+                    crate::module_builder::path_to_utf8_lean_path_entry(&p)?;
+                }
+            }
+            let s = p
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("non-UTF8 LEAN_PATH is unsupported"))?;
+            Ok((p, s))
+        })()
+        .with_context(|| {
+            format!("project Lake env LEAN_PATH entry `{entry_label}` is not usable")
+        })?;
+        pairs.push(pair);
+    }
+    Ok(pairs)
+}
+
+/// The one way a resolved Lake env reaches a caller: validate the env's own entries, then
+/// merge the caller's `LEAN_PATH` when one is set. Every serve site goes through here so
+/// neither half can be skipped on one path and kept on another. The caller value is read
+/// once, up front.
+pub(crate) fn serve_lake_env(env_map: &mut HashMap<String, String>) -> Result<()> {
+    let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
+    let pairs = validate_project_lean_path_entries(env_map)?;
+    merge_caller_lean_path_entries(env_map, &pairs, caller_lp.as_deref())
+}
+
 /// Resolve `LEAN_PATH` and environment variables once via SQLite `lake_env_cache` (< 0.2 ms),
 /// shared `/dev/shm/turbo-lean-staging/lake_env_v1_<key>.json`, or static installed-toolchain paths.
 pub(crate) fn resolve_lake_env(
@@ -596,7 +725,7 @@ pub(crate) fn resolve_lake_env(
 
     if let Some(mut cached) = store.get_lake_env(&project_key)? {
         sanitize_toolchain_env(&canon_dir, &mut cached)?;
-        try_merge_caller_lean_path(&mut cached)?;
+        serve_lake_env(&mut cached)?;
         return Ok((cached, true));
     }
 
@@ -610,7 +739,7 @@ pub(crate) fn resolve_lake_env(
             if !env_map.is_empty() {
                 let _ = store.put_lake_env(&project_key, &env_map);
                 sanitize_toolchain_env(&canon_dir, &mut env_map)?;
-                try_merge_caller_lean_path(&mut env_map)?;
+                serve_lake_env(&mut env_map)?;
                 return Ok((env_map, false));
             }
         }
@@ -624,7 +753,7 @@ pub(crate) fn resolve_lake_env(
         let _ = store.put_lake_env(&project_key, &env_map);
     }
     sanitize_toolchain_env(&canon_dir, &mut env_map)?;
-    try_merge_caller_lean_path(&mut env_map)?;
+    serve_lake_env(&mut env_map)?;
     Ok((env_map, false))
 }
 
@@ -636,7 +765,7 @@ pub(crate) fn resolve_or_share_lake_env(
     crate::module_builder::ensure_caller_lean_path_utf8()?;
     if let Some(mut m) = store.get_lake_env(env_key)? {
         sanitize_toolchain_env(canon_dir, &mut m)?;
-        try_merge_caller_lean_path(&mut m)?;
+        serve_lake_env(&mut m)?;
         return Ok(Some((m, false)));
     }
     let shm_env_path = store.fast_staging_dir().join(format!(
@@ -648,7 +777,7 @@ pub(crate) fn resolve_or_share_lake_env(
         if let Ok(mut env_map) = serde_json::from_slice::<HashMap<String, String>>(&bytes) {
             if !env_map.is_empty() {
                 sanitize_toolchain_env(canon_dir, &mut env_map)?;
-                try_merge_caller_lean_path(&mut env_map)?;
+                serve_lake_env(&mut env_map)?;
                 return Ok(Some((env_map, true)));
             }
         }
@@ -659,7 +788,7 @@ pub(crate) fn resolve_or_share_lake_env(
             let _ = crate::shm_cache::atomic_write_shm(&shm_env_path, &bytes);
         }
         sanitize_toolchain_env(canon_dir, &mut env_map)?;
-        try_merge_caller_lean_path(&mut env_map)?;
+        serve_lake_env(&mut env_map)?;
         return Ok(Some((env_map, true)));
     }
     Ok(None)
@@ -948,6 +1077,48 @@ mod slice1b_leanpath_tests {
         resolve_olean_along_search_dirs, resolve_project_config, split_lean_path_entries,
         try_build_lean_search_path, try_trusted_lean_path_dirs, ImportSite, ScopedCallerEnvGuard,
     };
+
+    /// `spawn_lake_env`'s project-dir normalization never returns a relative path: the
+    /// entries it mints derive from this value, and a relative one would be cached raw and
+    /// then rejected on every hit (the serve rule is absolute-only).
+    #[test]
+    fn absolute_project_dir_never_returns_relative() -> Result<()> {
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "s1b-absdir-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let base = dir.canonicalize()?;
+        // An existing dir canonicalizes.
+        assert_eq!(absolute_project_dir(&base)?, base);
+        // A missing relative path is absolutized against the cwd instead of passing through.
+        let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
+        std::env::set_current_dir(&base)?;
+        let out = absolute_project_dir(Path::new("no-such-proj"))?;
+        assert!(out.is_absolute(), "got relative: {}", out.display());
+        assert_eq!(out, base.join("no-such-proj"));
+        // A missing ABSOLUTE path passes through as itself.
+        assert_eq!(
+            absolute_project_dir(&base.join("also-missing"))?,
+            base.join("also-missing")
+        );
+        // A missing relative path under a DELETED cwd fails closed instead of minting a
+        // relative project root.
+        let doomed = base.join("doomed");
+        fs::create_dir_all(&doomed)?;
+        std::env::set_current_dir(&doomed)?;
+        fs::remove_dir(&doomed)?;
+        let err = absolute_project_dir(Path::new("no-such-proj"));
+        drop(cwd_guard);
+        assert!(
+            format!("{:#}", err.expect_err("deleted cwd must fail closed"))
+                .contains("no absolute Lake env can be built")
+        );
+        Ok(())
+    }
 
     #[test]
     fn end_to_end_lean_path_utf8_symlink_cwd_and_daemon_mcp_isolation() -> Result<()> {

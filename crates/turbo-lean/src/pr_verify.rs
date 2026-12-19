@@ -14832,9 +14832,14 @@ pub fn run_pr_verify_command(
                     batch_to_publish.clear();
                     if matches!(cross_res, Ok(None)) {
                         if !is_untrusted && env_vars.is_empty() {
-                            if let Ok((ev, _)) = resolve_lake_env(store, &canon_dir) {
-                                env_vars = ev;
-                            }
+                            // Unreachable today (every trusted arm above fills `env_vars`),
+                            // but if this re-fill ever runs, a swallowed resolve error would
+                            // hand the shard runner an empty map, and that falls back to the
+                            // CALLER's LEAN_PATH — the same defect the eval gate closes. Fail
+                            // closed like `eval` does.
+                            let (ev, _) = resolve_lake_env(store, &canon_dir)
+                                .context("Failed to resolve Lake environment for the PR cross-check shard: fail-closed verify gate")?;
+                            env_vars = ev;
                         }
                         let lb = if env_vars.is_empty() {
                             lean_bin.clone()
@@ -14983,16 +14988,21 @@ pub fn run_pr_verify_command(
                         .or_else(|| pack::ensure_local_zygote_daemon(store, &env_vars))
                 };
                 if !is_untrusted && local_zygote_url.is_none() && env_vars.is_empty() {
-                    if let Ok((mut ev, _)) = resolve_lake_env(store, &canon_dir) {
-                        if !verification_trust.extra_ro_olean_dirs.is_empty() {
-                            let lp = prepend_standalone_dirs(
-                                resolve_remote_lean_path(&canon_dir, Some(&ev)),
-                                &verification_trust.extra_ro_olean_dirs,
-                            );
-                            ev.insert("LEAN_PATH".to_string(), lp);
-                        }
-                        env_vars = ev;
+                    // Unreachable today (every trusted arm above fills `env_vars`), but if
+                    // this re-fill ever runs, a swallowed resolve error would hand the
+                    // per-file shard runs an empty map, and that falls back to the CALLER's
+                    // LEAN_PATH — the same defect the eval gate closes. Fail closed like
+                    // `eval` does.
+                    let (mut ev, _) = resolve_lake_env(store, &canon_dir)
+                        .context("Failed to resolve Lake environment for the PR file shards: fail-closed verify gate")?;
+                    if !verification_trust.extra_ro_olean_dirs.is_empty() {
+                        let lp = prepend_standalone_dirs(
+                            resolve_remote_lean_path(&canon_dir, Some(&ev)),
+                            &verification_trust.extra_ro_olean_dirs,
+                        );
+                        ev.insert("LEAN_PATH".to_string(), lp);
                     }
+                    env_vars = ev;
                 }
                 let store_root = store.root.as_path();
                 type PrFileVerifyResult = Result<(

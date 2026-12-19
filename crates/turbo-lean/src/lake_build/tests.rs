@@ -336,6 +336,277 @@ mod check_ownership {
         Ok(())
     }
 
+    /// A cache hit re-validates the env's own `LEAN_PATH` entries whether or not the caller
+    /// has a `LEAN_PATH` set: a cached entry that has since become a symlink to a non-UTF-8
+    /// dir is rejected with context naming that entry, so whether a project env is served
+    /// depends on the env's validity, never on the caller's environment. The re-check anchors
+    /// with no caller-cwd base, so a RELATIVE cached entry is rejected outright (checking it
+    /// against whichever caller hits a shared cache would validate a different dir than the
+    /// raw string Lean later resolves) and a hit under a DELETED process cwd succeeds the way
+    /// a miss does. The user-visible half lives in `tests/daemon_lifecycle.rs`
+    /// (`eval_fails_closed_when_the_project_lake_env_does_not_resolve`).
+    #[cfg(unix)]
+    #[test]
+    fn cached_lake_env_revalidates_project_lib_entries_on_every_hit() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("lakeenv-reval-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join(".lake/build/lib/lean"))?;
+        fs::create_dir_all(dir.join(".lake/packages"))?;
+        fs::create_dir_all(dir.join("caller/ext"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(dir.join("App.lean"), "def appValue : Nat := 1\n")?;
+        let dir = dir.canonicalize()?;
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+            return Ok(());
+        }
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let lib = dir.join(".lake/build/lib/lean");
+        let seeded = spawn_lake_env(&dir)?;
+        assert!(
+            std::env::split_paths(&seeded["LEAN_PATH"]).any(|p| p == lib),
+            "fixture: the project lib dir is not on the seeded LEAN_PATH: {}",
+            seeded["LEAN_PATH"]
+        );
+        for p in std::env::split_paths(&seeded["LEAN_PATH"]) {
+            assert!(
+                p.is_absolute(),
+                "spawn_lake_env must emit absolute entries: {}",
+                p.display()
+            );
+        }
+        // Seed the SQLite cache directly, so no shared staging dir is written.
+        let key = TurboStore::compute_lake_env_key(&dir);
+        store.put_lake_env(&key, &seeded)?;
+        // Control: a clean cache hit is served.
+        let (served, hit) = resolve_lake_env(&store, &dir)?;
+        assert!(hit, "the seeded env must be served from the SQLite cache");
+        assert!(
+            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == lib),
+            "the clean cached entry must be served: {}",
+            served["LEAN_PATH"]
+        );
+        let mut raw = dir.as_os_str().as_bytes().to_vec();
+        raw.extend_from_slice(b"/lib_\xff");
+        let non_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+        fs::create_dir_all(&non_utf8)?;
+        fs::remove_dir(&lib)?;
+        std::os::unix::fs::symlink(&non_utf8, &lib)?;
+        // With no caller LEAN_PATH: the cache hit itself re-validates and fails, naming the
+        // entry that stopped being usable.
+        let err = resolve_lake_env(&store, &dir)
+            .expect_err("the cached non-UTF-8 entry must be rejected with no caller LEAN_PATH");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("project Lake env LEAN_PATH entry"), "{msg}");
+        assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
+        // With a caller LEAN_PATH: same rejection.
+        std::env::set_var("LEAN_PATH", dir.join("caller/ext"));
+        let err = resolve_lake_env(&store, &dir)
+            .expect_err("with a caller LEAN_PATH the cached non-UTF-8 entry must be rejected");
+        assert!(
+            format!("{err:#}").contains("non-UTF8 LEAN_PATH is unsupported"),
+            "{err:#}"
+        );
+        std::env::remove_var("LEAN_PATH");
+        // A RELATIVE cached entry is rejected naming the entry and the real rule: the served
+        // env keeps the raw string, so no cwd could make the check honest.
+        let mut rel_env = seeded.clone();
+        rel_env.insert("LEAN_PATH".to_string(), "rel/lib".to_string());
+        store.put_lake_env(&key, &rel_env)?;
+        let err = resolve_lake_env(&store, &dir)
+            .expect_err("a relative cached entry must be rejected on the cache hit");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("project Lake env LEAN_PATH entry `rel/lib`"), "{msg}");
+        assert!(msg.contains("Lake env LEAN_PATH entry must be absolute"), "{msg}");
+        // A hit under a DELETED process cwd behaves like a miss: the project half reads no
+        // cwd, and an all-absolute caller LEAN_PATH merges without one too.
+        fs::remove_file(&lib)?;
+        fs::create_dir_all(&lib)?;
+        store.put_lake_env(&key, &seeded)?;
+        let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
+        let doomed = dir.join("doomed-cwd");
+        fs::create_dir_all(&doomed)?;
+        std::env::set_current_dir(&doomed)?;
+        fs::remove_dir(&doomed)?;
+        let served_res = resolve_lake_env(&store, &dir);
+        std::env::set_var("LEAN_PATH", dir.join("caller/ext"));
+        let served_caller_res = resolve_lake_env(&store, &dir);
+        std::env::remove_var("LEAN_PATH");
+        drop(cwd_guard);
+        let (served, hit) = served_res?;
+        assert!(hit, "the restored env must be served from the cache under a deleted cwd");
+        assert!(
+            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == lib),
+            "the absolute cached entry must survive a deleted cwd: {}",
+            served["LEAN_PATH"]
+        );
+        let (served_caller, hit_caller) = served_caller_res?;
+        assert!(hit_caller, "the caller-merge hit must also survive a deleted cwd");
+        assert!(
+            std::env::split_paths(&served_caller["LEAN_PATH"]).any(|p| p == dir.join("caller/ext")),
+            "an absolute caller entry must merge under a deleted cwd: {}",
+            served_caller["LEAN_PATH"]
+        );
+        Ok(())
+    }
+
+    /// The serve validation is pure filesystem logic, so it is pinned with no toolchain: the
+    /// absolute rule, the symlink-to-non-UTF-8 rejection, the nearest-existing-ancestor walk
+    /// for an unbuilt leaf, and the deleted-cwd tolerance of both halves.
+    #[cfg(unix)]
+    #[test]
+    fn serve_lake_env_validates_without_a_toolchain() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use,
+        // and a fixture under the SHARED temp dir races the audit_spec tests, which point
+        // TMPDIR at a directory they later delete (see pack/tests.rs).
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("serve-noolc-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join("good"))?;
+        fs::create_dir_all(dir.join("caller"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let dir = dir.canonicalize()?;
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let good = dir.join("good");
+        // Control: an absolute, existing entry is served as is with no caller LEAN_PATH.
+        let mut env = HashMap::from([(
+            "LEAN_PATH".to_string(),
+            good.to_string_lossy().into_owned(),
+        )]);
+        serve_lake_env(&mut env)?;
+        assert_eq!(env["LEAN_PATH"], good.to_string_lossy());
+        // A relative entry is rejected naming the rule, caller LEAN_PATH or not.
+        let mut env = HashMap::from([("LEAN_PATH".to_string(), "rel/lib".to_string())]);
+        let msg = format!("{:#}", serve_lake_env(&mut env).expect_err("relative must fail"));
+        assert!(msg.contains("Lake env LEAN_PATH entry must be absolute"), "{msg}");
+        assert!(msg.contains("`rel/lib`"), "{msg}");
+        // A symlink to a non-UTF-8 dir is rejected.
+        let mut raw = dir.as_os_str().as_bytes().to_vec();
+        raw.extend_from_slice(b"/bad_\xff");
+        let non_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+        fs::create_dir_all(&non_utf8)?;
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&non_utf8, &link)?;
+        let mut env = HashMap::from([(
+            "LEAN_PATH".to_string(),
+            link.to_string_lossy().into_owned(),
+        )]);
+        let msg = format!("{:#}", serve_lake_env(&mut env).expect_err("bad symlink must fail"));
+        assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
+        // An entry whose leaf is NOT built yet, behind the same symlink, is rejected through
+        // its nearest existing ancestor instead of passing on the canonicalize failure.
+        let unbuilt = link.join("lib/lean");
+        let mut env = HashMap::from([(
+            "LEAN_PATH".to_string(),
+            unbuilt.to_string_lossy().into_owned(),
+        )]);
+        let msg = format!("{:#}", serve_lake_env(&mut env).expect_err("unbuilt leaf must fail"));
+        assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
+        // A DANGLING symlink to a non-UTF-8 target is rejected too: nothing on the entry's
+        // path exists to canonicalize, so each missing component's own symlink target is
+        // read, and a later build must not be the first thing to realize the bad path.
+        let mut rawmiss = dir.as_os_str().as_bytes().to_vec();
+        rawmiss.extend_from_slice(b"/missing_\xff/build");
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(
+            PathBuf::from(std::ffi::OsStr::from_bytes(&rawmiss)),
+            &dangling,
+        )?;
+        let mut env = HashMap::from([(
+            "LEAN_PATH".to_string(),
+            dangling.join("lib/lean").to_string_lossy().into_owned(),
+        )]);
+        let msg = format!(
+            "{:#}",
+            serve_lake_env(&mut env).expect_err("a dangling non-UTF-8 symlink must fail")
+        );
+        assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
+        // A MULTI-HOP dangling chain: the entry's first missing component is a symlink whose
+        // TARGET STRING is valid UTF-8, but a hop on that target's own path resolves into a
+        // non-UTF-8 dir. A string read of the first hop's target passes this one, so the
+        // check must chase the hops the way the spawn's does.
+        let mut rawbad = dir.as_os_str().as_bytes().to_vec();
+        rawbad.extend_from_slice(b"/hops/bad_\xff");
+        let bad_hop_dir = PathBuf::from(std::ffi::OsStr::from_bytes(&rawbad));
+        fs::create_dir_all(&bad_hop_dir)?;
+        std::os::unix::fs::symlink(&bad_hop_dir, dir.join("hops/hop"))?;
+        let chain = dir.join("chain");
+        std::os::unix::fs::symlink(dir.join("hops/hop/build"), &chain)?;
+        let mut env = HashMap::from([(
+            "LEAN_PATH".to_string(),
+            chain.join("lib/lean").to_string_lossy().into_owned(),
+        )]);
+        let msg = format!(
+            "{:#}",
+            serve_lake_env(&mut env).expect_err("a multi-hop dangling chain must fail")
+        );
+        assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
+        // Both halves tolerate a deleted cwd when every entry is absolute: the project half
+        // reads no cwd, and the caller half reads it once, tolerating the failure.
+        let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
+        let doomed = dir.join("doomed");
+        fs::create_dir_all(&doomed)?;
+        std::env::set_current_dir(&doomed)?;
+        fs::remove_dir(&doomed)?;
+        std::env::set_var("LEAN_PATH", dir.join("caller"));
+        let mut env = HashMap::from([(
+            "LEAN_PATH".to_string(),
+            good.to_string_lossy().into_owned(),
+        )]);
+        let res = serve_lake_env(&mut env);
+        std::env::remove_var("LEAN_PATH");
+        drop(cwd_guard);
+        res?;
+        assert!(
+            std::env::split_paths(&env["LEAN_PATH"]).any(|p| p == dir.join("caller")),
+            "an absolute caller entry must merge under a deleted cwd: {}",
+            env["LEAN_PATH"]
+        );
+        Ok(())
+    }
+
+    /// `merge_caller_lean_path` is a no-op without caller LEAN_PATH entries, as it was before
+    /// this change: envs outside the resolvers were validated when they were built, and a
+    /// caller that never merges must not start paying the walk or get the sentinel for it.
+    /// With caller entries set, the serve validation runs and a failure is the sentinel.
+    #[test]
+    fn merge_caller_lean_path_is_a_noop_without_caller_entries() -> Result<()> {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        // Even a bogus relative entry is left alone when the caller has no LEAN_PATH: the
+        // no-op must not validate.
+        let mut env = HashMap::from([("LEAN_PATH".to_string(), "rel/bogus".to_string())]);
+        merge_caller_lean_path(&mut env);
+        assert_eq!(env["LEAN_PATH"], "rel/bogus");
+        // With a caller LEAN_PATH set, the same env fails validation and becomes the sentinel.
+        std::env::set_var("LEAN_PATH", std::env::temp_dir());
+        merge_caller_lean_path(&mut env);
+        std::env::remove_var("LEAN_PATH");
+        assert_eq!(
+            env["LEAN_PATH"],
+            crate::module_builder::INVALID_LEAN_PATH_SENTINEL
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn cached_lake_environments_cannot_supply_verifier_executables() -> Result<()> {
