@@ -8757,6 +8757,8 @@ impl SourceImports {
         }
         #[cfg(test)]
         SOURCE_IMPORT_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.set(c.get() + 1));
         let (mut out, mut watched) = (SourceImports { read_all: true, ..Default::default() }, Vec::new());
         let started = crate::zygote::wall_clock_ns();
         for root in &roots {
@@ -8854,6 +8856,13 @@ thread_local! {
 
 #[cfg(test)]
 pub(super) static SOURCE_IMPORT_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// The walks `SourceImports::of_packages` ran on this thread: exact while other tests walk in
+    /// parallel, which the process-wide count is not.
+    pub(super) static SOURCE_IMPORT_WALKS_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// One library name claim of `LeanLib.isLocalModule`, by module path components.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16109,14 +16118,19 @@ mod tests {
         let rels = |si: &SourceImports| { let mut v: Vec<String> = si.rels.iter().filter(|r| *r != "Init").cloned().collect(); v.sort(); v };
         // Aged, so the walk below is memoized.
         std::thread::sleep(std::time::Duration::from_millis(2300));
+        let walks = || SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.get());
+        let w0 = walks();
         let si = SourceImports::of_packages([root.as_path()]);
         assert!(si.read_all, "a dangling non-module link must not make the walk incomplete");
         assert_eq!(rels(&si), ["Foo"]);
+        SourceImports::of_packages([root.as_path()]);
+        assert_eq!(walks() - w0, 1, "control: the aged walk is memoized, so the next miss is the watch's doing");
         assert!(!si.may_import_package(&base.0.join("nonexistent-dep"), None), "resolution stays precise");
         // The link's target appears outside the root (the root's own directory does not change).
         fs::create_dir_all(outside.join("gone"))?;
         fs::write(outside.join("gone/T.lean"), "import Bar\n")?;
         assert_eq!(rels(&SourceImports::of_packages([root.as_path()])), ["Bar", "Foo"], "the memo must see the target appear");
+        assert_eq!(walks() - w0, 2, "the appeared target is a memo miss");
         // A dangling link named like a module file stays unknown.
         let modular = base.0.join("modular");
         fs::create_dir_all(&modular)?;
