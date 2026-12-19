@@ -6336,6 +6336,13 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                             "text" => input.text = parse_toml_bool(&val_accum)?,
                             "filter" if ext.is_some() => (input.extension, input.extensions) = ext.unwrap(),
                             other => {
+                                // CantModel reaches no stock-lake fallback here. On the ROOT the
+                                // refusal is fatal before any trusted stock-lake run: every such
+                                // caller in `pr_verify` parses the root config first and propagates
+                                // its error, so the guard's warn-and-run arm never sees it. On a
+                                // dependency it is recorded on the input, where the workspace
+                                // inputs digest refuses it, and the ownership clear below leaves
+                                // the package's outputs unowned.
                                 pkg.output_ownership_known = false;
                                 unsupported_lake_field(&mut input.unsupported, is_root_pkg, RefusalClass::CantModel, format!("Unsupported `{}` field `{} := {}` in {} at line {} (only `path`, `text` and `filter := .extension \"<ext>\"`)", if input.is_dir { "input_dir" } else { "input_file" }, other, val_accum, lean_path.display(), line_no))?;
                             }

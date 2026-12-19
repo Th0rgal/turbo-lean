@@ -6541,8 +6541,11 @@ fn statement_toolchain_command(
                 // fail-closed arm, the lexical guard's wrap) warns and lets the trusted
                 // stock lake run. Every unclassified failure stays fatal: I/O, permission,
                 // a malformed manifest, every soundness refusal, the refused-dep check
-                // above. The test is `anyhow`'s own downcast: a `.context`-attached marker
-                // is no `Error::source` link, so `chain()` would never see it.
+                // above. An unfetched workspace is none of these: an absent manifest reads
+                // as no packages, and a manifest entry whose directory is not checked out
+                // is skipped here and by the refused-dep check, so stock lake fetches it.
+                // The test is `anyhow`'s own downcast, which finds the marker whether it is
+                // the error itself or sits under context a caller added.
                 Err(e)
                     if e.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>()
                         .is_some() =>
