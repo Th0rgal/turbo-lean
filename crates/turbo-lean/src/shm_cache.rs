@@ -459,16 +459,24 @@ where
     .expect("blocking with_shm_flock always returns Some")
 }
 
-/// Strip `# ...` comments from a TOML line while tracking 5-state TOML 1.0 quotes (`"..."`, `"""..."""`, `'...'`, `'''...'''`).
-pub fn strip_toml_comment_state<'a>(line: &'a str, q: &mut u8) -> &'a str {
-    let (b, mut i) = (line.as_bytes(), 0);
+/// One pass of the 5-state TOML 1.0 quote scanner (`"..."`, `"""..."""`, `'...'`,
+/// `'''...'''`; backslash escapes in the basic forms) over `line`, starting from `q` and
+/// leaving it at the line's end state. Answers the comment-cut prefix (the text before an
+/// unquoted `#`) and that prefix's unquoted `[` minus `]` delta. The comment strip and
+/// the bracket count MUST agree on what is quoted — as two copies of the state machine
+/// they drift, and one copy deciding the cut while the other counts its brackets is
+/// exactly where a bracket inside a string gets counted — so both reads are THIS pass.
+fn scan_toml_line<'a>(line: &'a str, q: &mut u8) -> (&'a str, i32) {
+    let (b, mut i, mut d) = (line.as_bytes(), 0usize, 0i32);
     while i < b.len() {
         match *q {
             0 if b[i..].starts_with(b"\"\"\"") => { *q = 2; i += 3; continue; }
             0 if b[i..].starts_with(b"'''") => { *q = 4; i += 3; continue; }
             0 if b[i] == b'"' => *q = 1,
             0 if b[i] == b'\'' => *q = 3,
-            0 if b[i] == b'#' => return &line[..i],
+            0 if b[i] == b'#' => return (&line[..i], d),
+            0 if b[i] == b'[' => d += 1,
+            0 if b[i] == b']' => d -= 1,
             1 | 2 if b[i] == b'\\' => { i += if i + 1 < b.len() { 2 } else { 1 }; continue; }
             1 if b[i] == b'"' => *q = 0,
             3 if b[i] == b'\'' => *q = 0,
@@ -482,7 +490,12 @@ pub fn strip_toml_comment_state<'a>(line: &'a str, q: &mut u8) -> &'a str {
         }
         i += 1;
     }
-    line
+    (line, d)
+}
+
+/// Strip `# ...` comments from a TOML line while tracking 5-state TOML 1.0 quotes (`"..."`, `"""..."""`, `'...'`, `'''...'''`).
+pub fn strip_toml_comment_state<'a>(line: &'a str, q: &mut u8) -> &'a str {
+    scan_toml_line(line, q).0
 }
 
 pub fn strip_toml_comment(line: &str) -> &str {
@@ -523,34 +536,174 @@ pub fn parse_relaxed_toml_string_array(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// A line that can ONLY be a `[section]` / `[[section]]` header, never an array element:
+/// bare/dotted-key grammar between the brackets, and not a shape that also reads as a
+/// TOML literal. In VALID TOML a bare word is no array element at all, so inside an open
+/// array such a line is a header the author wrote after forgetting (or mis-counting) a
+/// `]` — the walker serves the line-based readers on exactly such files, so the header
+/// must still be visited. What stays an element: a quoted string (`["b"]` — `"` is no
+/// bare-key char), anything with a comma or stray bracket (`[3, 4]]`), and the bare-key
+/// shapes that double as literals — integers (`[3]`, `[1_000]`, `[0x1A]`), floats and
+/// their spellings (`[1e3]`, `[inf]`, `[-nan]`), booleans and local dates
+/// (`[1979-05-27]`), which are real single-element lines a join must keep.
+fn is_unambiguous_section_header(line: &str) -> bool {
+    let inner = line
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .or_else(|| line.strip_prefix('[').and_then(|s| s.strip_suffix(']')));
+    let Some(inner) = inner.map(str::trim) else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    let bare_key_path = inner.split('.').all(|seg| {
+        let seg = seg.trim();
+        !seg.is_empty()
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    });
+    if !bare_key_path {
+        return false;
+    }
+    // The bare-key shapes that are ALSO valid TOML values. `f64::from_str` covers
+    // decimal integers, floats, exponents and the inf/nan spellings (sign included —
+    // `-` is a bare-key char); underscores are TOML's digit separators; the prefixed
+    // integer bases and the dashed local date are checked by shape.
+    let lowered = inner.to_ascii_lowercase();
+    let is_literal = matches!(lowered.as_str(), "true" | "false")
+        || inner.replace('_', "").parse::<f64>().is_ok()
+        || (lowered.len() > 2
+            && (lowered.starts_with("0x") || lowered.starts_with("0o") || lowered.starts_with("0b"))
+            && lowered[2..].chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        || (inner.len() == 10
+            && inner.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            }));
+    !is_literal
+}
+
+/// The quote state a line break SETTLES: only the multi-line states (2 basic, 4 literal)
+/// survive into the next line — a single-line string (1, 3) cannot contain a newline, so
+/// an unterminated `"` or `'` dies at its line's end (dag.rs's own scanner calls that an
+/// unterminated-string error). Carrying 1/3 into the next line made every later line
+/// read as in-string: after one unterminated quote inside an open array, the join
+/// swallowed `]`, the next real `[section]` and everything to EOF, and `toml_value`
+/// silently served None for sections the old per-line walker still visited. The settle
+/// runs at the NEXT line's entry, not at the store: the close test must still see the
+/// raw state, since a line that ends mid-string is no completed assignment.
+fn settle_quote_state_at_break(q: u8) -> u8 {
+    if q == 1 || q == 3 { 0 } else { q }
+}
+
 /// Visit `(section_header, key, raw_value)` entries across a relaxed TOML document, joining
-/// multi-line `[...]` array assignments and stripping `#` comments outside quotes.
+/// multi-line `[...]` array assignments and stripping `#` comments outside quotes. The
+/// quote state RIDES a join across its line breaks — settled per break by
+/// `settle_quote_state_at_break` above, so only the states that can span lines carry —
+/// and a continuation line inside a multi-line string is read in the string: its `#`
+/// cuts nothing, its brackets count nothing, and the header rescue never fires on its
+/// text.
 pub fn for_each_toml_entry<F>(text: &str, mut visit: F)
 where
     F: FnMut(&str, &str, &str),
 {
     let mut joined: Vec<String> = Vec::new();
-    let mut pending: Option<String> = None;
+    // (accumulated assignment, unquoted open-bracket depth, quote state at the break).
+    let mut pending: Option<(String, i32, u8)> = None;
     for raw_line in text.lines() {
-        let clean = strip_toml_comment(raw_line).trim();
-        if clean.is_empty() {
-            continue;
-        }
-        if let Some(mut acc) = pending.take() {
-            acc.push(' ');
-            acc.push_str(clean);
-            if clean.ends_with(']') {
-                joined.push(acc);
-            } else {
-                pending = Some(acc);
+        if let Some((mut acc, depth, carried_q)) = pending.take() {
+            let mut q = settle_quote_state_at_break(carried_q);
+            let in_string_at_break = q != 0;
+            let (cut, delta) = scan_toml_line(raw_line, &mut q);
+            let clean = cut.trim();
+            if clean.is_empty() {
+                pending = Some((acc, depth, q));
+                continue;
             }
-        } else if clean.contains('=') && clean.contains('[') && !clean.ends_with(']') {
-            pending = Some(clean.to_string());
+            let bracketed = !in_string_at_break
+                && clean.starts_with('[')
+                && clean.ends_with(']')
+                && !clean.contains('=');
+            if bracketed && (depth <= 0 || is_unambiguous_section_header(clean)) {
+                // A pure `[section]` line ends a join in two shapes. With every unquoted
+                // bracket CLOSED (depth <= 0: the join was held open past its last
+                // bracket only by a single-line string state the break above settled —
+                // invalid TOML) nothing valid is still open, so no bracketed line may be
+                // swallowed. INSIDE an open array (depth > 0) only a line whose GRAMMAR
+                // proves it a header breaks: a bare word is no array element in TOML, so
+                // `[zygote]` there is a real header after a lost `]`, and swallowing it
+                // made every later section vanish silently — while `["b"]` and the
+                // closing `[3, 4]]` are ELEMENTS and join, where breaking on them minted
+                // a FAKE section and silently re-filed every later key of the real one,
+                // so `toml_value` read `None` on valid nested-array documents with no
+                // error anywhere. A line that BEGINS inside a multi-line string is never
+                // a header, whatever its text: `[docs]` inside a `"""..."""` element is
+                // string content, and rescuing it broke valid TOML to rescue invalid.
+                joined.push(acc);
+                joined.push(clean.to_string());
+            } else {
+                acc.push(' ');
+                acc.push_str(clean);
+                let depth = depth + delta;
+                // The join closes when every unquoted bracket has closed OUTSIDE any
+                // string — on depth alone, not on how the line ends: an inline table
+                // holding the array closes as `] }`, which ends the assignment though
+                // no `]` is last on the line. ONE exception reads the line's end: a
+                // line that ENDS inside a single-line string (state 1/3 — invalid TOML
+                // already, the settle kills it at the next break) while closing with
+                // `]` lost its quote mid-element (`"B]`), and its `]` was counted as
+                // string content. The base walker closed here on `ends_with(']')`; so
+                // do we, so a lost quote costs that one assignment, never every later
+                // key of the section.
+                if (depth <= 0 && q == 0) || (matches!(q, 1 | 3) && clean.ends_with(']')) {
+                    joined.push(acc);
+                } else {
+                    pending = Some((acc, depth, q));
+                }
+            }
         } else {
-            joined.push(clean.to_string());
+            let mut q = 0u8;
+            let (cut, delta) = scan_toml_line(raw_line, &mut q);
+            let clean = cut.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            // An ASSIGNMENT whose unquoted brackets are still open starts a multi-line
+            // join — by the quote-aware DELTA, not by where the `[` sits: a `[` inside a
+            // string (`note = "see [docs`) counts nothing and opens nothing, a value
+            // opening with `{` (an inline table holding a multi-line array) or a quoted
+            // key carrying `=` (`"a=b" = [`) still opens, and a line that already
+            // balances (`x = [ ] junk`, delta 0) is complete, where holding it would
+            // make the next line join a finished assignment. A value that OPENS a
+            // multi-line string (`note = """`, settled state 2 or 4 at the break)
+            // starts a join too, bracket or not: pushing its later lines as code minted
+            // a fake section from any header-looking line inside the string, and the
+            // depth<=0 && q==0 close ends the join at the closing triple-quote. The one
+            // swallow this DELIBERATELY keeps: a `"""` that never closes (invalid TOML)
+            // joins to EOF and later sections read None. Unlike the single-line states
+            // the settle kills at each break, `"""` legitimately spans lines, so telling
+            // "unclosed" from "closes later" needs lookahead a single pass does not
+            // have, and a mid-string header rescue would mint fake sections from VALID
+            // multi-line string content — the full parser refuses such a file too, so
+            // the walker is no worse than its baseline there (pinned).
+            // The malformed-quote close above applies at the opener too: an assignment
+            // whose line ends in state 1/3 while closing with `]` (`x = ["A", "B]`)
+            // lost its quote mid-element, and opening a join on its uncounted `[`
+            // swallowed every later key — the base walker pushed it complete on
+            // `ends_with(']')`, which is the one honest read of invalid TOML here.
+            if clean.contains('=')
+                && (delta > 0 || matches!(q, 2 | 4))
+                && !(matches!(q, 1 | 3) && clean.ends_with(']'))
+            {
+                pending = Some((clean.to_string(), delta, q));
+            } else {
+                joined.push(clean.to_string());
+            }
         }
     }
-    if let Some(acc) = pending {
+    if let Some((acc, _, _)) = pending {
         joined.push(acc);
     }
     let mut section = String::new();
@@ -748,24 +901,128 @@ const KNOWN_PROJECT_TOML_TABLES: &str = "accelerators audit-spec audit_spec axio
      csimp ffi host_effects hygiene implemented_by kernel project telemetry unsafe verify worktree \
      zygote";
 
+/// The subset of the known names whose readers are LINE-BASED (`toml_value` /
+/// `toml_string_array`, which match a literal `[name]` header via `for_each_toml_entry`),
+/// measured at the call sites: these are the names the header warning below may fire for.
+/// NOT here: the TABLE-REQUIRED full-parse names (the next constant), `audit_spec` /
+/// `audit-spec` (their own serde parser, audit_spec.rs, refuses a wrong shape via
+/// `try_into` with the exact key named — the one-rule exemption on
+/// `unknown_project_toml_warning`) — and `accelerators` / `telemetry`,
+/// left off as unproven rather than measured line-based (the safe side is no warning).
+const LINE_READ_PROJECT_TOML_TABLES: &str =
+    "axioms build csimp ffi host_effects hygiene implemented_by kernel project unsafe \
+     worktree zygote";
+
+/// Known names whose reader parses the WHOLE document and REQUIRES the value to be a
+/// table: cache_sync FAILS CLOSED on a non-table spelling (`cache = true`, a `[[verify]]`
+/// array of tables) with the shape named. The warning below fires for the same shapes as
+/// a DELIBERATE EARLY DUPLICATE of that refusal — the one rule on
+/// `unknown_project_toml_warning`: the reader's error lands only when the consuming step
+/// runs, while the doctor names the shape at check time. A `[name]`
+/// header, dotted keys and an inline table all PARSE as a table, so every spelling the
+/// reader consumes stays warning-free.
+const TABLE_REQUIRED_PROJECT_TOML_TABLES: &str = "cache verify";
+
 /// A warning naming the top-level tables (or keys) of a `turbo-lean.toml` that no reader
-/// consumes, so they have no effect (#798 item 3, e.g. `[prebuilt]`). A file that does not
-/// parse gets none: its readers already report it.
+/// consumes, so they have no effect (#798 item 3, e.g. `[prebuilt]`). A table value is named
+/// under `table(s)` and a scalar or array key under `key(s)`, both as bare names: a parsed
+/// table can come from a `[t]` or `[[t]]` header, an inline table or dotted keys, so no one
+/// bracket spelling would match what the file actually says. A KNOWN name whose reader is
+/// LINE-BASED (`LINE_READ_PROJECT_TOML_TABLES`) is warned about when the readers' own walker
+/// (`for_each_toml_entry`) never visits a `[name]` section for it: a scalar (`hygiene = 1`),
+/// an inline table (`zygote = { .. }`), dotted keys (`zygote.idle_ttl_secs = 1`) and a
+/// `[[name]]` array header all parse as the known name while `toml_value` matches only the
+/// literal `[name]` line, so their settings are silently never read. Driving the check
+/// through the walker itself means the warning cannot drift from the readers: a bare
+/// `[name]` header registers a visit (an empty section warns about nothing). A KNOWN name
+/// whose full-parse reader REQUIRES a table (`TABLE_REQUIRED_PROJECT_TOML_TABLES`) is
+/// warned about when its parsed value is anything else. ONE RULE decides every name's
+/// treatment: the doctor reports a shape only where its report BEATS the reader's own.
+/// A line-read name's settings are silently never read (no reader report at all), and
+/// cache_sync's refusal lands only when the consuming step runs (the doctor's copy is
+/// EARLIER, in its gentler voice); `audit_spec` / `audit-spec` stay exempt under the
+/// same rule, because their serde parser refuses a wrong shape with the exact key named
+/// — no later and more precisely than the doctor could, so a copy would only double it.
+/// A file that does not parse gets none: its readers already report it.
 pub(crate) fn unknown_project_toml_warning(text: &str) -> Option<String> {
     let known: Vec<&str> = KNOWN_PROJECT_TOML_TABLES.split_whitespace().collect();
-    let doc = text.parse::<toml::Table>().ok()?;
-    let unknown: Vec<String> = doc
-        .keys()
-        .filter(|k| !known.contains(&k.as_str()))
-        .map(|k| format!("`[{k}]`"))
+    let line_read: Vec<&str> = LINE_READ_PROJECT_TOML_TABLES.split_whitespace().collect();
+    let table_required: Vec<&str> = TABLE_REQUIRED_PROJECT_TOML_TABLES
+        .split_whitespace()
         .collect();
-    (!unknown.is_empty()).then(|| {
-        format!(
-            "turbo-lean.toml has unknown top-level table(s) {}; they are ignored (known: {})",
-            unknown.join(", "),
+    let doc = text.parse::<toml::Table>().ok()?;
+    // BTreeSet, not HashSet: the headerless hint below NAMES one sub-section it found,
+    // and a file with two (`[k.a]`, `[k.b]`) must name the same one on every run.
+    let mut seen_sections = std::collections::BTreeSet::new();
+    for_each_toml_entry(text, |sec, _, _| {
+        seen_sections.insert(sec.to_string());
+    });
+    let (mut tables, mut keys, mut headerless) = (Vec::new(), Vec::new(), Vec::new());
+    let mut non_table = Vec::new();
+    for (k, v) in doc.iter() {
+        if known.contains(&k.as_str()) {
+            if line_read.contains(&k.as_str()) && !seen_sections.contains(&format!("[{k}]")) {
+                headerless.push(k.clone());
+            }
+            if table_required.contains(&k.as_str()) && !matches!(v, toml::Value::Table(_)) {
+                non_table.push(k.clone());
+            }
+            continue;
+        }
+        let is_table = matches!(v, toml::Value::Table(_))
+            || matches!(v, toml::Value::Array(a) if !a.is_empty() && a.iter().all(toml::Value::is_table));
+        if is_table {
+            tables.push(format!("`{k}`"));
+        } else {
+            keys.push(format!("`{k}`"));
+        }
+    }
+    let unknown = [("table(s)", tables), ("key(s)", keys)]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(what, v)| format!("{what} {}", v.join(", ")))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    // `; `-joined clauses, each self-contained: the old one-sentence run-on buried a
+    // literal `[name]` placeholder and reader jargon in the middle. A headerless known
+    // name gets ITS OWN hint with the name spelled into the header the readers match,
+    // and the known-name list rides only the unknown clause — it helps someone fix a
+    // typo'd name, and is noise on a headerless-only warning.
+    let mut parts = Vec::new();
+    if !unknown.is_empty() {
+        parts.push(format!(
+            "unknown top-level {unknown}; they are ignored (known: {})",
             known.join(", ")
-        )
-    })
+        ));
+    }
+    for k in &headerless {
+        let mut sub_clause = String::new();
+        // Both sub-section spellings count: the walker records a `[[k.x]]` array-of-tables
+        // header verbatim, so matching only `[k.` would miss it and drop the hint.
+        let sub_dotted = format!("[{k}.");
+        let sub_dotted_arr = format!("[[{k}.");
+        if let Some(sub) = seen_sections
+            .iter()
+            .find(|s| s.starts_with(&sub_dotted) || s.starts_with(&sub_dotted_arr))
+        {
+            sub_clause = format!(
+                "; `{sub}` was read, but a sub-section does not stand in for a `[{k}]` header"
+            );
+        }
+        parts.push(format!(
+            "no `[{k}]` table header was read by the line-based readers that consume \
+             `{k}` (inline tables, dotted keys and `[[{k}]]` are not read, so these \
+             settings are silently never read{sub_clause})"
+        ));
+    }
+    for k in &non_table {
+        parts.push(format!(
+            "`{k}` must be a table — a `[{k}]` header or an inline `{k} = {{ .. }}` both \
+             parse as one: its reader takes only a table value and refuses a non-table \
+             spelling (`{k} = 1`, a `[[{k}]]` array) rather than reading defaults past it"
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("turbo-lean.toml: {}", parts.join("; ")))
 }
 
 pub(crate) fn toml_string_array(text: &str, section: &str, key: &str) -> Option<Vec<String>> {
@@ -3324,6 +3581,434 @@ mod tests {
 
     use super::*;
     use std::time::Duration;
+
+    /// The unknown-top-level warning distinguishes tables from keys and never invents a
+    /// bracket spelling: `foo = 1` is a key, not a table `[foo]`, and an inline table
+    /// (`inline = { a = 1 }`) is a table even though the file never writes `[inline]`. A
+    /// KNOWN name whose reader is LINE-BASED warns when the readers' walker never visits a
+    /// `[name]` section for it (a scalar, an inline table, dotted keys, a `[[name]]` array
+    /// header): such a file has no effect although it parses as the known name. A
+    /// TABLE-REQUIRED full-parse name (cache, verify) warns when its parsed value is not a
+    /// table — the reader refuses that shape too, but only when the consuming step runs,
+    /// so the doctor's copy is the EARLIER report — and a reader whose own refusal is
+    /// already as early and more precise (audit_spec's serde, the exact key named) never
+    /// draws a warning.
+    #[test]
+    fn unknown_project_toml_warning_distinguishes_tables_from_keys() {
+        // Control: known-only content draws no warning.
+        assert!(super::unknown_project_toml_warning("[cache]\n[zygote]\n").is_none());
+        let warning = super::unknown_project_toml_warning("foo = 1\n[cache]\n")
+            .expect("`foo` is an unknown top-level key, so a warning is due");
+        let listed = warning.split("(known:").next().unwrap_or(warning.as_str());
+        assert!(listed.contains("key(s) `foo`"), "{warning}");
+        assert!(!listed.contains("[foo]"), "{warning}");
+        let warning = super::unknown_project_toml_warning(
+            "flags = [1]\ninline = { a = 1 }\n[prebuilt]\n[[profile]]\n",
+        )
+        .expect("unknown tables and keys are due a warning");
+        let listed = warning.split("(known:").next().unwrap_or(warning.as_str());
+        assert!(
+            listed.contains("table(s) `inline`, `prebuilt`, `profile`")
+                && listed.contains("key(s) `flags`"),
+            "{warning}"
+        );
+        assert!(!listed.contains('['), "no bracket spelling is invented: {warning}");
+        // A KNOWN LINE-READ name written without a `[name]` section the readers match
+        // parses as the known name and passes the known filter, but the line-based readers
+        // never see its settings: a scalar, an inline table, dotted keys and a `[[name]]`
+        // array header all warn, and a real header does not. The hint is PER NAME, spells
+        // the exact header to write, and carries no known-name list — that list helps fix
+        // a typo'd UNKNOWN name and is noise here.
+        for (text, name) in [
+            ("hygiene = 1\n", "hygiene"),
+            ("zygote = { idle_ttl_secs = 1 }\n", "zygote"),
+            ("zygote.idle_ttl_secs = 1\n", "zygote"),
+            ("[[zygote]]\nidle_ttl_secs = 1\n", "zygote"),
+        ] {
+            let warning = super::unknown_project_toml_warning(text)
+                .expect("a known line-read name with no matching section is due a warning");
+            assert!(
+                warning.contains(&format!(
+                    "no `[{name}]` table header was read by the line-based readers that consume `{name}` (inline tables, dotted keys and `[[{name}]]` are not read"
+                )) && !warning.contains("(known:"),
+                "{warning}"
+            );
+        }
+        // A `[` inside a CLOSED string value must not open the walker's multi-line join:
+        // the old opener keyed on any `[` after `=`, so the join swallowed the next real
+        // `[zygote]` header and the hint blamed a header that was right there.
+        assert!(
+            super::unknown_project_toml_warning(
+                "[cache]\nnote = \"see [docs\"\n[zygote]\nidle_ttl_secs = 1\n"
+            )
+            .is_none(),
+            "a bracket inside a string value must not hide the next section header"
+        );
+        // And a pure `[section]` line ends a genuinely open join (the walker serves the
+        // line-based readers directly, including on files the full parse refuses).
+        {
+            let mut sections = Vec::new();
+            super::for_each_toml_entry("deps = [\n 1,\n[zygote]\nidle_ttl_secs = 1\n", |s, _, _| {
+                sections.push(s.to_string());
+            });
+            assert!(
+                sections.iter().any(|s| s == "[zygote]"),
+                "an unclosed array must not swallow a section header: {sections:?}"
+            );
+        }
+        // A sub-section alone does not stand in for the `[name]` header the line-based
+        // readers match, and the hint says which sub-section it saw.
+        let warning = super::unknown_project_toml_warning("[zygote.pool]\nsize = 1\n")
+            .expect("a sub-section without its `[zygote]` header is due the warning");
+        assert!(
+            warning.contains("no `[zygote]` table header was read")
+                && warning.contains(
+                    "`[zygote.pool]` was read, but a sub-section does not stand in for a `[zygote]` header"
+                ),
+            "{warning}"
+        );
+        // A mixed file gets BOTH clauses, `; `-joined, the known list riding only the
+        // unknown clause.
+        let warning = super::unknown_project_toml_warning("foo = 1\nzygote.idle_ttl_secs = 1\n")
+            .expect("an unknown key beside a headerless known name is due both clauses");
+        assert!(
+            warning.contains("key(s) `foo`")
+                && warning.contains("; no `[zygote]` table header was read"),
+            "{warning}"
+        );
+        assert!(
+            super::unknown_project_toml_warning("[zygote]\nidle_ttl_secs = 1\n").is_none(),
+            "a known name with its header draws no warning"
+        );
+        // A FULL-PARSER consumer's name must NOT warn whatever its spelling: audit-spec's
+        // own serde reader accepts inline, dotted and array-of-tables forms, so a header
+        // warning there would be a false diagnostic on a valid config.
+        assert!(
+            super::unknown_project_toml_warning(
+                "[[audit_spec.path_rules]]\npath = \"src\"\nkernel = true\n"
+            )
+            .is_none(),
+            "a full-parser name (audit_spec) must not draw the header warning"
+        );
+        // A TABLE-REQUIRED full-parse name warns on any non-table spelling: `cache = true`
+        // and a `[[verify]]` array both parse fine, and the readers themselves REFUSE them
+        // (the parser bail is the enforcement) — this doctor warning names the shape
+        // earlier and gentler.
+        for (text, name) in [
+            ("cache = true\n", "cache"),
+            ("[[verify]]\nprotected = [\"src\"]\n", "verify"),
+        ] {
+            let warning = super::unknown_project_toml_warning(text)
+                .expect("a table-required name with a non-table value is due a warning");
+            assert!(
+                warning.contains(&format!("`{name}` must be a table"))
+                    && warning.contains("refuses a non-table"),
+                "{warning}"
+            );
+        }
+        // Every spelling that PARSES as a table stays warning-free there: the reader
+        // consumes all of these.
+        for text in ["[cache]\nsync = true\n", "verify = { }\n", "cache.sync = true\n"] {
+            assert!(
+                super::unknown_project_toml_warning(text).is_none(),
+                "a table-valued spelling of a table-required name must not warn: {text}"
+            );
+        }
+    }
+
+    /// The multi-line join counts UNQUOTED bracket depth, so a nested-array element line
+    /// shaped like a header (`["b"]` as a last element, or the closing `[3, 4]]`) JOINS
+    /// instead of minting a fake section — before this, every later key of the real
+    /// section silently filed under the fake one and `toml_value` read `None` on VALID
+    /// TOML with no error anywhere, and the unknown-table warning could not fire since
+    /// the real header was seen. The header rescue still fires for a join whose unquoted
+    /// brackets have all closed (an opener the quote model misread — invalid TOML), and
+    /// the string-opener control (`note = "see [docs`) stays out of the join entirely.
+    #[test]
+    fn toml_entry_walker_joins_nested_array_elements() {
+        let text =
+            "[hygiene]\nmatrix = [\n  [\"a\"],\n  [\"b\"]\n]\ntest_modules = [\"X\"]\n\n[after]\nk = 1\n";
+        assert_eq!(
+            super::toml_value(text, "hygiene", "test_modules").as_deref(),
+            Some("[\"X\"]"),
+            "a key after a nested array must stay in its real section"
+        );
+        assert_eq!(
+            super::toml_value(text, "hygiene", "matrix").as_deref(),
+            Some("[ [\"a\"], [\"b\"] ]"),
+            "the nested array joins into one value"
+        );
+        assert_eq!(super::toml_value(text, "after", "k").as_deref(), Some("1"));
+        let mut sections = Vec::new();
+        super::for_each_toml_entry(text, |s, k, _| {
+            if k.is_empty() {
+                sections.push(s.to_string());
+            }
+        });
+        assert_eq!(
+            sections,
+            ["[hygiene]", "[after]"],
+            "no fake section is minted from an element line"
+        );
+        // The closing-element shape (`[3, 4]]`) joins the same way.
+        let closing = "[hygiene]\nnested = [[1, 2],\n[3, 4]]\ntest_modules = [\"Y\"]\n";
+        assert_eq!(
+            super::toml_value(closing, "hygiene", "test_modules").as_deref(),
+            Some("[\"Y\"]"),
+            "a nested closing line must not break the join"
+        );
+        // Control: the string-opener case stays fixed — a `[` after `=` inside a string
+        // opens no join, so the next real header still binds.
+        let s = "[a]\nnote = \"see [docs\"\n[b]\nk = 2\n";
+        assert_eq!(super::toml_value(s, "b", "k").as_deref(), Some("2"));
+        // Control: a misread opener whose brackets already BALANCE (`x = [ ] junk`,
+        // invalid TOML) is pushed complete by the opener, so the next real header binds.
+        // This cell tests the opener's balance push; the rescue arm's own cell follows.
+        let rescued = "[a]\nx = [ ] junk\n[b]\nk = 3\n";
+        assert_eq!(super::toml_value(rescued, "b", "k").as_deref(), Some("3"));
+        // The depth<=0 RESCUE arm's own cell: an unterminated single-line quote inside an
+        // open array dies at its line break (the settle), so the join is open past its
+        // last bracket only until that break, and the next real header is rescued — the
+        // carried string state used to swallow `]`, this header and everything to EOF,
+        // serving None for sections the old per-line walker still visited.
+        let settled = "x = [\n] \"oops\n[zygote]\nidle_ttl_secs = 1\n";
+        assert_eq!(
+            super::toml_value(settled, "zygote", "idle_ttl_secs").as_deref(),
+            Some("1"),
+            "an unterminated quote inside an open array must not swallow later sections"
+        );
+        // The settle's CLOSE-path flank: here the unterminated quote dies at its break
+        // while the array is still open, the next lines scan as code, and the join ends
+        // at `]` through the ORDINARY close test (depth 0, no string) — no rescue
+        // involved, and the header after it is a plain fresh header. Carrying the
+        // single-line state instead read `]` and everything after it as string content.
+        let settled_close =
+            "[hygiene]\ntest_modules = [\n\"A,\n\"B\",\n]\n[zygote]\nidle_ttl_secs = 5\n";
+        assert_eq!(
+            super::toml_value(settled_close, "zygote", "idle_ttl_secs").as_deref(),
+            Some("5"),
+            "a quote dying at its break must let the array close and later sections bind"
+        );
+        // A quote lost MID-ELEMENT on a line that still closes with `]` (`"B]`): the `]`
+        // was counted as string content, so depth stayed open — the malformed-quote
+        // close takes the base walker's `ends_with(']')` read for that one line, and
+        // the lost quote costs that assignment alone, never every later key. Both the
+        // single-line form (the opener) and the continuation form (the join) are pinned.
+        let malformed_single = "[hygiene]\ntest_modules = [\"A\", \"B]\nnegative_control_modules = [\"C\"]\n[zygote]\nidle_ttl_secs = 7\n";
+        assert_eq!(
+            super::toml_value(malformed_single, "hygiene", "negative_control_modules").as_deref(),
+            Some("[\"C\"]"),
+            "a lost quote closing with `]` must not swallow the next key"
+        );
+        assert_eq!(
+            super::toml_value(malformed_single, "zygote", "idle_ttl_secs").as_deref(),
+            Some("7"),
+            "a lost quote closing with `]` must not swallow later sections"
+        );
+        let malformed_cont = "[hygiene]\ntest_modules = [\n\"A\",\n\"B]\nnegative_control_modules = [\"C\"]\n[zygote]\nidle_ttl_secs = 8\n";
+        assert_eq!(
+            super::toml_value(malformed_cont, "hygiene", "negative_control_modules").as_deref(),
+            Some("[\"C\"]"),
+            "a lost quote closing a continuation line with `]` must end the join"
+        );
+        assert_eq!(
+            super::toml_value(malformed_cont, "zygote", "idle_ttl_secs").as_deref(),
+            Some("8"),
+            "a join ended by the malformed-quote close must leave later sections intact"
+        );
+        // A PLAIN-VALUE multi-line string outside any bracket join opens a join on its
+        // string state alone: its header-looking content line is string CONTENT, never a
+        // section, and the later real key stays in its real section — pushing the
+        // string's lines as code minted a fake [docs] section and re-filed every later
+        // key under it.
+        let ml_plain =
+            "[hygiene]\nnote = \"\"\"\n[docs]\nsee here\n\"\"\"\ntest_modules = [\"Z\"]\n";
+        assert_eq!(
+            super::toml_value(ml_plain, "hygiene", "test_modules").as_deref(),
+            Some("[\"Z\"]"),
+            "a multi-line string value must not mint a fake section"
+        );
+        let mut ml_sections = Vec::new();
+        super::for_each_toml_entry(ml_plain, |s, k, _| {
+            if k.is_empty() {
+                ml_sections.push(s.to_string());
+            }
+        });
+        assert_eq!(
+            ml_sections,
+            ["[hygiene]"],
+            "the string's [docs] line is content, not a header"
+        );
+        // The one swallow the settle deliberately KEEPS: an UNCLOSED multi-line string
+        // (invalid TOML — its delimiter never comes) joins to EOF and later sections
+        // read None. `"""` legitimately spans lines, so a per-break settle would
+        // re-break every VALID multi-line string, and a mid-string header rescue would
+        // mint fake sections from valid string content; the full parser refuses such a
+        // file too, so the walker is no worse than its baseline on exactly this input.
+        let unclosed = "[hygiene]\nnote = \"\"\"\nnever closed\n[zygote]\nidle_ttl_secs = 9\n";
+        assert_eq!(
+            super::toml_value(unclosed, "zygote", "idle_ttl_secs"),
+            None,
+            "an unclosed multi-line string swallows to EOF by design: this passing \
+             means a rescue fired inside an open string, and valid string content can \
+             now mint fake sections"
+        );
+        // A real header INSIDE an open array (an unclosed `deps = [` — invalid TOML, the
+        // files this walker exists to serve) is rescued by its GRAMMAR: a bare word is no
+        // array element, so `[zygote]` there is a header after a lost `]`. Swallowing it
+        // filed every later key into the dangling join and `toml_value` read `None` for
+        // every section after the mistake — strictly worse than the pre-depth walker,
+        // which lost only the join.
+        let open_header = "deps = [\n 1,\n[zygote]\nidle_ttl_secs = 1\n";
+        assert_eq!(
+            super::toml_value(open_header, "zygote", "idle_ttl_secs").as_deref(),
+            Some("1"),
+            "a grammar-proven header inside an open array must still be visited"
+        );
+        let mut open_sections = Vec::new();
+        super::for_each_toml_entry(open_header, |s, k, _| {
+            if k.is_empty() {
+                open_sections.push(s.to_string());
+            }
+        });
+        assert_eq!(
+            open_sections,
+            ["[zygote]"],
+            "the lost-bracket file still serves its later section"
+        );
+        // Control: an array left open at EOF with no header after it flushes as the one
+        // joined assignment — the EOF flush, not a minted section.
+        let eof_open = "[a]\ndeps = [\n 1,\n 2,\n";
+        let mut eof_entries = Vec::new();
+        super::for_each_toml_entry(eof_open, |s, k, v| {
+            eof_entries.push((s.to_string(), k.to_string(), v.to_string()));
+        });
+        assert_eq!(
+            eof_entries,
+            [
+                ("[a]".to_string(), String::new(), String::new()),
+                ("[a]".to_string(), "deps".to_string(), "[ 1, 2,".to_string()),
+            ],
+            "an unclosed array at EOF flushes as its joined assignment"
+        );
+        // Control: a literal-shaped element line alone in an open array stays an element
+        // — `[3]` is a nested integer array, not a section named 3.
+        let lit = "[hygiene]\nnested = [\n[3],\n[4]\n]\ntest_modules = [\"Z\"]\n";
+        assert_eq!(
+            super::toml_value(lit, "hygiene", "test_modules").as_deref(),
+            Some("[\"Z\"]"),
+            "literal-shaped element lines must not be read as headers"
+        );
+        // VALID TOML the join must serve, not just not break. An inline table holding a
+        // multi-line array: the value opens with `{`, the array closes as `] }` (no
+        // trailing `]` on the line), and the join opens on the quote-aware DELTA and
+        // closes on depth — an opener keyed on `[`-after-`=`, or a close keyed on
+        // `ends_with(']')`, files `test_modules` under a fake `["b"]` section or into
+        // the inline table's own value.
+        let inline_tbl =
+            "[hygiene]\nopts = { list = [\n[\"b\"]\n] }\ntest_modules = [\"X\"]\n";
+        assert_eq!(
+            super::toml_value(inline_tbl, "hygiene", "test_modules").as_deref(),
+            Some("[\"X\"]"),
+            "a key after an inline table holding a multi-line array stays in its section"
+        );
+        let mut tbl_sections = Vec::new();
+        super::for_each_toml_entry(inline_tbl, |s, k, _| {
+            if k.is_empty() {
+                tbl_sections.push(s.to_string());
+            }
+        });
+        assert_eq!(
+            tbl_sections,
+            ["[hygiene]"],
+            "an inline-table element line must not mint a section"
+        );
+        // A quoted key carrying `=`: splitting at the first `=` reads the value as
+        // `b\" = [`, which opens no join, and the `[\"b\"]` element then minted a fake
+        // section. The delta-keyed opener joins it like any other open assignment.
+        let quoted_key = "[hygiene]\n\"a=b\" = [\n[\"b\"]\n]\ntest_modules = [\"X\"]\n";
+        assert_eq!(
+            super::toml_value(quoted_key, "hygiene", "test_modules").as_deref(),
+            Some("[\"X\"]"),
+            "a key after a quoted-key multi-line array stays in its section"
+        );
+        // The header rescue must NOT fire inside a multi-line string element: `[docs]`
+        // there is string CONTENT, and rescuing it filed every later key under a fake
+        // `[docs]` section — valid TOML broken to rescue invalid TOML. The quote state
+        // rides the join's breaks, so the line is read in the string.
+        let ml_string =
+            "[hygiene]\nx = [\n\"\"\"\n[docs]\n\"\"\",\n]\ntest_modules = [\"X\"]\n";
+        assert_eq!(
+            super::toml_value(ml_string, "hygiene", "test_modules").as_deref(),
+            Some("[\"X\"]"),
+            "a key after a multi-line string element stays in its section"
+        );
+        let mut ml_sections = Vec::new();
+        super::for_each_toml_entry(ml_string, |s, k, _| {
+            if k.is_empty() {
+                ml_sections.push(s.to_string());
+            }
+        });
+        assert_eq!(
+            ml_sections,
+            ["[hygiene]"],
+            "a header-shaped line inside a multi-line string must not be rescued"
+        );
+    }
+
+    /// The reader-kind lists are hand-maintained subsets of `KNOWN_PROJECT_TOML_TABLES`,
+    /// and nothing else guards them: a name in one that is not known never warns (the
+    /// known filter runs first), a tolerant full-parse name added to either would fire
+    /// FALSE warnings on valid configs, and a line-read or table-required name left off
+    /// both lets a no-effect spelling pass silently. All three classes are pinned — the
+    /// line-read set, the table-required set, and the exempt remainder EXACTLY — so adding
+    /// a known name to no list, or moving one between reader kinds, shows up here as the
+    /// deliberate decision it must be. `cache` / `verify` stay table-required although
+    /// their reader now fails closed on a wrong shape: the doctor's warning is a
+    /// deliberate early duplicate of that refusal, not a stand-in for a silent reader.
+    #[test]
+    fn line_read_toml_tables_are_a_known_subset() {
+        let known: std::collections::BTreeSet<&str> =
+            super::KNOWN_PROJECT_TOML_TABLES.split_whitespace().collect();
+        let line_read: std::collections::BTreeSet<&str> = super::LINE_READ_PROJECT_TOML_TABLES
+            .split_whitespace()
+            .collect();
+        let table_required: std::collections::BTreeSet<&str> =
+            super::TABLE_REQUIRED_PROJECT_TOML_TABLES
+                .split_whitespace()
+                .collect();
+        assert!(
+            line_read.is_subset(&known),
+            "every line-read name must be a known name: {:?}",
+            line_read.difference(&known).collect::<Vec<_>>()
+        );
+        assert!(
+            table_required.is_subset(&known),
+            "every table-required name must be a known name: {:?}",
+            table_required.difference(&known).collect::<Vec<_>>()
+        );
+        assert!(
+            line_read.is_disjoint(&table_required),
+            "a name has ONE reader kind: {:?}",
+            line_read.intersection(&table_required).collect::<Vec<_>>()
+        );
+        let table_required_vec: Vec<&str> = table_required.iter().copied().collect();
+        assert_eq!(
+            table_required_vec,
+            ["cache", "verify"],
+            "the table-required set is exactly cache_sync's two as_table reads"
+        );
+        let exempt: Vec<&str> = known
+            .difference(&line_read)
+            .copied()
+            .filter(|k| !table_required.contains(k))
+            .collect();
+        assert_eq!(
+            exempt,
+            ["accelerators", "audit-spec", "audit_spec", "telemetry"],
+            "the exempt remainder is exactly the fail-loud serde pair and the two unproven names"
+        );
+    }
 
     #[test]
     fn test_atomic_write_shm_creates_and_overwrites_cleanly() -> std::io::Result<()> {
