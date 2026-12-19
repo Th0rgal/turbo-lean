@@ -8661,7 +8661,7 @@ impl SourceImports {
             if watch.iter().all(|(p, s)| sig(p) == Some(*s)) { return hit; }
         }
         #[cfg(test)]
-        SOURCE_IMPORT_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SOURCE_IMPORT_WALKS.with(|c| c.set(c.get() + 1));
         let (mut out, mut watched) = (SourceImports { read_all: true, ..Default::default() }, Vec::new());
         let started = crate::zygote::wall_clock_ns();
         for root in &roots {
@@ -8749,10 +8749,11 @@ thread_local! {
     /// whose watch list does not cover every source; `SourceImports`' own stat-guarded memo still
     /// makes the repeat cheap.
     static META_IF_SOURCE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
 
-#[cfg(test)]
-pub(super) static SOURCE_IMPORT_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // Source walks are synchronous. Parallel tests must not contribute to this thread's count.
+    #[cfg(test)]
+    static SOURCE_IMPORT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// One library name claim of `LeanLib.isLocalModule`, by module path components.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15961,16 +15962,19 @@ mod tests {
     /// source it read keeps its stat signature, and never for inputs inside the stat trust window.
     #[test]
     fn source_imports_memo_is_stat_guarded() -> Result<()> {
-        use std::sync::atomic::Ordering::SeqCst;
         let dir = std::env::temp_dir().join(format!("tl-srcimp-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         fs::create_dir_all(dir.join("Sub"))?;
         fs::write(dir.join("A.lean"), "import Foo\n")?;
         fs::write(dir.join("Sub/B.lean"), "import Baz\n")?;
-        let walks = || SOURCE_IMPORT_WALKS.load(SeqCst);
+        let walks = || SOURCE_IMPORT_WALKS.with(|c| c.get());
         let rels = |si: &SourceImports| { let mut v: Vec<String> = si.rels.iter().filter(|r| *r != "Init").cloned().collect(); v.sort(); v };
         let age = || std::thread::sleep(std::time::Duration::from_millis(2300));
         // Fresh inputs (inside the trust window) are never memoized.
         let w0 = walks();
+        // Reproduce a concurrent test walking a different package during measurement.
+        std::thread::scope(|s| {
+            s.spawn(|| { SourceImports::of_packages([dir.join("Sub").as_path()]); });
+        });
         SourceImports::of_packages([dir.as_path()]);
         SourceImports::of_packages([dir.as_path()]);
         assert_eq!(walks() - w0, 2, "fresh inputs must not be reused");
