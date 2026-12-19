@@ -2723,7 +2723,10 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             .iter()
             .enumerate()
             .any(|(idx, (_, _, _, sp))| degraded_at(idx, sp));
-        if !crate::shm_cache::staging_exists_nofollow(&p) && !carries_degrade {
+        // Only a slice the read above could not use gets here (absent, not a regular file,
+        // unparsable, the wrong length: a usable one returned early), so the write replaces
+        // whatever holds the name, without an existence probe that would keep a bad one forever.
+        if !carries_degrade {
             let compacts: Vec<splitter::SplitResult> = final_results
                 .iter()
                 .map(|(_, _, _, sp)| compact_split_for_shm_cache(sp))

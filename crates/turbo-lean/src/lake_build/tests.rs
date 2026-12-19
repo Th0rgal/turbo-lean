@@ -2158,12 +2158,12 @@ mod check_ownership {
         Ok(())
     }
 
-    /// The v12 project slice probes its own name without following a symlink, as its nofollow
-    /// read and its sibling writers do: a slice name that is a symlink is replaced by a regular
-    /// slice on the next batch, not skipped forever while every read rejects it.
+    /// A v12 project slice name its read cannot use (a symlink, an unparsable file, a slice of the
+    /// wrong length) is replaced by a usable slice on the next batch, not skipped forever while
+    /// every read rejects it.
     #[cfg(unix)]
     #[test]
-    fn v12_project_slice_replaces_a_symlinked_name() -> Result<()> {
+    fn v12_project_slice_replaces_an_unusable_name() -> Result<()> {
         let fixture_root = crate::pack::tests::session_fixture_root();
         let base = fixture_root.join(format!("v12-symlink-{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(&base)?;
@@ -2204,6 +2204,16 @@ mod check_ownership {
             "the symlinked slice name must be replaced by a regular slice"
         );
         assert_eq!(fs::read(&decoy)?, b"[]", "the file behind the link is untouched");
+        let usable = |p: &Path| {
+            fs::read(p).ok().and_then(|b| serde_json::from_slice::<Vec<crate::splitter::SplitResult>>(&b).ok()).is_some_and(|v| v.len() == files.len())
+        };
+        assert!(usable(slice), "control: the replaced slice is one the read accepts");
+        for (case, bytes) in [("an unparsable slice", b"not json".as_slice()), ("a slice of the wrong length", b"[]".as_slice())] {
+            fs::write(slice, bytes)?;
+            assert!(!usable(slice), "control: {case} is unusable");
+            split_and_audit_with_hashes_cached(&store, &files)?;
+            assert!(usable(slice), "{case} must be replaced by a usable slice");
+        }
         Ok(())
     }
 
