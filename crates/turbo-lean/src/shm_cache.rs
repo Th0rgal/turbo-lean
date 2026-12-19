@@ -675,33 +675,21 @@ pub fn parse_relaxed_toml_string_array(s: &str) -> Vec<String> {
 }
 
 /// A line that can only be a `[section]` / `[[section]]` header, never an array element:
-/// bare or dotted-key grammar between the brackets, and not a shape that also reads as a
+/// bare or dotted-key grammar between the brackets (`bare_key_segments`, the grammar the
+/// header match uses too), and not a shape that also reads as a
 /// TOML literal. A bare word is no array element, so inside an open array such a line is
 /// a header written after a lost `]`. Elements stay elements: a quoted string (`["b"]`),
 /// anything with a comma or stray bracket (`[3, 4]]`), and the literal-shaped bare keys —
 /// integers (`[3]`, `[1_000]`, `[0x1A]`), floats (`[1e3]`, `[inf]`, `[-nan]`), booleans
 /// and local dates (`[1979-05-27]`).
 fn is_unambiguous_section_header(line: &str) -> bool {
-    let inner = line
-        .strip_prefix("[[")
-        .and_then(|s| s.strip_suffix("]]"))
-        .or_else(|| line.strip_prefix('[').and_then(|s| s.strip_suffix(']')));
-    let Some(inner) = inner.map(str::trim) else {
+    let Some((_, _, inner)) = header_brackets(line) else {
         return false;
     };
-    if inner.is_empty() {
+    if bare_key_segments(inner).is_none() {
         return false;
     }
-    let bare_key_path = inner.split('.').all(|seg| {
-        let seg = seg.trim();
-        !seg.is_empty()
-            && seg
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    });
-    if !bare_key_path {
-        return false;
-    }
+    let inner = inner.trim_matches(is_toml_whitespace);
     // The bare-key shapes that are ALSO valid TOML values. `f64::from_str` covers
     // decimal integers, floats, exponents and the inf/nan spellings (sign included —
     // `-` is a bare-key char); underscores are TOML's digit separators; the prefixed
@@ -751,26 +739,47 @@ fn join_stays_open(depth: i32, q: u8, clean: &str) -> bool {
 /// (`[zy gote]`, a no-break space) is returned as written, so no spelling the full parser
 /// rejects matches a reader's table.
 fn normalize_section_header(l: &str) -> String {
-    let (open, close, inner) = match l.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
-        Some(inner) => ("[[", "]]", inner),
-        None => match l.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            Some(inner) => ("[", "]", inner),
-            None => return l.to_string(),
-        },
+    let Some((open, close, inner)) = header_brackets(l) else {
+        return l.to_string();
     };
-    let toml_ws = |c: char| c == ' ' || c == '\t';
-    let segments: Vec<&str> = inner.split('.').map(|s| s.trim_matches(toml_ws)).collect();
-    let bare_key_path = segments.iter().all(|seg| {
+    match bare_key_segments(inner) {
+        Some(segments) => format!("{open}{}{close}", segments.join(".")),
+        None => l.to_string(),
+    }
+}
+
+/// TOML's whitespace around keys: space and tab, nothing else.
+fn is_toml_whitespace(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// The bracket spelling and the text between the brackets of a `[name]` / `[[name]]` line.
+fn header_brackets(line: &str) -> Option<(&'static str, &'static str, &str)> {
+    match line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        Some(inner) => Some(("[[", "]]", inner)),
+        None => line
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .map(|inner| ("[", "]", inner)),
+    }
+}
+
+/// The segments of a bare dotted key (`zygote`, `zygote . pool`) with TOML whitespace
+/// around each removed, or `None` when a segment is empty or holds a character outside
+/// the bare-key set. The header rescue and the header match share this one grammar, so
+/// a spelling TOML refuses is neither a header that ends a join nor one a reader matches.
+fn bare_key_segments(inner: &str) -> Option<Vec<&str>> {
+    let segments: Vec<&str> = inner
+        .split('.')
+        .map(|s| s.trim_matches(is_toml_whitespace))
+        .collect();
+    let bare = segments.iter().all(|seg| {
         !seg.is_empty()
             && seg
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     });
-    if bare_key_path {
-        format!("{open}{}{close}", segments.join("."))
-    } else {
-        l.to_string()
-    }
+    bare.then_some(segments)
 }
 
 /// Visit `(section_header, key, raw_value)` entries across a relaxed TOML document, joining
@@ -4294,6 +4303,31 @@ mod tests {
             ["[ \"zygote\" ]"],
             "a quoted header keeps its spelling: its segments are not re-split or trimmed"
         );
+    }
+
+    /// The header rescue inside an open array and the readers' header match use one
+    /// grammar: a tab-spaced header ends the join and is read, while a no-break-space
+    /// header (TOML refuses it) is neither rescued nor matched and stays array content.
+    #[test]
+    fn toml_entry_walker_header_rescue_and_match_share_one_grammar() {
+        let tabbed = "deps = [\n 1,\n[\tzygote\t]\nidle_ttl_secs = 1\n";
+        assert_eq!(
+            super::toml_value(tabbed, "zygote", "idle_ttl_secs").as_deref(),
+            Some("1"),
+            "a header the rescue accepts is one the readers match"
+        );
+        let nbsp = "deps = [\n 1,\n[\u{a0}zygote\u{a0}]\nidle_ttl_secs = 1\n";
+        let mut sections = Vec::new();
+        super::for_each_toml_entry(nbsp, |s, k, _| {
+            if k.is_empty() {
+                sections.push(s.to_string());
+            }
+        });
+        assert!(
+            sections.is_empty(),
+            "a header spelling TOML refuses must not end the join: {sections:?}"
+        );
+        assert_eq!(super::toml_value(nbsp, "zygote", "idle_ttl_secs"), None);
     }
 
     /// The section upsert matches a header the way the readers do, so over a spaced
