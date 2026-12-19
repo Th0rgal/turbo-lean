@@ -1155,26 +1155,39 @@ pub(crate) fn split_inherited_utf8_env_entries(
 ) -> Vec<String> {
     // BOUNDED (`WarnOnce`): the value can be a daemon client's carried library path, so
     // ever-new bad entries must not grow the set without limit. Keyed per (variable,
-    // exact entry bytes), NUL-joined — a NUL can sit in neither half.
+    // exact entry bytes), NUL-joined — a NUL can sit in neither half, and the escaped
+    // spelling is one-to-one with the bytes.
     static WARNED: WarnOnce = WarnOnce::new();
-    let warn_once = |reason: &str, p: &std::path::Path| {
+    let (parts, dropped) = classify_inherited_env_entries(value, var);
+    for (reason, bytes) in dropped {
         if WARNED.first_time(
-            format!("{var}\u{0}{:?}", p.as_os_str()),
+            format!("{var}\u{0}{}", bytes.escape_ascii()),
             "dropped-inherited-entry",
         ) {
             eprintln!(
                 "[turbo-lean] warning: dropping a {reason} inherited {var} entry: {}",
-                p.display()
+                String::from_utf8_lossy(&bytes)
             );
         }
-    };
+    }
+    parts
+}
+
+/// The splitter's decision without its warnings: the kept entries, and every dropped
+/// non-empty piece as (reason, exact bytes), both in input order. The warning loop above
+/// is its only production reader; tests read the dropped pieces here, where stderr is out
+/// of reach.
+pub(crate) fn classify_inherited_env_entries(
+    value: &std::ffi::OsStr,
+    var: &str,
+) -> (Vec<String>, Vec<(&'static str, Vec<u8>)>) {
     // `split_paths` handles `:`, the separator every consumer shares; the variable's EXTRA
     // separators (the loader's `;`; none for LEAN_PATH, where `;` is a literal) split here.
     let extra: &[char] = match path_list_separators(var) {
         [_, rest @ ..] => rest,
         [] => &[],
     };
-    let mut parts = Vec::new();
+    let (mut parts, mut dropped) = (Vec::new(), Vec::new());
     for p in std::env::split_paths(value) {
         match p.to_str() {
             Some(s) => {
@@ -1183,24 +1196,24 @@ pub(crate) fn split_inherited_utf8_env_entries(
                         None => parts.push(piece.to_owned()),
                         Some(LakeEnvEntryError::Empty) => {}
                         Some(LakeEnvEntryError::Relative) => {
-                            warn_once("relative", Path::new(piece));
+                            dropped.push(("relative", piece.as_bytes().to_vec()));
                         }
                         // Unreachable from real env input (an env value cannot carry a NUL
                         // byte, and every separator was just split on), kept total so a new
                         // rule clause cannot slip through here silently.
                         Some(LakeEnvEntryError::Nul) => {
-                            warn_once("NUL-carrying", Path::new(piece));
+                            dropped.push(("NUL-carrying", piece.as_bytes().to_vec()));
                         }
                         Some(LakeEnvEntryError::Separator(_)) => {
-                            warn_once("separator-carrying", Path::new(piece));
+                            dropped.push(("separator-carrying", piece.as_bytes().to_vec()));
                         }
                     }
                 }
             }
-            None => warn_once("non-UTF8", &p),
+            None => dropped.push(("non-UTF8", p.as_os_str().as_encoded_bytes().to_vec())),
         }
     }
-    parts
+    (parts, dropped)
 }
 
 /// The INFALLIBLE anchor half: normalize an already-anchored entry's `.`/`..`

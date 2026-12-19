@@ -2896,20 +2896,10 @@ fn execute_check_shards_batch_payload_deferred(
 
     if !zygote_handled {
         if !req.lean_path.is_empty() {
-            let mut full_lean_path = crate::module_builder::anchor_lean_path_str(&req.lean_path, None)?;
-            if let Some(tc_lib_lean) = lean_bin
-                .parent()
-                .and_then(|b| b.parent())
-                .map(|tc| tc.join("lib").join("lean"))
-                .filter(|p| p.exists())
-            {
-                let tc_lib_str = crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)?;
-                if !crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&full_lean_path))
-                    .any(|e| e == tc_lib_lean)
-                {
-                    full_lean_path = format!("{}:{}", full_lean_path, tc_lib_str);
-                }
-            }
+            let full_lean_path = append_toolchain_lean_path(
+                crate::module_builder::anchor_lean_path_str(&req.lean_path, None)?,
+                &lean_bin,
+            )?;
             env_vars.insert("LEAN_PATH".to_string(), full_lean_path);
         }
 
@@ -3021,6 +3011,26 @@ fn execute_check_shards_batch_payload_deferred(
         )),
         hit_keys,
     ))
+}
+
+/// The fallback compile's LEAN_PATH: the anchored request path with the toolchain's own
+/// `lib/lean` dir appended, unless an entry already names it or the toolchain has none.
+fn append_toolchain_lean_path(full_lean_path: String, lean_bin: &Path) -> Result<String> {
+    let Some(tc_lib_lean) = lean_bin
+        .parent()
+        .and_then(|b| b.parent())
+        .map(|tc| tc.join("lib").join("lean"))
+        .filter(|p| p.exists())
+    else {
+        return Ok(full_lean_path);
+    };
+    let tc_lib_str = crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)?;
+    if crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&full_lean_path))
+        .any(|e| e == tc_lib_lean)
+    {
+        return Ok(full_lean_path);
+    }
+    Ok(format!("{}:{}", full_lean_path, tc_lib_str))
 }
 
 #[cfg(test)]

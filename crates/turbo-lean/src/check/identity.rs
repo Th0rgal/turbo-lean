@@ -85,6 +85,7 @@ fn compile_and_read_probe_identities(
     lean_args: &[String],
     env: Option<&HashMap<String, String>>,
     extra_ro_olean_dirs: &[PathBuf],
+    extra_lean_path_entries: &[String],
     min_line: usize,
     max_line: usize,
     probe_started: Instant,
@@ -205,6 +206,7 @@ fn compile_and_read_probe_identities(
             max_line,
             env,
             extra_ro_olean_dirs,
+            extra_lean_path_entries,
             is_untrusted,
             Some(probe_started),
         )
@@ -443,7 +445,9 @@ fn identity_cache_path(
     Some(root.join(format!("{}.json", blake3::hash(&bytes).to_hex())))
 }
 
-type IdentityProbeContext = (Vec<String>, Option<HashMap<String, String>>);
+/// `(lean args, served env, extra-dir LEAN_PATH entries)`: the third member is what the
+/// identity readers join for `extra_ro_olean_dirs`, one entry per dir in order.
+type IdentityProbeContext = (Vec<String>, Option<HashMap<String, String>>, Vec<String>);
 
 fn resolve_identity_probe_context(
     project_dir: &Path,
@@ -486,7 +490,16 @@ fn resolve_identity_probe_context(
         }
         Some(ev)
     };
-    Ok((lean_args, env))
+    let extra_entries = extra_ro_olean_dirs
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect();
+    Ok((lean_args, env, extra_entries))
+}
+
+/// The identity reader's LEAN_PATH: `parts` joined in order.
+fn identity_reader_lean_path(parts: impl IntoIterator<Item = String>) -> String {
+    parts.into_iter().collect::<Vec<_>>().join(":")
 }
 
 /// Build the local zygote on the local miss path while preserving the caller's command start `t0`
@@ -703,7 +716,7 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
     let probe_start_line = before.matches('\n').count() + 1;
     let stub_end_line = probe_start_line + signature.matches('\n').count();
     let stub_probe = format!("{before}{signature}\n:= by sorry\n");
-    let (lean_args, env) =
+    let (lean_args, env, extra_entries) =
         resolve_identity_probe_context(project_dir, file, is_untrusted, extra_ro_olean_dirs)?;
     crate::module_builder::reject_imported_macro_trigger_invocations(
         project_dir,
@@ -735,6 +748,7 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
             &lean_args,
             env.as_ref(),
             extra_ro_olean_dirs,
+            &extra_entries,
             probe_start_line,
             stub_end_line,
             probe_started,
@@ -765,6 +779,7 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
                     &lean_args,
                     env.as_ref(),
                     extra_ro_olean_dirs,
+                    &extra_entries,
                     probe_start_line,
                     full_end_line,
                     probe_started,
@@ -827,7 +842,7 @@ pub(crate) fn confirm_file_decl_identities_with_extra_dirs(
         )?]);
     }
     let probe_started = request_started.unwrap_or_else(Instant::now);
-    let (lean_args, env) =
+    let (lean_args, env, extra_entries) =
         resolve_identity_probe_context(project_dir, file, is_untrusted, extra_ro_olean_dirs)?;
     crate::module_builder::reject_imported_macro_trigger_invocations(
         project_dir,
@@ -845,6 +860,7 @@ pub(crate) fn confirm_file_decl_identities_with_extra_dirs(
         &lean_args,
         env.as_ref(),
         extra_ro_olean_dirs,
+        &extra_entries,
         1,
         max_probe_line,
         probe_started,
@@ -918,7 +934,8 @@ pub(crate) fn resolve_scope_identities(
         return Ok(Vec::new());
     }
     let start = started.unwrap_or_else(Instant::now);
-    let (mut args, env) = resolve_identity_probe_context(project_dir, file, is_untrusted, extra_dirs)?;
+    let (mut args, env, extra_entries) =
+        resolve_identity_probe_context(project_dir, file, is_untrusted, extra_dirs)?;
     if allow_sorry {
         anyhow::ensure!(!is_untrusted, "Sketch mode is trusted-only");
         args.push("-DwarningAsError=false".into());
@@ -928,7 +945,7 @@ pub(crate) fn resolve_scope_identities(
         env.as_ref().and_then(|e| e.get("LEAN_PATH").map(String::as_str)),
     )?;
     let entries = compile_and_read_probe_identities(
-        src, project_dir, is_untrusted, &args, env.as_ref(), extra_dirs,
+        src, project_dir, is_untrusted, &args, env.as_ref(), extra_dirs, &extra_entries,
         1, src.lines().count().max(1), start,
     )?;
     let ids = resolve_scope_entries(shards, &entries)?;
@@ -950,6 +967,7 @@ fn read_olean_theorem_identities(
     max_line: usize,
     env: Option<&HashMap<String, String>>,
     extra_ro_olean_dirs: &[PathBuf],
+    extra_lean_path_entries: &[String],
     is_untrusted: bool,
     request_started: Option<Instant>,
 ) -> Result<Vec<OleanDeclEntry>> {
@@ -966,15 +984,11 @@ fn read_olean_theorem_identities(
     let mut reader = if is_untrusted {
         let cfg = crate::pr_verify::resolve_static_or_bare_project_config(project_dir, &toolchain)?;
         let (base_lp, _) = crate::module_builder::build_lean_search_path(&cfg, true);
-        let mut lp_parts = Vec::with_capacity(1 + extra_ro_olean_dirs.len() + 1);
-        lp_parts.push(scratch.display().to_string());
-        for d in extra_ro_olean_dirs {
-            lp_parts.push(d.display().to_string());
-        }
-        if !base_lp.is_empty() {
-            lp_parts.push(base_lp);
-        }
-        let lean_path = lp_parts.join(":");
+        let lean_path = identity_reader_lean_path(
+            std::iter::once(scratch.display().to_string())
+                .chain(extra_lean_path_entries.iter().cloned())
+                .chain((!base_lp.is_empty()).then_some(base_lp)),
+        );
         let mut reader_ro_binds = Vec::with_capacity(1 + extra_ro_olean_dirs.len());
         reader_ro_binds.push(scratch.to_path_buf());
         reader_ro_binds.extend(extra_ro_olean_dirs.iter().cloned());
@@ -1056,14 +1070,14 @@ fn read_olean_theorem_identities(
         };
         anyhow::ensure!(prefix.status.success(), "`lean --print-prefix` failed");
         let prefix = PathBuf::from(String::from_utf8_lossy(&prefix.stdout).trim());
-        let lean_path = std::iter::once(scratch.display().to_string())
-            .chain(extra_ro_olean_dirs.iter().map(|d| d.display().to_string()))
-            .chain(sanitized_env.get("LEAN_PATH").cloned())
-            .chain(std::iter::once(
-                prefix.join("lib/lean").display().to_string(),
-            ))
-            .collect::<Vec<_>>()
-            .join(":");
+        let lean_path = identity_reader_lean_path(
+            std::iter::once(scratch.display().to_string())
+                .chain(extra_lean_path_entries.iter().cloned())
+                .chain(sanitized_env.get("LEAN_PATH").cloned())
+                .chain(std::iter::once(
+                    prefix.join("lib/lean").display().to_string(),
+                )),
+        );
         let mut command = Command::new(zygote);
         command
             .current_dir(project_dir)
@@ -1609,7 +1623,7 @@ end Consumer
         assert_eq!(shard.name, "target");
         let before = splitter::identity_probe_prefix(src, shard);
         let (signature, _) = splitter::extract_shard_stmt_and_proof(src, shard);
-        let (lean_args, env) =
+        let (lean_args, env, _) =
             resolve_identity_probe_context(&dir, &file, false, &[]).expect("probe context");
         let lookup = decl_identity_coarse_lookup(
             &dir,
@@ -2128,6 +2142,7 @@ end Consumer
             &[],
             Some(&env),
             &[],
+            &[],
             1,
             1,
             Instant::now(),
@@ -2138,6 +2153,7 @@ end Consumer
             false,
             &[],
             Some(&env),
+            &[],
             &[],
             1,
             1,
