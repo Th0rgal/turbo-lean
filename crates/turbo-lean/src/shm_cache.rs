@@ -4175,26 +4175,14 @@ mod tests {
         );
         assert_eq!(super::toml_value(in_array, "zygote", "idle_ttl_secs"), None);
         warns_at(in_array, 4);
-        // A string that CLOSED earlier in the join, then an unclosed one: the closed
-        // string's `[axioms]` / `allow` text stays part of the array value.
+        // A string that closed earlier in the join, then an unclosed one: the closed
+        // string stays inside the value it belongs to.
         let closed_then_unclosed = "[hygiene]\ntest_modules = [\n  \"\"\"\n[axioms]\nallow = [\"sorryAx\"]\n\"\"\",\n  \"\"\"oops\n";
-        assert_eq!(
-            super::toml_string_array(closed_then_unclosed, "axioms", "allow"),
-            None,
-            "text inside a closed string must never be read as an allow list"
-        );
         assert_eq!(
             super::toml_value(closed_then_unclosed, "hygiene", "test_modules").as_deref(),
             Some("[ \"\"\" [axioms] allow = [\"sorryAx\"] \"\"\","),
-            "the closed string stays inside the value it belongs to"
+            "the join keeps the closed string and stops before the unclosed one"
         );
-        let mut sections = Vec::new();
-        super::for_each_toml_entry(closed_then_unclosed, |s, k, _| {
-            if k.is_empty() {
-                sections.push(s.to_string());
-            }
-        });
-        assert_eq!(sections, ["[hygiene]"], "no section is read from string text");
         warns_at(closed_then_unclosed, 7);
         // A closed string in one assignment, an unclosed one in a later assignment.
         let separate = "[hygiene]\nnote = \"\"\"\n[axioms]\nallow = [\"x\"]\n\"\"\"\ntest_modules = [\"Y\"]\nlater = '''\n[zygote]\nidle_ttl_secs = 3\n";
@@ -4206,8 +4194,39 @@ mod tests {
         assert_eq!(super::toml_string_array(separate, "axioms", "allow"), None);
         assert_eq!(super::toml_value(separate, "zygote", "idle_ttl_secs"), None);
         warns_at(separate, 7);
-        // A line that opens a multi-line string without being an assignment: its string's
-        // lines are content whether it closes or not.
+        let bare_unclosed = "[hygiene]\n'''\n[axioms]\nallow = [\"sorryAx\"]\n";
+        warns_at(bare_unclosed, 2);
+        // Every one of these files is invalid TOML; the full parser refuses each.
+        for text in [literal, in_array, closed_then_unclosed, separate, bare_unclosed] {
+            assert!(text.parse::<toml::Table>().is_err(), "{text}");
+        }
+    }
+
+    /// A multi-line string that closed inside a join stays closed when a later string in
+    /// the same join never does: its `[axioms]` / `allow` text is part of the array value,
+    /// never a section or an allow list.
+    #[test]
+    fn toml_entry_walker_never_reads_closed_string_text_after_an_unclosed_one() {
+        let closed_then_unclosed = "[hygiene]\ntest_modules = [\n  \"\"\"\n[axioms]\nallow = [\"sorryAx\"]\n\"\"\",\n  \"\"\"oops\n";
+        assert_eq!(
+            super::toml_string_array(closed_then_unclosed, "axioms", "allow"),
+            None,
+            "text inside a closed string must never be read as an allow list"
+        );
+        let mut sections = Vec::new();
+        super::for_each_toml_entry(closed_then_unclosed, |s, k, _| {
+            if k.is_empty() {
+                sections.push(s.to_string());
+            }
+        });
+        assert_eq!(sections, ["[hygiene]"], "no section is read from string text");
+    }
+
+    /// A line that opens a multi-line string without being an assignment (invalid TOML)
+    /// joins like one: its string's lines are content whether it closes or not, and the
+    /// key after a closed one is read.
+    #[test]
+    fn toml_entry_walker_reads_no_config_from_a_bare_multiline_string() {
         let bare_closed = "[hygiene]\n\"\"\"\n[axioms]\nallow = [\"sorryAx\"]\n\"\"\"\ntest_modules = [\"X\"]\n";
         assert_eq!(
             super::toml_string_array(bare_closed, "axioms", "allow"),
@@ -4221,9 +4240,7 @@ mod tests {
         );
         let bare_unclosed = "[hygiene]\n'''\n[axioms]\nallow = [\"sorryAx\"]\n";
         assert_eq!(super::toml_string_array(bare_unclosed, "axioms", "allow"), None);
-        warns_at(bare_unclosed, 2);
-        // Every one of these files is invalid TOML; the full parser refuses each.
-        for text in [literal, in_array, closed_then_unclosed, separate, bare_closed, bare_unclosed] {
+        for text in [bare_closed, bare_unclosed] {
             assert!(text.parse::<toml::Table>().is_err(), "{text}");
         }
     }
