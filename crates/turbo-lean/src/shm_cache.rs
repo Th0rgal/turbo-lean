@@ -928,7 +928,9 @@ pub fn upsert_toml_section(
         let stripped = strip_toml_comment(raw_line).trim();
         if stripped.starts_with('[') && stripped.ends_with(']') {
             in_sec = false;
-            if stripped == header {
+            // The readers match the normalized header (`[ name ]` is `[name]`), so the
+            // upsert replaces that section rather than appending a second one.
+            if normalize_section_header(stripped) == header {
                 if !replaced {
                     emit(&mut out);
                     replaced = true;
@@ -4291,6 +4293,34 @@ mod tests {
             quoted_sections,
             ["[ \"zygote\" ]"],
             "a quoted header keeps its spelling: its segments are not re-split or trimmed"
+        );
+    }
+
+    /// The section upsert matches a header the way the readers do, so over a spaced
+    /// `[ zygote ]` it replaces that section in place: one table, the new value read back,
+    /// later sections kept, and the file still valid TOML.
+    #[test]
+    fn upsert_toml_section_replaces_a_spaced_header() {
+        let out = super::upsert_toml_section(
+            "[ zygote ]\nidle_ttl_secs = 3\n\n[build]\nmodule_timeout_secs = 1\n",
+            "zygote",
+            &[("idle_ttl_secs", "10".to_string())],
+        );
+        assert_eq!(
+            super::toml_value(&out, "zygote", "idle_ttl_secs").as_deref(),
+            Some("10"),
+            "the upserted value is the one read back:\n{out}"
+        );
+        assert_eq!(
+            out.lines().filter(|l| l.contains("zygote")).count(),
+            1,
+            "one zygote table, not a second one appended:\n{out}"
+        );
+        assert!(out.parse::<toml::Table>().is_ok(), "the result stays valid TOML:\n{out}");
+        assert_eq!(
+            super::toml_value(&out, "build", "module_timeout_secs").as_deref(),
+            Some("1"),
+            "later sections are kept:\n{out}"
         );
     }
 
