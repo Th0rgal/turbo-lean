@@ -2566,10 +2566,7 @@ pub fn run_fast_check_command(
         };
 
         let bin_key = crate::pack::compute_fastcheck_binary_key(false, &effective_src);
-        let bin_dir = store.root.join("fastcheck_bins");
-        fs::create_dir_all(&bin_dir)?;
-        let cached_bin = bin_dir.join(&bin_key);
-        let compile_cache_hit = cached_bin.exists();
+        let compile_cache_hit = crate::pack::probe_store_fastcheck_bin_hit(&store.root, &bin_key)?;
 
         if !compile_cache_hit {
             let staging = store.fast_staging_dir();
@@ -2582,15 +2579,10 @@ pub fn run_fast_check_command(
                 None
             };
 
-            let shared_populated = cgen_fast_src
-                .as_deref()
-                .map(|s| crate::pack::try_populate_cached_bin_from_shared(&staging, s, &cached_bin))
-                .unwrap_or(false)
-                || crate::pack::try_populate_cached_bin_from_shared(
-                    &staging,
-                    &effective_src,
-                    &cached_bin,
-                );
+            let shared_populated = match cgen_fast_src.as_deref() {
+                Some(s) => crate::pack::try_populate_cached_bin_from_shared(&staging, s, &store.root, &bin_key)?,
+                None => false,
+            } || crate::pack::try_populate_cached_bin_from_shared(&staging, &effective_src, &store.root, &bin_key)?;
 
             if !shared_populated {
                 let mut lean_dir = canon_file
@@ -2684,15 +2676,13 @@ pub fn run_fast_check_command(
                 } else {
                     crate::pack::save_compiled_bin_to_shared(&staging, &effective_src, &tmp_bin);
                 }
-                if fs::rename(&tmp_bin, &cached_bin).is_err() {
-                    fs::copy(&tmp_bin, &cached_bin)?;
-                }
+                crate::pack::install_store_fastcheck_bin(&store.root, &bin_key, &tmp_bin)?;
                 drop(tmp_bin);
             }
         }
 
         let (status_ok, stdout, exec_us) =
-            crate::pack::run_or_read_cached_fastcheck_bin(&cached_bin)?;
+            crate::pack::run_or_read_cached_fastcheck_bin(&store.root, &bin_key)?;
         if json {
             println!(
                 "{}",

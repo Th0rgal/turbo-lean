@@ -3,6 +3,10 @@ name: Reusable Zero-Checkout PR Triage
 on:
   workflow_call:
     inputs:
+      use-leanci:
+        description: "Use the caller's ephemeral lean.ci runner for zero-checkout triage"
+        type: boolean
+        default: false
       enable-auto-merge:
         description: "Arm `gh pr merge --auto --squash` on clean same-repo docs-only / mechanical-only PRs"
         required: false
@@ -35,7 +39,7 @@ on:
 jobs:
   triage:
     name: Zero-Checkout PR Triage & Anti-Slop Gate
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.use-leanci && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       trust_tier: ${{ steps.engine.outputs.trust_tier }}

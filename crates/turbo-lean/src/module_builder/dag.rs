@@ -77,6 +77,10 @@ impl LeanOptionValue {
 /// Static configuration of a `lean_lib` target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeanLibConfig {
+    /// The target's own `srcDir` was refused by the static gate (`..`, root package only), so
+    /// `src_dir` falls back to the package source directory and its modules cannot be located.
+    #[serde(default)]
+    pub src_dir_refused: bool,
     pub name: String,
     pub src_dir: Option<PathBuf>,
     pub roots: Vec<String>,
@@ -108,6 +112,11 @@ pub struct LeanLibConfig {
     /// Shared/dynlib linker setting (`moreLinkObjs`, `moreLinkLibs`, `moreLinkArgs`, `weakLinkArgs`, `libName`, `libPrefixOnWindows`).
     #[serde(default)]
     pub link_unsupported: Option<String>,
+    /// Raw `srcDir` of a root library the static gate refused (`target_src_dir`, e.g. `".."`):
+    /// consumers that can prove containment (the CoW pool's source roots) resolve it relative to
+    /// the package `srcDir`; everything else keeps treating the target as unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_src_dir: Option<PathBuf>,
 }
 /// Static `input_file` / `input_dir` target (Lake's declarative file inputs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +163,10 @@ impl InputTargetConfig {
 /// Static configuration of a `lean_exe` target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeanExeConfig {
+    /// The target's own `srcDir` was refused by the static gate (`..`, root package only), so
+    /// `src_dir` falls back to the package source directory and its modules cannot be located.
+    #[serde(default)]
+    pub src_dir_refused: bool,
     pub name: String,
     #[serde(default)]
     pub exe_name: Option<String>,
@@ -242,6 +255,12 @@ pub struct PackageConfig {
     pub(crate) pre_recipe_config_digest: String,
     #[serde(skip)]
     pub(crate) output_ownership_known: bool,
+    /// The package's output directories (`buildDir`, `leanLibDir`, `nativeLibDir`, `binDir`,
+    /// `irDir`) were read like Lake reads them, even if a recipe body (`def`, `target`,
+    /// `extern_lib`, `script`, ...) was not: such a body cannot set a package field. Implied by
+    /// `output_ownership_known`; it lets a dependency's confined build root be owned (#819).
+    #[serde(skip)]
+    pub(crate) output_dirs_known: bool,
     /// Why turbo-lean cannot build this dependency's modules like Lake (a compile-affecting
     /// setting it does not mirror). A root package fails to parse instead; a dependency can
     /// still be used through Lake's own fresh build outputs.
@@ -251,6 +270,12 @@ pub struct PackageConfig {
     pub native_unsupported: Option<String>,
     #[serde(default)]
     pub link_unsupported: Option<String>,
+    /// H-B10: why this dependency's Lake recipes were not materialized (Lake may not load the
+    /// workspace and nothing the root imports reaches the package). One plan for every consumer:
+    /// artifact validation and input digests skip its recipes, and any module DAG that reaches
+    /// one of its modules (an import or an explicitly requested target) is refused.
+    #[serde(default)]
+    pub recipes_deferred: Option<String>,
 }
 /// Resolved workspace configuration combining root package, `lean-toolchain`, `lake-manifest.json`,
 /// and dependency packages.
@@ -3338,6 +3363,13 @@ pub(super) fn classify_lake_field(scope: LakeScope, key: &str, val: &str) -> Lak
             | "enableArtifactCache?" | "libPrefixOnWindows" | "allowImportAll" | "builtinLint"
             | "builtinLint?" | "checks") => LakeField::Passive,
         (Package, "bootstrap") => only_if(v == "false"),
+        // Lake 4.37 `downloadCacheService` (TOML) / `downloadCacheService?` (Lean DSL): which
+        // `[[cache_service]]` Lake downloads this package's artifacts from, by `lake cache get` and
+        // during optional build-cache fetches. A known field turbo-lean does not mirror (building a
+        // module of the package still fails closed; the root refuses it), but it names a download
+        // source, never one of the five output directories, so unlike an unknown field it leaves those
+        // known (H-B10b; TauCeti in riemann-hypothesis). Other spellings stay Unknown.
+        (Package, "downloadCacheService" | "downloadCacheService?") => LakeField::Unsupported,
         (Lib, "libPrefixOnWindows" | "allowImportAll") => LakeField::Passive,
         _ => LakeField::Unknown,
     }
@@ -3557,7 +3589,7 @@ pub(super) fn parse_lakefile_toml_inner(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "lean-pkg".to_string());
-    let mut pkg = PackageConfig {
+    let mut pkg = PackageConfig { recipes_deferred: None,
         base_name: default_pkg_name.clone(),
         name: default_pkg_name,
         pkg_root: pkg_root.to_path_buf(),
@@ -3583,6 +3615,7 @@ pub(super) fn parse_lakefile_toml_inner(
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
         output_ownership_known: true,
+        output_dirs_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -3801,7 +3834,7 @@ pub(super) fn parse_lakefile_toml_inner(
                     [c, s] if c == "cache" && s == "service" => section = Section::CacheService,
                     [head] if head == "lean_lib" => {
                         let lib_idx = pkg.libs.len();
-                        pkg.libs.push(LeanLibConfig {
+                        pkg.libs.push(LeanLibConfig { src_dir_refused: false,
                             name: String::new(),
                             src_dir: None,
                             roots: Vec::new(),
@@ -3819,12 +3852,13 @@ pub(super) fn parse_lakefile_toml_inner(
                             native_unsupported: None,
                             lib_name: None,
                             link_unsupported: None,
+                            refused_src_dir: None,
                         });
                         section = Section::LeanLib(lib_idx);
                     }
                     [head] if head == "lean_exe" => {
                         let exe_idx = pkg.exes.len();
-                        pkg.exes.push(LeanExeConfig {
+                        pkg.exes.push(LeanExeConfig { src_dir_refused: false,
                             name: String::new(),
                             exe_name: None,
                             src_dir: None,
@@ -4082,7 +4116,11 @@ pub(super) fn parse_lakefile_toml_inner(
                 }
                 match key {
                     "name" => lib.name = lake_module_ident(&parse_toml_string(&val_accum)?)?,
-                    "srcDir" => lib.src_dir = target_src_dir(toml_path_field(), &mut lib.unsupported, is_root_pkg, &location)?,
+                    "srcDir" => {
+                        lib.src_dir = target_src_dir(toml_path_field(), &mut lib.unsupported, is_root_pkg, &location)?;
+                        lib.src_dir_refused = lib.src_dir.is_none();
+                        lib.refused_src_dir = lib.src_dir_refused.then(|| parse_toml_string(&val_accum).ok().map(PathBuf::from)).flatten();
+                    }
                     "roots" => {
                         lib.roots = parse_toml_string_array(&val_accum)?
                             .into_iter()
@@ -4207,7 +4245,7 @@ pub(super) fn parse_lakefile_toml_inner(
                         let p = toml_path_field()?;
                         exe.exe_name = Some(p.to_string_lossy().replace('\\', "/"));
                     }
-                    "srcDir" => exe.src_dir = target_src_dir(toml_path_field(), &mut exe.unsupported, is_root_pkg, &location)?,
+                    "srcDir" => { exe.src_dir = target_src_dir(toml_path_field(), &mut exe.unsupported, is_root_pkg, &location)?; exe.src_dir_refused = exe.src_dir.is_none(); }
                     "root" => exe.root = lake_module_name(&parse_toml_string(&val_accum)?)?,
                     "supportInterpreter" => exe.support_interpreter = parse_toml_bool(&val_accum)?,
                     "platformIndependent" => {
@@ -4302,6 +4340,7 @@ pub(super) fn parse_lakefile_toml_inner(
         && pkg.exes.iter().all(|e| !e.name.is_empty())
         && pkg.extern_libs.iter().all(|x| !x.name.is_empty());
     pkg.output_ownership_known &= named_package && all_targets_named && hash_inputs_from_disk;
+    pkg.output_dirs_known = pkg.output_ownership_known;
     check_empty_roots(&pkg, &empty_roots)?;
     finalize_package_config(
         &mut pkg,
@@ -4873,17 +4912,18 @@ pub(super) fn scan_lean_number(s: &str) -> Option<usize> {
     } else if bare_dot && s[i..].chars().next().is_some_and(|c| is_lean_id_first(c) || c == '«') { return None; }
     Some(i)
 }
+/// Words no lakefile may contain: metaprogramming, elaboration-time IO and `buildType`.
+pub(super) const FORBIDDEN_IDENTS: [&str; 41] = [
+    "run_io", "run_cmd", "run_elab", "run_meta", "run_tac", "buildType", "elab", "elab_rules", "elab_stx_quot", "macro", "macro_rules",
+    "notation", "syntax", "declare_syntax_cat", "infix", "infixl", "infixr", "prefix", "postfix", "initialize", "builtin_initialize",
+    "set_option", "local", "scoped", "attribute", "instance", "unsafe", "html%", "register_option", "register_builtin_option",
+    "register_linter_set", "register_simp_attr", "register_label_attr", "register_grind_attr", "register_sym_simp_attr",
+    "register_sym_simp", "register_sym_dsimp", "register_tactic_tag", "register_try?_tactic", "register_error_explanation", "register_parser_alias",
+];
 pub(super) fn lakefile_lexical_guard(
     src: &str,
     is_root_pkg: bool,
 ) -> std::result::Result<(String, String, BTreeSet<usize>), String> {
-    const FORBIDDEN_IDENTS: [&str; 41] = [
-        "run_io", "run_cmd", "run_elab", "run_meta", "run_tac", "buildType", "elab", "elab_rules", "elab_stx_quot", "macro", "macro_rules",
-        "notation", "syntax", "declare_syntax_cat", "infix", "infixl", "infixr", "prefix", "postfix", "initialize", "builtin_initialize",
-        "set_option", "local", "scoped", "attribute", "instance", "unsafe", "html%", "register_option", "register_builtin_option",
-        "register_linter_set", "register_simp_attr", "register_label_attr", "register_grind_attr", "register_sym_simp_attr",
-        "register_sym_simp", "register_sym_dsimp", "register_tactic_tag", "register_try?_tactic", "register_error_explanation", "register_parser_alias",
-    ];
     let forbidden_word = |word: &str| -> std::result::Result<(), String> {
         match word.split('.').find(|s| FORBIDDEN_IDENTS.contains(s)) {
             Some(bad) => Err(format!("`{bad}`")),
@@ -5725,30 +5765,136 @@ pub(crate) fn parse_lakefile_lean_without_disk_inputs(pkg_root: &Path, lean_path
     parse_lakefile_lean_inner(pkg_root, lean_path, is_root_pkg, false)
 }
 
-pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool, hash_inputs_from_disk: bool) -> Result<PackageConfig> {
-    let raw = fs::read_to_string(lean_path).with_context(|| format!("Failed to read {}", lean_path.display()))?;
-    let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
-    // The opt-in can't-model marker's second site: Lean syntax the static lexer cannot
-    // read is the model's limitation, not the config's fault — real lake loads it.
-    let (guarded, flat, multiline_lines) = lakefile_lexical_guard(&raw, is_root_pkg)
-        .map_err(|e| anyhow::Error::new(UnmodeledLakeConfig(format!("Unsupported Lean syntax in {}: {}: fail-closed static Lake config gate", lean_path.display(), e))))?;
-    if guarded != splitter::strip_lean_comments(&raw) {
-        anyhow::bail!("Unsupported Lean syntax in {}: comment/string scanners disagree: fail-closed static Lake config gate", lean_path.display());
-    }
-    let clean: String = raw.char_indices().map(|(b, c)| if flat.as_bytes()[b] == raw.as_bytes()[b] { c } else { ' ' }).collect();
-    let lean_option_bindings = collect_lakefile_abbrevs_with_policy(&clean, is_root_pkg);
-    let tokens_per_line = lean_tokens_by_line(&clean);
-    if lean_option_bindings.scoped {
-        let has_opt_tok = tokens_per_line.iter().any(|l| l.iter().any(|t| matches!(*t, "leanOptions" | "moreLeanArgs" | "weakLeanArgs")));
-        if has_opt_tok || (tokens_per_line.iter().any(|l| l.contains(&"needs")) && (is_root_pkg || !lakefile_is_plain_with_policy(&clean, is_root_pkg))) {
-            let at = match lakefile_first_non_plain_line(&clean, is_root_pkg) {
-                Some(n) => format!(" at line {n} (`{}`)", raw.lines().nth(n - 1).unwrap_or_default().trim()),
-                None => " (an `abbrev`/`def` with a dotted or reserved name)".to_string(),
+/// #810: blank (keeping line numbers) the root lakefile's commands that never shape what
+/// `lake build` compiles: a `script` (Lake runs it only under `lake run` / `lint` / `test`), a
+/// helper `def`/`abbrev` nothing outside such blocks names, and `meta if get_config? <k> = some
+/// "<v>" then require ...`, which Lake takes only with `-K <k>=<v>` (turbo-lean passes none, and
+/// reads packages from `lake-manifest.json` either way). A block is blanked only if it parses like
+/// a dependency's hook (`CustomBody`) or `require` (`RequirePhase`), no line past its header
+/// starts another command, and it holds no code Lake's elaboration of the lakefile could run
+/// (`by`, `%` elaborators, `#` commands, attributes, `«»`, `FORBIDDEN_IDENTS`); otherwise the gate
+/// refuses it as before. A `meta if` whose package a source of the package may import fails closed.
+pub(super) fn blank_inert_root_commands(raw: &str, pkg_root: &Path, lean_path: &Path) -> Result<String> {
+    // Raw strings, char literals holding a quote or `\`, and `«»` names the guard refuses are lexed
+    // differently by the line scanners: leave such files to the guard.
+    let odd_guil = raw.split('«').skip(1).any(|s| s.split_once('»').is_none_or(|(n, _)| n.contains("--") || !n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '\'' | '!' | '?'))));
+    let raw_str = raw.match_indices('r').any(|(i, _)| matches!(raw[i + 1..].chars().next(), Some('"' | '#')) && !raw[..i].chars().next_back().is_some_and(|c| is_lean_id_rest(c) || c == '.'));
+    if odd_guil || raw_str || raw.contains("'\"") || raw.contains("'\\") { return Ok(raw.to_string()); }
+    // `lines`: comments blanked; `code`: string bodies blanked too (interpolations stay).
+    let (stripped, code_text) = (splitter::strip_lean_comments(raw), splitter::strip_string_literals(raw));
+    let (lines, code): (Vec<&str>, Vec<&str>) = (stripped.split('\n').collect(), code_text.split('\n').collect());
+    if lines.len() != code.len() || lines.len() != raw.split('\n').count() { return Ok(raw.to_string()); }
+    let starts: Vec<usize> = (0..code.len()).filter(|&i| code[i].starts_with(|c: char| !c.is_whitespace() && !matches!(c, ')' | ']' | '}' | '⟩')) && !["++", "|>", "<|"].iter().any(|p| code[i].starts_with(p))).collect();
+    let end_of = |k: usize| starts.get(k + 1).copied().unwrap_or(lines.len());
+    let words = |i: usize| code[i].split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '.' | '#' | '%'))).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    // A dependency-hook parse of lines `hdr..e` whose header continues at byte `off` (`CustomBody`).
+    let hook_ok = |hdr: usize, off: usize, e: usize, is_script: bool| {
+        let Some(mut b) = CustomBody::from_sig_tail(&lines[hdr][off..], char_col(&lines[hdr][..off]), is_script, !is_script, true) else { return false };
+        (hdr + 1..e).all(|i| { let t = lines[i].trim(); t.is_empty() || if lines[i].starts_with(char::is_whitespace) { b.advance_indented(t, lead_ws_cols(lines[i])) } else { b.advance_col0_continuation(t) } }) && b.is_complete()
+    };
+    // (first line, end, header line, name, allowed header commands, `meta if` packages)
+    let mut cands: Vec<(usize, usize, usize, String, [&str; 2], Vec<String>)> = Vec::new();
+    let (mut k, mut prev_attr) = (0, false);
+    while k < starts.len() {
+        let (s, h) = (starts[k], lines[starts[k]].trim_end());
+        k += 1;
+        let after_attr = std::mem::replace(&mut prev_attr, h.starts_with("@["));
+        let name_at = |line: &str, off: usize| clean_lake_ident(take_lake_decl_name_token(&line[off..]).trim_end_matches('.'));
+        if !after_attr && matches!(h, "@[lint_driver]" | "@[test_driver]") && k < starts.len() && lines[starts[k]].starts_with("script ") {
+            let (hdr, e) = (starts[k], end_of(k));
+            let off = 7 + scan_lake_hdr_name(&lines[hdr][7..], true).map_or(usize::MAX - 7, str::len);
+            if off <= lines[hdr].len() && hook_ok(hdr, off, e, true) { cands.push((s, e, hdr, name_at(lines[hdr], 7), ["script", ""], Vec::new())); }
+            (k, prev_attr) = (k + 1, false);
+        } else if after_attr {
+        } else if let Some(r) = h.strip_prefix("script ") {
+            let off = 7 + scan_lake_hdr_name(r, true).map_or(usize::MAX - 7, str::len);
+            if off <= h.len() && hook_ok(s, off, end_of(k - 1), true) { cands.push((s, end_of(k - 1), s, name_at(h, 7), ["script", ""], Vec::new())); }
+        } else if let Some(t) = h.strip_prefix("meta if ") {
+            let t: Vec<&str> = t.split_whitespace().collect();
+            let rest = (t.len() >= 6 && t[0] == "get_config?" && is_lake_ident(t[1]) && t[2..4] == ["=", "some"] && t[4].len() > 1 && plain_string_literal(t[4]).is_ok() && t[5] == "then").then(|| &t[6..]);
+            let (e, body) = match rest {
+                Some([]) if (s + 1..end_of(k - 1)).all(|i| code[i].trim().is_empty()) && k < starts.len() => { k += 1; (end_of(k - 1), starts[k - 1]) }
+                Some([r, ..]) if *r == "require" => (end_of(k - 1), s),
+                _ => continue,
             };
-            anyhow::bail!("Unsupported `leanOptions` / `needs` in {}: lakefile.lean is not plain{at}: scopes, where, open, `;`, notation or metaprogramming are not resolved statically", lean_path.display());
+            // Each `require` (on the header after `then`, or at a line start) parses like the parser's own.
+            let (mut phase, mut pkgs, mut ok): (Option<RequirePhase>, Vec<String>, bool) = (None, Vec::new(), true);
+            for i in body..e {
+                let (t, ind) = (lines[i].trim(), lead_ws_cols(lines[i]));
+                let req = if i == s { t.find("then require ").map(|p| p + 5) } else { t.starts_with("require ").then_some(0) };
+                if let Some(p) = req {
+                    let r = t[p + 8..].trim_start();
+                    pkgs.push(clean_lake_ident(if r.starts_with('"') { r.split('"').nth(3).unwrap_or("") } else { take_lake_decl_name_token(r) }));
+                    let mut ph = RequirePhase::State(0);
+                    ok &= phase.as_ref().is_none_or(RequirePhase::is_complete) && ph.advance(r, ind + char_col(&t[..t.len() - r.len()]), 0);
+                    phase = Some(ph);
+                } else if !t.is_empty() {
+                    ok &= ind > 0 && phase.as_mut().is_some_and(|ph| ph.advance(t, ind, ind));
+                }
+            }
+            ok &= phase.is_some_and(|p| p.is_complete());
+            if ok && pkgs.iter().all(|p| !p.is_empty()) { cands.push((s, e, s, String::new(), ["meta", "require"], pkgs)); }
+        } else {
+            let mut d = h;
+            while let Some(r) = ["private ", "protected ", "partial ", "nonrec ", "noncomputable "].iter().find_map(|m| d.strip_prefix(m)) { d = r.trim_start(); }
+            let kw = ["def ", "abbrev "].into_iter().find(|kw| d.starts_with(kw));
+            if let Some(off) = kw.and_then(|kw| { let r = d[kw.len()..].trim_start(); scan_lean_ident_core(r).map(|n| h.len() - r.len() + n) }) {
+                if hook_ok(s, off, end_of(k - 1), false) { cands.push((s, end_of(k - 1), s, name_at(h, h.len() - d.len() + kw.map_or(0, str::len)), ["def", "abbrev"], Vec::new())); }
+            }
         }
     }
-    let (mut pkg_unsupported, mut in_hook_body) = (None, false);
+    let unsafe_word = |w: &str, ok: &[&str; 2]| (w.len() > 1 && w.starts_with('#')) || (w.len() > 1 && w.ends_with('%')) || matches!(w, "by" | "by_elab" | "decreasing_by") || (w == "else" && ok[0] == "meta")
+        // The kernel's bridge to compiled code, native implementations and elaboration-time reads.
+        || w.split('.').any(|p| matches!(p, "reduceBool" | "reduceNat" | "ofReduceBool" | "ofReduceNat" | "trustCompiler" | "implemented_by" | "extern" | "include_str" | "native_decide" | "evalExpr" | "evalConst"))
+        || w.split('.').any(|p| FORBIDDEN_IDENTS.contains(&p)) || (is_lean_command_token(w) && !matches!(w, "module" | "prelude") && !ok.contains(&w));
+    cands.retain(|(s, e, hdr, name, ok, pkgs)| (!name.is_empty() || !pkgs.is_empty()) && (*s..*e).all(|i| {
+        let hdr_line = i == *hdr || (!pkgs.is_empty() && lines[i].trim_start().starts_with("require "));
+        (!code[i].contains('«') || !pkgs.is_empty()) && (!code[i].contains("@[") || (i == *s && i != *hdr)) && words(i).iter().all(|w| !unsafe_word(w, if hdr_line { ok } else { &["", ""] }))
+    }));
+    // Drop blocks named outside the blanked ones until none is.
+    loop {
+        let blank = |i: usize| cands.iter().any(|c| (c.0..c.1).contains(&i));
+        let refs: HashSet<String> = (0..lines.len()).filter(|&i| !blank(i)).flat_map(|i| words(i)).flat_map(|w| w.split('.').map(str::to_string).collect::<Vec<_>>()).collect();
+        let n = cands.len();
+        cands.retain(|c| c.3.is_empty() || !refs.contains(c.3.rsplit('.').next().unwrap_or(&c.3)));
+        if cands.len() == n { break; }
+    }
+    let mut imports: Option<SourceImports> = None;
+    for (s, _, _, _, _, pkgs) in cands.iter().filter(|c| !c.5.is_empty()) {
+        let manifest = parse_lake_manifest(pkg_root, false).map(|m| m.1);
+        META_IF_SOURCE_WALKS.with(|c| c.set(c.get() + 1));
+        let imports = imports.get_or_insert_with(|| SourceImports::of_packages([pkg_root]));
+        for p in pkgs {
+            let dir = manifest.as_ref().ok().and_then(|m| m.iter().find(|m| clean_lake_ident(&m.name) == *p)).map_or_else(|| pkg_root.join(".lake/packages").join(p), |m| m.dir.clone());
+            if manifest.is_err() || imports.may_import_package(&dir, manifest.as_ref().ok().and_then(|m| m.iter().find(|m| clean_lake_ident(&m.name) == *p)).and_then(|m| m.config_file.as_deref())) {
+                let _ = c_abi::verify_static_lake_config(true, true, false, false);
+                anyhow::bail!("Conditionally required package `{p}` (`meta if` in {} at line {}) may be imported by a source of the package: fail-closed static Lake config gate", lean_path.display(), s + 1);
+            }
+        }
+    }
+    let mut out: Vec<&str> = raw.split('\n').collect();
+    for i in cands.iter().flat_map(|c| c.0..c.1) { out[i] = if out[i].ends_with('\r') { "\r" } else { "" }; }
+    Ok(out.join("\n"))
+}
+
+/// Every lexical-guard error of `src` (at most 16), each with its 1-based line: the guard runs
+/// again with each reported line blanked.
+pub(super) fn lexical_guard_errors(src: &str, is_root_pkg: bool, first: String) -> String {
+    let (mut lines, mut out, mut err) = (src.split('\n').collect::<Vec<_>>(), Vec::new(), first);
+    for _ in 0..16 {
+        let line = (1..=lines.len()).find(|&k| lakefile_lexical_guard(&lines[..k].join("\n"), is_root_pkg).err().as_ref() == Some(&err));
+        out.push(line.map_or_else(|| err.clone(), |n| format!("{err} (line {n})")));
+        let Some(n) = line else { break };
+        lines[n - 1] = "";
+        match lakefile_lexical_guard(&lines.join("\n"), is_root_pkg) { Err(e) => err = e, Ok(_) => break }
+    }
+    out.join("; ")
+}
+
+/// The dynamic Lake constructs (`meta if`, `run_cmd`, `script`, process spawns, ...) of a
+/// comment-stripped lakefile, one message per hit; a dependency's hooks may hold some of them.
+pub(super) fn dynamic_lake_constructs(clean: &str, is_root_pkg: bool, lean_path: &Path) -> Vec<String> {
+    let (mut hits, mut in_hook_body) = (Vec::new(), false);
     for (idx, line) in clean.lines().enumerate() {
         let (ln, t) = (idx + 1, line.trim());
         if t.is_empty() { continue; }
@@ -5758,12 +5904,111 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         for forbidden in ["meta if ", "meta if(", "run_cmd", "run_elab", "run_meta", "#eval", "elab ", "elab_rules", "macro ", "macro_rules", "script ", "lean_script ", "post_update", "IO.Process", "System.Process"] {
             if !is_root_pkg && (matches!(forbidden, "script " | "lean_script " | "post_update") || (in_hook_body && matches!(forbidden, "IO.Process" | "System.Process"))) { continue; }
             if t.starts_with(forbidden) || t.contains(&format!(" {forbidden}")) {
-                unsupported_lake_field(&mut pkg_unsupported, is_root_pkg, RefusalClass::CantModel, format!("Unsupported dynamic Lake construct `{}` in {} at line {ln}", forbidden.trim(), lean_path.display()))?;
+                hits.push(format!("Unsupported dynamic Lake construct `{}` in {} at line {ln}", forbidden.trim(), lean_path.display()));
             }
         }
     }
+    hits
+}
+
+/// Lake 4.37+ `cache_service <name> := CacheService.downloadService "<url>" "<url>"` (upstream
+/// Mathlib `b19a33db`), the `lakefile.lean` form of the passive `[[cache_service]]` the TOML reader
+/// accepts: it only declares a remote artifact service, never what `lake build` compiles. Such a
+/// block (with a `/-- -/` doc comment directly above it) is blanked, keeping line numbers, only in
+/// exactly that shape: a column-0 header outside comments and strings, plain string literals
+/// without escapes or braces, and no other line naming `CacheService` (so a lakefile cannot
+/// redefine the constructor). Anything else is left to the lexical gate, which refuses it.
+pub(super) fn blank_inert_cache_services(raw: &str) -> String {
+    if !raw.contains("cache_service") { return raw.to_string(); }
+    let (stripped, code_text) = (splitter::strip_lean_comments(raw), splitter::strip_string_literals(raw));
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let (plain, code): (Vec<&str>, Vec<&str>) = (stripped.split('\n').collect(), code_text.split('\n').collect());
+    if plain.len() != lines.len() || code.len() != lines.len() { return raw.to_string(); }
+    let lit = |s: &str| s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && !s[1..s.len() - 1].contains(['"', '\\', '{', '}']);
+    let mut blank = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        let Some(rest) = code[i].strip_prefix("cache_service ") else { i += 1; continue };
+        let Some((name, _)) = rest.split_once(":=") else { return raw.to_string() };
+        let name = name.trim();
+        let plain_name = name.strip_prefix('«').and_then(|n| n.strip_suffix('»')).unwrap_or(name);
+        if plain_name.is_empty() || !plain_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) { return raw.to_string(); }
+        let mut end = i + 1;
+        while end < lines.len() && lines[end].starts_with([' ', '\t']) && !lines[end].trim().is_empty() { end += 1; }
+        // No comment on the block itself: its raw and comment-stripped lines agree.
+        if (i..end).any(|j| plain[j] != lines[j]) { return raw.to_string(); }
+        let rhs = (i..end).map(|j| if j == i { lines[j].split_once(":=").map_or("", |p| p.1) } else { lines[j] }).collect::<Vec<_>>().join(" ");
+        let toks: Vec<&str> = rhs.split_whitespace().collect();
+        if !(toks.len() == 3 && toks[0] == "CacheService.downloadService" && toks[1..].iter().all(|t| lit(t))) { return raw.to_string(); }
+        let mut start = i;
+        if i > 0 && lines[i - 1].trim_end().ends_with("-/") {
+            let Some(k) = (0..i).rev().find(|&k| lines[k].starts_with("/--")) else { return raw.to_string() };
+            let body = lines[k..i].join("\n");
+            if body.matches("/-").count() != 1 || body.matches("-/").count() != 1 { return raw.to_string(); }
+            start = k;
+        }
+        blank[start..end].iter_mut().for_each(|b| *b = true);
+        i = end;
+    }
+    if (0..lines.len()).any(|j| !blank[j] && code[j].contains("CacheService")) { return raw.to_string(); }
+    lines.iter().zip(&blank).map(|(l, &b)| if b { if l.ends_with('\r') { "\r" } else { "" } } else { l }).collect::<Vec<_>>().join("\n")
+}
+
+pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool, hash_inputs_from_disk: bool) -> Result<PackageConfig> {
+    let raw = fs::read_to_string(lean_path).with_context(|| format!("Failed to read {}", lean_path.display()))?;
+    let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
+    let raw = blank_inert_cache_services(&raw);
+    let raw = if is_root_pkg { blank_inert_root_commands(&raw, pkg_root, lean_path)? } else { raw };
+    let (guarded, flat, multiline_lines) = match lakefile_lexical_guard(&raw, is_root_pkg) {
+        Ok(g) => g,
+        Err(e) => {
+            let more = dynamic_lake_constructs(&splitter::strip_string_literals(&raw), is_root_pkg, lean_path);
+            // The opt-in can't-model marker's second site: Lean syntax the static lexer
+            // cannot read is the model's limitation, not the config's fault — real lake
+            // loads it. The marker CARRIES upstream's composed message (the per-error
+            // listing plus the dynamic constructs), so the trusted guard's downcast
+            // still classes the refusal while a human reads the same text.
+            return Err(anyhow::Error::new(UnmodeledLakeConfig(format!(
+                "Unsupported Lean syntax in {}: {}{}: fail-closed static Lake config gate",
+                lean_path.display(),
+                lexical_guard_errors(&raw, is_root_pkg, e),
+                more.iter().map(|m| format!(";\n  {m}")).collect::<String>()
+            ))));
+        }
+    };
+    if guarded != splitter::strip_lean_comments(&raw) {
+        anyhow::bail!("Unsupported Lean syntax in {}: comment/string scanners disagree: fail-closed static Lake config gate", lean_path.display());
+    }
+    let clean: String = raw.char_indices().map(|(b, c)| if flat.as_bytes()[b] == raw.as_bytes()[b] { c } else { ' ' }).collect();
+    let lean_option_bindings = collect_lakefile_abbrevs_with_policy(&clean, is_root_pkg);
+    let tokens_per_line = lean_tokens_by_line(&clean);
+    // The root reports every dynamic construct at once; a dependency records the first.
+    let hits = dynamic_lake_constructs(&clean, is_root_pkg, lean_path);
+    if lean_option_bindings.scoped {
+        let has_opt_tok = tokens_per_line.iter().any(|l| l.iter().any(|t| matches!(*t, "leanOptions" | "moreLeanArgs" | "weakLeanArgs")));
+        if has_opt_tok || (tokens_per_line.iter().any(|l| l.contains(&"needs")) && (is_root_pkg || !lakefile_is_plain_with_policy(&clean, is_root_pkg))) {
+            let at = match lakefile_first_non_plain_line(&clean, is_root_pkg) {
+                Some(n) => format!(" at line {n} (`{}`)", raw.lines().nth(n - 1).unwrap_or_default().trim()),
+                None => " (an `abbrev`/`def` with a dotted or reserved name)".to_string(),
+            };
+            let more: String = hits.iter().filter(|_| is_root_pkg).map(|m| format!(";\n  {m}")).collect();
+            anyhow::bail!("Unsupported `leanOptions` / `needs` in {}: lakefile.lean is not plain{at}: scopes, where, open, `;`, notation or metaprogramming are not resolved statically{more}", lean_path.display());
+        }
+    }
+    let mut pkg_unsupported = None;
+    if let Some(first) = hits.first() {
+        // The ONE drain of the dynamic-construct hits: the can't-model class rides
+        // here instead of N times at the scan (the scan only collects), so the
+        // marker semantics survive upstream's collect-then-drain restructure.
+        unsupported_lake_field(
+            &mut pkg_unsupported,
+            is_root_pkg,
+            RefusalClass::CantModel,
+            if is_root_pkg { hits.join(";\n  ") } else { first.clone() },
+        )?;
+    }
     let default_pkg_name = pkg_root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lean-pkg".to_string());
-    let mut pkg = PackageConfig {
+    let mut pkg = PackageConfig { recipes_deferred: None,
         base_name: default_pkg_name.clone(), name: default_pkg_name, pkg_root: pkg_root.to_path_buf(), config_file_kind: "lean".to_string(),
         src_dir: PathBuf::new(), build_dir: PathBuf::from(".lake/build"), bin_dir: PathBuf::from("bin"), lean_lib_dir: PathBuf::from("lib/lean"),
         native_lib_dir: PathBuf::from("lib"), ir_dir: PathBuf::from("ir"), packages_dir: PathBuf::from(".lake/packages"),
@@ -5771,6 +6016,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         default_targets: Vec::new(), libs: Vec::new(), exes: Vec::new(), extern_libs: Vec::new(), custom_targets: Vec::new(), inputs: Vec::new(),
         config_digest: String::new(), pre_recipe_config_digest: String::new(),
         output_ownership_known: pkg_unsupported.is_none() && !tokens_per_line.iter().any(|l| l.contains(&";")),
+        output_dirs_known: false,
         unsupported: pkg_unsupported, native_unsupported: None, link_unsupported: None,
     };
     let check_embedded_cmd = |raw_l: &str, l_idx: usize, dsl: bool, pkg: &mut PackageConfig| -> Result<()> {
@@ -5818,18 +6064,29 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
             }
         }
     };
+    // Each line's clearing of `output_ownership_known` is observed on its own: inside the body of a
+    // recipe command (which cannot set a package field) it keeps the output directories known.
+    // A `;` anywhere clears ownership up front; for the directories it counts per line (below).
+    let (mut ownership_known, mut dirs_known, mut recipe_ctx) = (pkg.output_ownership_known, pkg.unsupported.is_none(), false);
+    pkg.output_ownership_known = true;
+    let mut observe = |pkg: &mut PackageConfig, recipe: bool| {
+        if !std::mem::replace(&mut pkg.output_ownership_known, true) { ownership_known = false; dirs_known &= recipe; }
+    };
     let mut i = 0usize;
     while i < lines.len() {
         let line_no = i + 1;
         let raw_line = lines[i];
         let (mut trimmed, indent) = (raw_line.trim(), raw_line.len() - raw_line.trim_start().len());
         i += 1;
+        observe(&mut pkg, recipe_ctx);
         if !trimmed.is_empty() && indent == 0 {
             let has_semi = tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";"));
             if !has_semi { if let DeclBlock::Custom(ref mut body) = current_block { if body.advance_col0_continuation(trimmed) { check_embedded_cmd(raw_line, line_no - 1, scope.dsl_open(), &mut pkg)?; continue; } } }
             if matches!(&current_block, DeclBlock::Require(r) if !r.is_complete()) || matches!(&current_block, DeclBlock::Custom(b) if !b.is_complete()) {
                 reject_pkg_decl(&mut pkg, is_root_pkg, format!("Incomplete Lake declaration in {} before line {line_no}", lean_path.display()))?;
             }
+            observe(&mut pkg, recipe_ctx && matches!(current_block, DeclBlock::Custom(_) | DeclBlock::Unknown));
+            recipe_ctx = !has_semi && is_lake_recipe_header(trimmed);
             let is_braced = matches!(current_block, DeclBlock::Package { braced: true } | DeclBlock::LeanLib { braced: true, .. } | DeclBlock::LeanExe { braced: true, .. });
             if is_braced && trimmed == "}" { check_embedded_cmd(raw_line, line_no - 1, scope.dsl_open(), &mut pkg)?; current_block = DeclBlock::None; block_keys.clear(); continue; }
             anyhow::ensure!(!is_braced, "Unclosed braced Lake declaration before `{trimmed}` in {} at line {line_no}: fail-closed static Lake config gate", lean_path.display());
@@ -6030,7 +6287,12 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                         let declared_targets = if !is_root_pkg && key == "needs" { dep_declared_target_names(&pkg) } else { Vec::new() };
                         let lib = &mut pkg.libs[lib_idx];
                         match key {
-                            "srcDir" => lib.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut lib.unsupported, is_root_pkg, &location)?,
+                            "srcDir" => {
+                                lib.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut lib.unsupported, is_root_pkg, &location)?;
+                                lib.src_dir_refused = lib.src_dir.is_none();
+                                let raw = val_accum.trim();
+                                lib.refused_src_dir = (lib.src_dir_refused && raw.starts_with('"')).then(|| plain_string_literal(raw).ok().map(PathBuf::from)).flatten();
+                            }
                             "roots" => {
                                 lib.roots = parse_lean_ident_array_expr(&val_accum)?;
                                 if lib.roots.is_empty() { empty_roots.insert(lib_idx); }
@@ -6067,7 +6329,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                         let exe = &mut pkg.exes[exe_idx];
                         match key {
                             "exeName" => exe.exe_name = Some(parse_lean_path_literal(key, &val_accum)?.to_string_lossy().replace('\\', "/")),
-                            "srcDir" => exe.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut exe.unsupported, is_root_pkg, &location)?,
+                            "srcDir" => { exe.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut exe.unsupported, is_root_pkg, &location)?; exe.src_dir_refused = exe.src_dir.is_none(); }
                             "root" => exe.root = lake_name_literal(&val_accum, "root")?,
                             "supportInterpreter" => exe.support_interpreter = parse_toml_bool(&val_accum)?,
                             "platformIndependent" => exe.platform_independent = parse_lean_option_bool(&val_accum, &location)?,
@@ -6111,10 +6373,12 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
     if in_attr_prefix || scope.in_pending || pending_default_target || matches!(&current_block, DeclBlock::Require(r) if !r.is_complete()) || matches!(&current_block, DeclBlock::Custom(b) if !b.is_complete()) {
         reject_pkg_decl(&mut pkg, is_root_pkg, format!("Incomplete Lake declaration in {}", lean_path.display()))?;
     }
+    observe(&mut pkg, recipe_ctx);
     let valid_id = |s: &str| !s.is_empty() && s != "where";
     let all_targets_named = pkg.libs.iter().all(|l| valid_id(&l.name)) && pkg.exes.iter().all(|e| valid_id(&e.name))
         && pkg.inputs.iter().all(|i| valid_id(&i.name)) && pkg.extern_libs.iter().all(|x| valid_id(&x.name)) && pkg.custom_targets.iter().all(|t| valid_id(t));
-    pkg.output_ownership_known &= package_count == 1 && named_package && all_targets_named && hash_inputs_from_disk;
+    let config_complete = package_count == 1 && named_package && all_targets_named && hash_inputs_from_disk;
+    (pkg.output_ownership_known, pkg.output_dirs_known) = (ownership_known && config_complete, dirs_known && config_complete);
     check_empty_roots(&pkg, &empty_roots)?;
     if let Some(inp) = pkg.inputs.iter().find(|i| lean_option_bindings.value_decls.contains(&i.name)) {
         if is_root_pkg { let _ = c_abi::verify_static_lake_config(true, true, false, false); }
@@ -6197,11 +6461,12 @@ pub(super) fn process_top_level_lake_decl(
         let name_part = rest.split_whitespace().next().unwrap_or("");
         let lib_name = lean_target_header(name_part)?;
         let idx = pkg.libs.len();
-        pkg.libs.push(LeanLibConfig {
+        pkg.libs.push(LeanLibConfig { src_dir_refused: false,
             name: lib_name,
             src_dir: None, roots: Vec::new(), globs: Vec::new(), more_lean_args: Vec::new(), weak_lean_args: Vec::new(),
             lean_options: BTreeMap::new(), precompile_modules: None, platform_independent: None, default_facets: Vec::new(),
             is_default_target: is_def, needs: Vec::new(), custom_target_needs: Vec::new(), unsupported: None, native_unsupported: None, lib_name: None, link_unsupported: None,
+            refused_src_dir: None,
         });
         if trimmed.split_whitespace().eq(["lean_lib", "where"]) { pkg.libs[idx].name.clear(); }
         *current_block = if has_block(trimmed) { DeclBlock::LeanLib { idx, braced: trimmed.ends_with('{') } } else { DeclBlock::None };
@@ -6211,7 +6476,7 @@ pub(super) fn process_top_level_lake_decl(
         let name_part = rest.split_whitespace().next().unwrap_or("");
         let exe_name = lean_target_header(name_part)?;
         let idx = pkg.exes.len();
-        pkg.exes.push(LeanExeConfig {
+        pkg.exes.push(LeanExeConfig { src_dir_refused: false,
             name: exe_name.clone(),
             exe_name: None, src_dir: None, root: exe_name, support_interpreter: false, more_lean_args: Vec::new(), weak_lean_args: Vec::new(),
             lean_options: BTreeMap::new(), platform_independent: None, is_default_target: is_def, needs: Vec::new(), custom_target_needs: Vec::new(), unsupported: None, native_unsupported: None, link_unsupported: None,
@@ -6419,6 +6684,14 @@ const LEAN_BIN_OPS: [&str; 68] = [
 const LEAN_1C_OPS: [char; 13] = ['+', '-', '*', '/', '%', '<', '>', '=', '$', '^', ':', '\\', '~'];
 pub(super) fn is_lean_1c_op(c: char) -> bool {
     LEAN_1C_OPS.contains(&c) || matches!(c, '∘' | '▸' | '∈' | '∉' | '⊆' | '⊇' | '⊂' | '⊃' | '∩' | '∪' | '≈' | '≋' | '≍' | '≼' | '∣' | '⊕' | '•' | '⊑' | '⇨' | '⊓' | '⊔')
+}
+/// A column-0 command whose body is code Lake runs, never a package field: `def`/`abbrev` helpers
+/// (with modifiers), custom `target`s, `extern_lib`s, `script`s and `post_update` hooks.
+pub(super) fn is_lake_recipe_header(line: &str) -> bool {
+    let mut h = line;
+    while let Some((r, _, _)) = strip_lake_target_attr_block(h) { h = r.trim_start(); }
+    let kw = h.split_whitespace().find(|w| !matches!(*w, "private" | "protected" | "noncomputable" | "partial" | "unsafe" | "nonrec"));
+    matches!(kw, Some("def" | "abbrev" | "target" | "extern_lib" | "script" | "lean_script" | "post_update"))
 }
 pub(super) fn is_lake_dsl_scoped_cmd(t: &str) -> bool {
     matches!(t, "package" | "post_update" | "require" | "module_facet" | "package_facet" | "library_facet" | "target" | "lean_lib" | "lean_exe" | "input_file" | "input_dir" | "extern_lib" | "script" | "lean_script")
@@ -7557,14 +7830,16 @@ pub fn resolve_file_lean_args_in_package(pkg: &PackageConfig, file_path: &Path) 
     package_default_lean_args(pkg)
 }
 
-/// Absence of a Lake config is allowed for standalone files; invalid configs are errors.
+/// The workspace root package, parsed as the root like `resolve_project_config` does (#819: in
+/// dependency mode the root-only relaxations of #810 did not apply). Absence of a Lake config is
+/// allowed for standalone files; invalid configs are errors.
 pub(crate) fn optional_package_config(project_dir: &Path) -> Result<Option<PackageConfig>> {
     if !project_dir.join("lakefile.toml").try_exists()?
         && !project_dir.join("lakefile.lean").try_exists()?
     {
         return Ok(None);
     }
-    resolve_package_config(project_dir, false)
+    resolve_package_config(project_dir, true)
         .with_context(|| {
             format!(
                 "Failed to resolve Lean options in {}",
@@ -7885,7 +8160,7 @@ pub(super) fn finalize_package_config(
     // closed at parse time; this is the dependency half of the same gate, routed through the slot
     // `build_module_dag` already checks before it publishes a Lake trace for any module.
     if let Some(why) = pkg.inputs.iter().find_map(|i| i.unsupported.clone()) {
-        pkg.output_ownership_known = false;
+        (pkg.output_ownership_known, pkg.output_dirs_known) = (false, false);
         pkg.unsupported.get_or_insert(why);
     }
     let pkg_root = pkg.pkg_root.clone();
@@ -8431,15 +8706,30 @@ pub(crate) fn snapshot_import_config(project_dir: &Path) -> Result<ProjectConfig
 /// `.git` and `.lake/packages`), with `names` the file stem and every directory between. Returns
 /// false if a directory could not be read (a missing `dir` reads as empty).
 pub(super) fn walk_lean_names(dir: &Path, f: &mut dyn FnMut(&Path, &[String])) -> bool {
-    fn go(d: &Path, names: &mut Vec<String>, seen: &mut HashSet<PathBuf>, f: &mut dyn FnMut(&Path, &[String])) -> bool {
-        if !fs::canonicalize(d).is_ok_and(|c| seen.insert(c)) { return true; }
-        let rd = match fs::read_dir(d) { Ok(rd) => rd, Err(e) => return e.kind() == std::io::ErrorKind::NotFound };
+    walk_lean_names_watched(dir, f, &mut None)
+}
+
+/// `walk_lean_names`, also recording every directory it reads into `dirs`.
+pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
+    fn go(d: &Path, names: &mut Vec<String>, seen: &mut HashSet<PathBuf>, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
+        // Only a confirmed absence reads as "nothing here" (B02-02); any other canonicalization,
+        // listing or inspection failure makes the walk incomplete. Cycle detection is separate.
+        let not_found = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        match fs::canonicalize(d) {
+            Ok(c) => if !seen.insert(c) { return true; },
+            Err(e) => return not_found(&e),
+        }
+        if let Some(dirs) = dirs { dirs.push(d.to_path_buf()); }
+        let rd = match fs::read_dir(d) { Ok(rd) => rd, Err(e) => return not_found(&e) };
         let mut ok = true;
         for p in rd.map(|e| e.map(|e| e.path())) {
             let Ok(p) = p else { ok = false; continue };
             let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if n == ".git" || (n == "packages" && names.last().is_some_and(|l| l == ".lake")) { continue; }
-            if p.is_dir() { names.push(n); ok &= go(&p, names, seen, f); names.pop(); }
+            // A listed entry that cannot be inspected (dangling symlink, race, permission) is unknown.
+            let Ok(meta) = fs::metadata(&p) else { ok = false; continue };
+            let is_dir = meta.is_dir();
+            if is_dir { names.push(n); ok &= go(&p, names, seen, f, dirs); names.pop(); }
             else if p.extension().is_some_and(|e| e == "lean" || e == "olean") {
                 names.push(p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
                 f(&p, names); names.pop();
@@ -8447,7 +8737,7 @@ pub(super) fn walk_lean_names(dir: &Path, f: &mut dyn FnMut(&Path, &[String])) -
         }
         ok
     }
-    go(dir, &mut Vec::new(), &mut HashSet::new(), f)
+    go(dir, &mut Vec::new(), &mut HashSet::new(), f, dirs)
 }
 
 /// Whether some identifier piece (split at anything but a letter, digit, `_`, `'`, `!`, `?`) of
@@ -8456,18 +8746,434 @@ pub(super) fn names_meet_import_heads(names: &[String], heads: &HashSet<String>)
     names.iter().any(|n| n.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?'))).any(|p| heads.contains(p)))
 }
 
-/// Adds the first name component of every module an `import` in `file` can name: comments are
-/// dropped and the 3 identifiers after each `import` token (`import all X`, `«X».Y`) all count.
-/// Returns false if `file` could not be read.
-pub(super) fn lean_import_heads(file: &Path, out: &mut HashSet<String>) -> bool {
-    if file.extension().is_none_or(|e| e != "lean") { return true; }
-    let Ok(src) = fs::read_to_string(file) else { return false };
-    let norm: String = splitter::strip_lean_comments(&src).chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '.') { c } else { ' ' }).collect();
-    let toks: Vec<&str> = norm.split_whitespace().collect();
-    for (i, _) in toks.iter().enumerate().filter(|(_, t)| **t == "import") {
-        out.extend(toks.iter().skip(i + 1).take(3).filter_map(|t| t.split('.').find(|h| !h.is_empty())).map(str::to_string));
+/// The modules the `import`s of some package sources name: exact module paths (`A/B/C`) from each
+/// parsed header and, for a source whose header does not parse, the legacy over-approximation (the
+/// first name component of the 3 identifiers after every `import` token). `read_all` is false if a
+/// directory or source could not be read.
+#[derive(Default, Clone)]
+pub(super) struct SourceImports {
+    rels: HashSet<String>,
+    heads: HashSet<String>,
+    read_all: bool,
+}
+
+impl SourceImports {
+    /// Memoized per process (H-B3: a warm `check --decl` parsed cedar's root lakefile 7 times, and
+    /// each `meta if` gate re-read every root source). A hit requires every directory the walk read
+    /// and every source it parsed to keep its stat signature (dev, inode, size, mtime, ctime: an
+    /// added, removed, renamed or rewritten file changes one of them). A result whose inputs are
+    /// newer than the stat trust window, or on a filesystem without subsecond timestamps, or that
+    /// could not read everything, is never memoized.
+    pub(super) fn of_packages<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
+        type Memo = HashMap<Vec<PathBuf>, (Vec<(PathBuf, crate::zygote::OleanFileStatSig)>, SourceImports)>;
+        static MEMO: std::sync::OnceLock<std::sync::Mutex<Memo>> = std::sync::OnceLock::new();
+        let sig = |p: &Path| fs::metadata(p).ok().map(|m| crate::zygote::OleanFileStatSig::from_meta(&m));
+        let roots: Vec<PathBuf> = roots.into_iter().map(Path::to_path_buf).collect();
+        let memo = MEMO.get_or_init(Default::default);
+        if let Some((watch, hit)) = memo.lock().ok().and_then(|m| m.get(&roots).cloned()) {
+            if watch.iter().all(|(p, s)| sig(p) == Some(*s)) { return hit; }
+        }
+        #[cfg(test)]
+        SOURCE_IMPORT_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (mut out, mut watched) = (SourceImports { read_all: true, ..Default::default() }, Vec::new());
+        let started = crate::zygote::wall_clock_ns();
+        for root in &roots {
+            let (mut ok, mut dirs, mut files) = (true, Vec::new(), Vec::new());
+            ok &= walk_lean_names_watched(root, &mut |f, _| { ok &= out.add_file(f); if f.extension().is_some_and(|e| e == "lean") { files.push(f.to_path_buf()); } }, &mut Some(&mut dirs));
+            out.read_all &= ok;
+            watched.extend(dirs.into_iter().chain(files));
+        }
+        let watch: Option<Vec<_>> = watched.into_iter().map(|p| sig(&p).map(|s| (p, s))).collect();
+        if let Some(watch) = watch.filter(|w| out.read_all && w.iter().all(|(_, s)| crate::module_builder::olean_stat_sig_trusted_at(s, started))) {
+            if let Ok(mut m) = memo.lock() { if m.len() >= 64 { m.clear(); } m.insert(roots, (watch, out.clone())); }
+        }
+        out
     }
-    true
+
+    fn add_file(&mut self, file: &Path) -> bool {
+        if file.extension().is_none_or(|e| e != "lean") { return true; }
+        let Ok(src) = fs::read_to_string(file) else { return false };
+        let header = parse_header_info(&src);
+        if header.header_error.is_none() {
+            self.rels.extend(header.imports.iter().map(|m| module_name_to_rel_slash(m)));
+            return true;
+        }
+        let norm: String = splitter::strip_lean_comments(&src).chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '.') { c } else { ' ' }).collect();
+        let toks: Vec<&str> = norm.split_whitespace().collect();
+        for (i, _) in toks.iter().enumerate().filter(|(_, t)| **t == "import") {
+            self.heads.extend(toks.iter().skip(i + 1).take(3).filter_map(|t| t.split('.').find(|h| !h.is_empty())).map(str::to_string));
+        }
+        true
+    }
+
+    /// Whether a `.lean`/`.olean` under `dir`, a package whose configuration is unknown (so every
+    /// path suffix of a file may be its module name), can be a module these imports name. A file
+    /// that itself imports a module cannot be that module, since Lake refuses the import cycle:
+    /// verso's `Verso/Parser/Lean.lean` (#819) is never `Lean`. An unreadable `dir`, file or
+    /// `.olean` header counts as a hit.
+    pub(super) fn may_name_module_under(&self, dir: &Path) -> bool {
+        if !self.read_all { return true; }
+        let mut hit = false;
+        let read = walk_lean_names(dir, &mut |f, names| {
+            hit = hit || names_meet_import_heads(names, &self.heads) || (0..names.len()).any(|i| {
+                let rel = names[i..].join("/");
+                self.rels.contains(&rel) && !file_imports_rel(f, &rel)
+            });
+        });
+        hit || !read
+    }
+
+    /// Whether any of these imports names a module `claims` covers (a header that did not parse
+    /// counts by its first name component).
+    pub(super) fn names_any(&self, claims: &[NamespaceClaim]) -> bool {
+        let comps = |rel: &str| rel.split('/').map(str::to_string).collect::<Vec<_>>();
+        self.rels.iter().any(|r| { let m = comps(r); claims.iter().any(|c| c.claims(&m)) })
+            || self.heads.iter().any(|h| claims.iter().any(|c| c.head() == Some(h.as_str())))
+    }
+
+    /// Whether these imports may name a module of the package at `dir` whose configuration the
+    /// gate refused (#819 H-B9). Lake resolves a workspace import only through a registered
+    /// library's names (`LeanLib.isLocalModule`: a root is a name prefix, or a glob matches), so
+    /// when `lakefile_lean_import_namespaces` can enumerate them, only an import inside them (or a
+    /// prebuilt `.olean` at an imported path under the package's default build tree, which Lake
+    /// puts on `LEAN_PATH`) is a hit: verso's `Verso/Parser/Lean.lean` is `Verso.Parser.Lean`,
+    /// never `Lean`. Otherwise every path suffix counts (`may_name_module_under`).
+    pub(super) fn may_import_package(&self, dir: &Path, config_file: Option<&str>) -> bool {
+        if !self.read_all { return true; }
+        let claims = package_config_path(dir, config_file).ok().flatten()
+            .filter(|p| p.extension().is_some_and(|e| e == "lean"))
+            .and_then(|p| lakefile_lean_import_namespaces(&p));
+        let Some(claims) = claims else { return self.may_name_module_under(dir) };
+        let comps = |rel: &str| rel.split('/').map(str::to_string).collect::<Vec<_>>();
+        let claimed = |rel: &str| { let m = comps(rel); claims.iter().any(|c| c.claims(&m)) };
+        // Present, or not provably absent (B02-02), counts as a prebuilt module.
+        let prebuilt = |rel: &str| match fs::symlink_metadata(dir.join(".lake/build/lib/lean").join(format!("{rel}.olean"))) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+        self.rels.iter().any(|r| claimed(r) || prebuilt(r)) || self.heads.iter().any(|h| claims.iter().any(|c| c.head() == Some(h.as_str())))
+    }
+}
+
+thread_local! {
+    /// How many config decisions on this thread consulted workspace source imports (root `meta if
+    /// ... require` gates, B02-05; unimported dependencies' recipes, H-B10): a project config that
+    /// depended on them is not memoized by `PROJECT_CONFIG_MEMO`,
+    /// whose watch list does not cover every source; `SourceImports`' own stat-guarded memo still
+    /// makes the repeat cheap.
+    static META_IF_SOURCE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) static SOURCE_IMPORT_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One library name claim of `LeanLib.isLocalModule`, by module path components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NamespaceClaim {
+    /// A root, or `Glob.andSubmodules`: the name and everything below it.
+    Prefix(Vec<String>),
+    /// `Glob.one`.
+    Exact(Vec<String>),
+    /// `Glob.submodules`: strictly below the name.
+    Below(Vec<String>),
+}
+
+impl NamespaceClaim {
+    fn claims(&self, m: &[String]) -> bool {
+        match self {
+            Self::Prefix(p) => m.starts_with(p),
+            Self::Exact(p) => m == p.as_slice(),
+            Self::Below(p) => m.len() > p.len() && m.starts_with(p),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn claims_for_test(&self, m: &[String]) -> bool { self.claims(m) }
+    fn head(&self) -> Option<&str> {
+        let (Self::Prefix(p) | Self::Exact(p) | Self::Below(p)) = self;
+        p.first().map(String::as_str)
+    }
+}
+
+/// The module names an accepted package makes importable (`LeanLib.isLocalModule`: each library's
+/// roots as name prefixes, its globs), read from its parsed configuration.
+pub(super) fn pkg_import_claims(pkg: &PackageConfig) -> Vec<NamespaceClaim> {
+    let path_of = |name: &str| module_name_to_rel_slash(name).split('/').map(str::to_string).collect::<Vec<_>>();
+    pkg.libs.iter().flat_map(|l| {
+        let roots = if l.roots.is_empty() { vec![l.name.clone()] } else { l.roots.clone() };
+        roots.into_iter().map(|r| NamespaceClaim::Prefix(path_of(&r))).chain(l.globs.iter().map(|g| match g {
+            GlobSpec::One(n) => NamespaceClaim::Exact(path_of(n)),
+            GlobSpec::Submodules(n) => NamespaceClaim::Below(path_of(n)),
+            GlobSpec::AndSubmodules(n) => NamespaceClaim::Prefix(path_of(n)),
+        })).collect::<Vec<_>>()
+    }).collect()
+}
+
+/// The workspace packages whose modules what turbo-lean builds can import (H-B10): the root, then
+/// every dependency one of whose library modules a source of an already-needed package imports,
+/// to a fixpoint. `None` (all needed) when a source walk is incomplete. teorth/analysis: verso is
+/// deferred because nothing imports it, and so are the dependencies only verso uses (`MD4Lean`,
+/// `leansqlite`, `UnicodeBasic`, whose native recipes would otherwise make turbo-lean run Lake,
+/// which would elaborate verso's refused lakefile).
+pub(super) fn packages_imported_from_root(cfg: &ProjectConfig) -> Option<HashSet<PathBuf>> {
+    META_IF_SOURCE_WALKS.with(|c| c.set(c.get() + 1));
+    let mut needed: HashSet<PathBuf> = HashSet::from([cfg.root_pkg.pkg_root.clone()]);
+    loop {
+        let mut roots: Vec<&Path> = needed.iter().map(PathBuf::as_path).collect();
+        roots.sort();
+        let imports = SourceImports::of_packages(roots);
+        if !imports.read_all { return None; }
+        let newly: Vec<PathBuf> = cfg.dep_pkgs.iter()
+            .filter(|p| !needed.contains(&p.pkg_root))
+            .filter(|p| imports.names_any(&pkg_import_claims(p)))
+            .map(|p| p.pkg_root.clone()).collect();
+        if newly.is_empty() { return Some(needed); }
+        needed.extend(newly);
+    }
+}
+
+/// The module names a `lakefile.lean` can make importable, read from its literal `lean_lib` /
+/// `lean_exe` declarations (`roots` default to the target name; `globs`; an executable's `root`),
+/// even when the static gate refuses the file for its recipe code. `None` (fail closed) unless the
+/// file provably registers no other library: no command that can declare or alter one (`macro`,
+/// `syntax`, `elab`, `notation`, `attribute`, `run_cmd`, `initialize`, `meta`, `#eval`, ...), no
+/// other use of `lean_lib`/`lean_exe`/`LeanLibConfig`/`LeanExeConfig`, no `package` `buildDir`/`leanLibDir`,
+/// no import beyond `Lake`/`Lean`/`Std`/`Init`, and every header and `roots`/`globs`/`root` field
+/// literal and on one line.
+pub(super) fn lakefile_lean_import_namespaces(path: &Path) -> Option<Vec<NamespaceClaim>> {
+    const FORBIDDEN: [&str; 24] = [
+        "macro", "macro_rules", "syntax", "declare_syntax_cat", "elab", "elab_rules", "notation", "infix", "infixl",
+        "infixr", "prefix", "postfix", "attribute", "run_cmd", "run_elab", "run_meta", "initialize",
+        "builtin_initialize", "meta", "#eval", "#eval!", "#exit", "LeanLibConfig", "LeanExeConfig",
+    ];
+    let raw = fs::read_to_string(path).ok()?;
+    let code = splitter::strip_string_literals(&splitter::strip_lean_comments(&raw)).into_owned();
+    let lines: Vec<&str> = code.split('\n').collect();
+    let path_of = |name: &str| module_name_to_rel_slash(name).split('/').map(str::to_string).collect::<Vec<_>>();
+    let is_id = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '#');
+    let words = |line: &str| -> Vec<(usize, String)> {
+        let (mut out, mut start) = (Vec::new(), None);
+        for (k, c) in line.char_indices().chain(std::iter::once((line.len(), ' '))) {
+            match (is_id(c), start) {
+                (true, None) => start = Some(k),
+                (false, Some(s)) => { out.push((s, line[s..k].to_string())); start = None; }
+                _ => {}
+            }
+        }
+        out
+    };
+    // Pass 1, every line: nothing may declare or alter a library except a column-0 header.
+    let mut headers = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        let ws = words(line);
+        // `x.prefix` is a projection, not the `prefix` command.
+        if ws.iter().any(|(at, w)| FORBIDDEN.contains(&w.as_str()) && !line[..*at].ends_with('.')) { return None; }
+        if let Some(m) = line.strip_prefix("import ") {
+            if !m.split_whitespace().all(|m| ["Lake", "Lean", "Std", "Init"].iter().any(|r| m == *r || m.starts_with(&format!("{r}.")))) { return None; }
+        }
+        // The `package` block must keep the default build tree, which the prebuilt check reads.
+        if let Some(rest) = line.strip_prefix("package ") {
+            if rest.contains(['{', ':']) || !(rest.trim_end().ends_with("where") || words(rest).len() == 1) { return None; }
+            if lakefile_block_fields(&lines[n + 1..])?.iter().any(|(k, _)| matches!(k.as_str(), "buildDir" | "leanLibDir")) { return None; }
+        }
+        if !ws.iter().any(|(_, w)| w == "lean_lib" || w == "lean_exe") { continue; }
+        let mut head = *line;
+        while let Some((rest, _, _)) = strip_lake_target_attr_block(head) { head = rest.trim_start(); }
+        let (is_lib, rest) = match (head.strip_prefix("lean_lib "), head.strip_prefix("lean_exe ")) {
+            (Some(r), _) => (true, r),
+            (_, Some(r)) => (false, r),
+            _ => return None,
+        };
+        if rest.contains(['{', '}', ':', '(']) || words(rest).iter().filter(|(_, w)| w == "lean_lib" || w == "lean_exe").count() > 0 { return None; }
+        let name = take_lake_decl_name_token(rest).trim();
+        let after = rest.trim_start().get(name.len()..).unwrap_or("").trim();
+        if name.is_empty() || !(after.is_empty() || after == "where") { return None; }
+        headers.push((n, is_lib, name.to_string()));
+    }
+    // Pass 2: each header's indented body (up to the next column-0 line) holds its name fields.
+    let mut claims = Vec::new();
+    for (n, is_lib, name) in headers {
+        let (mut roots, mut globs, mut exe_root) = (None, Vec::new(), None);
+        for (key, val) in lakefile_block_fields(&lines[n + 1..])? {
+            // A name field must be one complete line (B02-01: Lake reads `roots\n  := #[`Hidden]`).
+            let single = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
+            match key.as_str() {
+                "roots" if is_lib => roots = Some(parse_lean_ident_array_expr(single(val)?.trim()).ok()?),
+                "globs" if is_lib => globs = parse_lean_globs_expr(single(val)?.trim()).ok()?,
+                "root" if !is_lib => { let v = single(val)?; exe_root = Some(lake_name_literal(v.trim(), &v).ok()?) }
+                _ => {}
+            }
+        }
+        let roots = if is_lib { roots.unwrap_or_else(|| vec![name.clone()]) } else { vec![exe_root.unwrap_or(name)] };
+        claims.extend(roots.iter().map(|r| NamespaceClaim::Prefix(path_of(r))));
+        claims.extend(globs.iter().map(|g| match g {
+            GlobSpec::One(n) => NamespaceClaim::Exact(path_of(n)),
+            GlobSpec::Submodules(n) => NamespaceClaim::Below(path_of(n)),
+            GlobSpec::AndSubmodules(n) => NamespaceClaim::Prefix(path_of(n)),
+        }));
+    }
+    Some(claims)
+}
+
+/// H-B10b: whether a `lakefile.lean` the full static reader refuses (left out of the workspace because
+/// nothing imports it: verso in teorth/analysis) provably keeps Lake's default output directories
+/// (`.lake/build` with `lib/lean`, `lib`, `bin`, `ir`), so the output-ownership preflight can place
+/// it. Only the package declaration sets those directories, so `false` (fail closed) unless, after
+/// stripping comments and strings: there is exactly one column-0 `package <name>` (bare or `where`)
+/// and no other `package` word; its `where` body reads strictly (B02-01) with only known fields that
+/// cannot move outputs and none of `buildDir`/`leanLibDir`/`nativeLibDir`/`binDir`/`irDir`; no
+/// command can declare or alter a package (`macro`, `syntax`, `elab`, `notation`, `attribute`,
+/// `run_cmd`, `initialize`, `meta`, `local`, `scoped`, any `#` command, ...); every `@[...]`
+/// attribute is a known non-declaring one; no import beyond `Lake`/`Lean`/`Std`/`Init`; and no `;`
+/// outside brackets on a column-0 line (#819 `semi-top`). Reading never runs Lake or the lakefile.
+///
+/// C04 scope: this establishes only the values of Lake's five package output directories
+/// (`buildDir`, `leanLibDir`, `nativeLibDir`, `binDir`, `irDir`) of a left-out package, so the
+/// ownership preflight can confine them. It says nothing about the filesystem effects of the
+/// package's recipes or other Lake facets (`buildArchiveFile`, custom targets, scripts): turbo-lean
+/// never builds such a package or lets Lake load the workspace (`recipes_deferred`,
+/// `ensure_no_deferred_recipe_nodes`, `ensure_lake_may_load_workspace` enforce that independently).
+pub(crate) fn lakefile_lean_keeps_default_output_dirs(path: &Path) -> bool {
+    const FORBIDDEN: [&str; 21] = [
+        "macro", "macro_rules", "syntax", "declare_syntax_cat", "elab", "elab_rules", "notation", "infix", "infixl",
+        "infixr", "prefix", "postfix", "attribute", "run_cmd", "run_elab", "run_meta", "initialize",
+        "builtin_initialize", "meta", "local", "scoped",
+    ];
+    const ATTRS: [&str; 12] = [
+        "default_target", "test_driver", "lint_driver", "noinline", "inline", "always_inline", "specialize",
+        "reducible", "irreducible", "instance", "simp", "deprecated",
+    ];
+    const OUTPUT_FIELDS: [&str; 5] = ["buildDir", "leanLibDir", "nativeLibDir", "binDir", "irDir"];
+    // Package fields turbo-lean reads itself and that do not place outputs.
+    const READ_FIELDS: [&str; 9] = ["srcDir", "packagesDir", "moreLeanArgs", "weakLeanArgs", "leanOptions",
+        "precompileModules", "platformIndependent", "defaultTargets", "name"];
+    let Ok(raw) = fs::read_to_string(path) else { return false };
+    let code = splitter::strip_string_literals(&splitter::strip_lean_comments(&raw)).into_owned();
+    let lines: Vec<&str> = code.split('\n').collect();
+    let is_id = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '#');
+    let words = |line: &str| -> Vec<(usize, String)> {
+        let (mut out, mut start) = (Vec::new(), None);
+        for (k, c) in line.char_indices().chain(std::iter::once((line.len(), ' '))) {
+            match (is_id(c), start) {
+                (true, None) => start = Some(k),
+                (false, Some(s)) => { out.push((s, line[s..k].to_string())); start = None; }
+                _ => {}
+            }
+        }
+        out
+    };
+    let (mut packages, mut depth) = (0usize, 0i64);
+    for (n, line) in lines.iter().enumerate() {
+        for (at, w) in words(line) {
+            // `x.prefix` is a field projection only after a lowercase receiver that is not `_root_`;
+            // `_root_.initialize`, `Lake.DSL.package` and the like are the commands themselves.
+            let receiver: String = line[..at].strip_suffix('.').map(|r| r.chars().rev().take_while(|c| is_id(*c)).collect::<Vec<_>>().into_iter().rev().collect()).unwrap_or_default();
+            let projection = !receiver.is_empty() && receiver != "_root_" && receiver.starts_with(|c: char| c.is_lowercase())
+                && !matches!(w.as_str(), "package" | "initialize" | "builtin_initialize" | "run_cmd" | "run_elab" | "run_meta");
+            if FORBIDDEN.contains(&w.as_str()) && !projection { return false; }
+            // `#[` is an array literal (the word is a bare `#`); any `#name` is a command.
+            if w.starts_with('#') && w.len() > 1 { return false; }
+            if w == "package" && !projection {
+                if at != 0 { return false; }
+                packages += 1;
+                let rest = &line["package".len()..];
+                let rw = words(rest);
+                let bare = rw.len() == 1 && rest.trim() == rw[0].1;
+                let with_where = rw.len() == 2 && rw[1].1 == "where" && rest.trim_end().ends_with("where");
+                if !(bare || with_where) || rest.contains(['{', ':', '(']) { return false; }
+                // A bare `package <name>` must end there: an indented continuation (`where`, `{ ... }`,
+                // `with`, ...) on a following line could set an output directory.
+                if bare && lines[n + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with(char::is_whitespace)) { return false; }
+                if with_where {
+                    let Some(fields) = lakefile_block_fields(&lines[n + 1..]) else { return false };
+                    for (key, val) in fields {
+                        if OUTPUT_FIELDS.contains(&key.as_str()) { return false; }
+                        let known = READ_FIELDS.contains(&key.as_str())
+                            || !matches!(classify_lake_field(LakeScope::Package, &key, val.as_deref().unwrap_or("")), LakeField::Unknown);
+                        if !known { return false; }
+                    }
+                }
+            }
+        }
+        if let Some(m) = line.strip_prefix("import ") {
+            if !m.split_whitespace().all(|m| ["Lake", "Lean", "Std", "Init"].iter().any(|r| m == *r || m.starts_with(&format!("{r}.")))) { return false; }
+        } else if words(line).iter().any(|(_, w)| w == "import") {
+            return false;
+        }
+        // Attributes: every name in every `@[...]` must be a known non-declaring attribute.
+        let mut rest = *line;
+        while let Some(i) = rest.find("@[") {
+            let Some(j) = rest[i..].find(']') else { return false };
+            for item in rest[i + 2..i + j].split(',') {
+                let Some(name) = item.split_whitespace().next() else { return false };
+                if !ATTRS.contains(&name) { return false; }
+            }
+            rest = &rest[i + j + 1..];
+        }
+        // #819 `semi-top`: a `;` outside brackets on a column-0 line (an indented one continues a
+        // command body, and every word of it was checked above).
+        let column0 = line.starts_with(|c: char| !c.is_whitespace());
+        for c in line.chars() {
+            match c {
+                '(' | '[' | '{' | '⟨' => depth += 1,
+                ')' | ']' | '}' | '⟩' => depth -= 1,
+                ';' if depth == 0 && column0 => return false,
+                _ => {}
+            }
+            if depth < 0 { return false; }
+        }
+    }
+    packages == 1 && depth == 0
+}
+
+/// H-B10b: the output directories (build root first) of a manifest package that configuration
+/// resolution left out, when they are known the way Lake reads them: a `lakefile.toml` the
+/// dependency-mode reader parses with its output directories known, or a `lakefile.lean` that
+/// [`lakefile_lean_keeps_default_output_dirs`]. `None` (fail closed) otherwise. Same C04 scope: the
+/// five output directories only, for a package turbo-lean never builds or loads through Lake.
+pub(crate) fn left_out_package_output_dirs(root: &Path, config_file: Option<&str>) -> Option<Vec<PathBuf>> {
+    let path = package_config_path(root, config_file).ok().flatten()?;
+    let dirs = |b: PathBuf, sub: [&Path; 4]| -> Vec<PathBuf> { std::iter::once(b.clone()).chain(sub.iter().map(|s| b.join(s))).collect() };
+    if path.extension().is_some_and(|e| e == "toml") {
+        let pkg = parse_lakefile_toml(root, &path, false).ok()?;
+        return pkg.output_dirs_known.then(|| dirs(pkg.build_root(), [&pkg.lean_lib_dir, &pkg.native_lib_dir, &pkg.bin_dir, &pkg.ir_dir]));
+    }
+    lakefile_lean_keeps_default_output_dirs(&path)
+        .then(|| dirs(root.join(".lake/build"), [Path::new("lib/lean"), Path::new("lib"), Path::new("bin"), Path::new("ir")]))
+}
+
+/// The fields of a `where` declaration body (comment- and string-stripped lines after its header,
+/// up to the next column-0 line): `(key, Some(value))` for a field whose value ends on its line,
+/// `(key, None)` for one continued on later lines. `None` (fail closed, B02-01) unless every
+/// top-level line is positively a `key := ...` field with an identifier key and brackets balance:
+/// a split `roots\n  := ...`, a bare continuation or a stray statement is never "absent".
+pub(super) fn lakefile_block_fields(body: &[&str]) -> Option<Vec<(String, Option<String>)>> {
+    let delta = |l: &str| l.chars().map(|c| match c { '(' | '[' | '{' | '⟨' => 1i64, ')' | ']' | '}' | '⟩' => -1, _ => 0 }).sum::<i64>();
+    let (mut fields, mut depth): (Vec<(String, Option<String>)>, i64) = (Vec::new(), 0);
+    for line in body.iter().take_while(|l| l.starts_with(char::is_whitespace) || l.trim().is_empty()) {
+        let t = line.trim();
+        if t.is_empty() { continue; }
+        if depth == 0 {
+            let (key, val) = t.split_once(":=")?;
+            let key = key.trim();
+            if key.is_empty() || !key.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '\'' | '.' | '!' | '?')) { return None; }
+            depth = delta(val);
+            fields.push((key.to_string(), (depth == 0).then(|| val.to_string())));
+        } else {
+            depth += delta(t);
+        }
+        if depth < 0 { return None; }
+    }
+    (depth == 0).then_some(fields)
+}
+
+/// Whether the `.lean` or `.olean` `file` imports the module at `rel` (false if unreadable).
+fn file_imports_rel(file: &Path, rel: &str) -> bool {
+    if file.extension().is_some_and(|e| e == "olean") {
+        return fs::read(file).ok().and_then(|b| parse_olean_binary_imports(&b))
+            .is_some_and(|(imps, _)| imps.iter().any(|i| module_name_to_rel_slash(&i.module) == rel));
+    }
+    fs::read_to_string(file).ok().map(|s| parse_header_info(&s))
+        .is_some_and(|h| h.header_error.is_none() && h.imports.iter().any(|m| module_name_to_rel_slash(m) == rel))
 }
 
 /// Lake loads every package of a workspace, so turbo-lean runs it only when
@@ -8494,6 +9200,7 @@ fn resolve_project_config_impl(
         .unwrap_or_else(|| project_dir.to_path_buf());
     let allow_memo = !imports_only && !is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
     let window = current_memo_window();
+    let meta_if_walks_before = META_IF_SOURCE_WALKS.with(|c| c.get());
     let env_fp = project_config_env_fingerprint();
     let read_started_ns = crate::zygote::wall_clock_ns();
     if allow_memo {
@@ -8596,7 +9303,7 @@ fn resolve_project_config_impl(
         if let Some(cfg_path) = package_config_path(&dep_dir, config_file)? {
             let mut dep_cfg = match resolve_package_config_file(&dep_dir, false, config_file) {
                 Ok(c) => c,
-                Err(e) if !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, e)); continue; }
+                Err(e) if !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, config_file, e)); continue; }
                 Err(e) => return Err(e),
             };
             if let Some(mn) = manifest_name {
@@ -8611,12 +9318,9 @@ fn resolve_project_config_impl(
     // only if no `import` in any other package's sources can name one of its modules.
     let skipped_dep = !deferred.is_empty();
     if skipped_dep {
-        let (mut imported, mut read_all) = (HashSet::new(), true);
-        for p in std::iter::once(&root_pkg).chain(&dep_pkgs) { read_all &= walk_lean_names(&p.pkg_root, &mut |f, _| read_all &= lean_import_heads(f, &mut imported)); }
-        for (dir, e) in deferred {
-            let mut hit = !read_all;
-            hit |= !walk_lean_names(&dir, &mut |_, names| hit |= names_meet_import_heads(names, &imported));
-            if hit { return Err(e.context(format!("Dependency `{}` may be imported by the workspace", dir.display()))); }
+        let imports = SourceImports::of_packages(std::iter::once(&root_pkg).chain(&dep_pkgs).map(|p| p.pkg_root.as_path()));
+        for (dir, config_file, e) in deferred {
+            if imports.may_import_package(&dir, config_file) { return Err(e.context(format!("Dependency `{}` may be imported by the workspace", dir.display()))); }
         }
     }
     if is_untrusted {
@@ -8681,8 +9385,10 @@ fn resolve_project_config_impl(
         return Ok(cfg);
     }
     let final_cfg = materialize_lake_recipes(&cfg, is_untrusted)?;
-    // Not memoized: a later `import` of the skipped dependency must re-run the check above.
-    if allow_memo && !skipped_dep && current_memo_window() == window {
+    // Not memoized: a later `import` of the skipped dependency, or of a `meta if` package, must
+    // re-run its check (B02-05).
+    let read_meta_if_sources = META_IF_SOURCE_WALKS.with(|c| c.get()) != meta_if_walks_before;
+    if allow_memo && !skipped_dep && !read_meta_if_sources && current_memo_window() == window {
         if let Some(watched_files) =
             collect_project_config_watched_files(&canon_dir, &final_cfg, read_started_ns)
         {
@@ -9247,6 +9953,18 @@ pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig)
         return false;
     };
     lib_sources_all_excluded_with(pkg, lib, &prefix, &crate::splitter::rel_path_excluded)
+}
+
+/// `@<base>/+Module` DAG seeds for the configured modules of `lib` outside `[project] exclude`, when
+/// some but not all of them are excluded (H-B8, verity's `Assurance`: root `UnionAxiomsControls`
+/// imports deliberately unsound negative-control fixtures, so seeding the whole library failed the
+/// DAG's hygiene gate and fell back to every project file). `None` when no module is excluded or
+/// the modules cannot be listed (the caller then seeds the whole library and fails closed).
+pub(crate) fn lib_kept_module_seeds(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str) -> Option<Vec<String>> {
+    let prefix = exclude_prefix_for_pkg(&pkg.pkg_root, !crate::splitter::active_exclude_patterns().is_empty())?;
+    let excluded = |p: &Path| p.strip_prefix(&pkg.pkg_root).is_ok_and(|rel| pkg_file_rel_path_strictly_excluded(pkg, &prefix, rel, &crate::splitter::rel_path_excluded));
+    let (dropped, kept): (Vec<_>, Vec<_>) = expand_lib_configured_modules(pkg, lib).ok()?.into_iter().partition(|(_, p)| excluded(p));
+    (!dropped.is_empty()).then(|| kept.into_iter().map(|(m, _)| format!("@{base}/+{m}")).collect())
 }
 
 /// Whether every source `lib` can build lies strictly under an operator CLI `--exclude` pattern
@@ -11435,9 +12153,23 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
         return Ok(cfg.clone());
     }
     let mut resolved = cfg.clone();
+    // H-B10: when the gate refuses to let Lake load this workspace at all (a dependency config it
+    // refused was left out), a dependency the root cannot import contributes none of its recipes
+    // instead of failing the whole resolution. A workspace Lake may load materializes every
+    // recipe exactly as before (links, input digests and `pr-verify` consume them).
+    let lake_refused = !is_untrusted && ensure_lake_may_load_workspace(cfg).is_err();
+    let mut needed: Option<Option<HashSet<PathBuf>>> = None;
     for pkg in std::iter::once(&mut resolved.root_pkg).chain(&mut resolved.dep_pkgs) {
         let names = required_lake_recipe_names(&root_pkg_root, pkg, is_untrusted);
         if names.is_empty() {
+            continue;
+        }
+        if lake_refused && pkg.pkg_root != root_pkg_root
+            && needed.get_or_insert_with(|| packages_imported_from_root(cfg)).as_ref().is_some_and(|n| !n.contains(&pkg.pkg_root))
+        {
+            pkg.recipes_deferred = Some(format!(
+                "Lake recipes of dependency `{}` ({}) were not materialized: Lake may not load this workspace and nothing the root imports reaches the package",
+                pkg.name, names.join(", ")));
             continue;
         }
         anyhow::ensure!(
@@ -11605,14 +12337,18 @@ pub fn build_module_dag_with_trust(
     is_untrusted: bool,
 ) -> Result<ModuleDag> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
-    build_module_dag_inner(cfg, targets, is_untrusted, false, false)
+    let dag = build_module_dag_inner(cfg, targets, is_untrusted, false, false)?;
+    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
+    Ok(dag)
 }
 
 pub(crate) fn build_module_dag_for_trusted_statement(
     cfg: &ProjectConfig,
     targets: &[String],
 ) -> Result<ModuleDag> {
-    build_module_dag_inner(cfg, targets, false, true, false)
+    let dag = build_module_dag_inner(cfg, targets, false, true, false)?;
+    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
+    Ok(dag)
 }
 
 /// The DAG `export --cone` selects trusted actions from: dependency-package modules are expanded
@@ -11637,7 +12373,23 @@ pub(crate) fn build_module_dag_for_cone_export(
         "Cone export needs a trusted configuration with materialized Lake recipes"
     );
     let _untrusted_shm_guard = crate::shm_cache::enter_untrusted_shm_bypass();
-    build_module_dag_inner(cfg, targets, true, false, true)
+    let dag = build_module_dag_inner(cfg, targets, true, false, true)?;
+    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
+    Ok(dag)
+}
+
+/// H-B10's backstop: a DAG may not reach a package whose Lake recipes were deferred (one of its
+/// modules as a node, or as a prebuilt import), whether through an import or a requested target.
+fn ensure_no_deferred_recipe_nodes(cfg: &ProjectConfig, dag: &ModuleDag) -> Result<()> {
+    for pkg in cfg.dep_pkgs.iter().filter(|p| p.recipes_deferred.is_some()) {
+        let reached = dag.nodes.values().find(|n| n.pkg_root == pkg.pkg_root).map(|n| n.module_name.clone()).or_else(|| {
+            dag.nodes.values().flat_map(|n| n.external_olean_deps.iter()).find(|(_, p)| p.starts_with(&pkg.pkg_root)).map(|(m, _)| m.clone())
+        });
+        if let Some(module) = reached {
+            anyhow::bail!("{} (module `{module}` needs it): fail-closed static Lake config gate", pkg.recipes_deferred.as_deref().unwrap_or_default());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn build_module_dag_inner(
@@ -12316,15 +13068,10 @@ fn build_module_dag_inner_unchecked(
         try_trusted_lean_path_dirs(cfg)?
     };
     let mut nodes: BTreeMap<String, ModuleNode> = BTreeMap::new();
-    let mut root_modules = Vec::new();
-    let mut worklist: VecDeque<(DiscoveredModuleSpec, bool)> = VecDeque::new();
-    for (spec, need_c) in initial_specs {
-        if !root_modules.contains(&spec.module_name) {
-            root_modules.push(spec.module_name.clone());
-        }
-        worklist.push_back((spec, need_c));
-    }
+    let mut root_modules: Vec<_> = initial_specs.iter().map(|(s, _)| s.module_name.clone()).collect();
     root_modules.sort();
+    root_modules.dedup();
+    let mut worklist = VecDeque::from(initial_specs);
     let mut expanded_shared_libs: HashSet<(PathBuf, String)> = HashSet::new();
     let enqueue_shared_lib_mods = |pkg_root: &Path,
                                    lib_name: &str,
@@ -12955,14 +13702,7 @@ fn build_module_dag_inner_unchecked(
                 let mut promoted_direct: Vec<String> = Vec::new();
                 let mut kept_external: Vec<(String, PathBuf)> = Vec::new();
                 for (ext_m, ext_p) in &node.external_olean_deps {
-                    let mut dep_spec_opt = None;
-                    for dp in &cfg.dep_pkgs {
-                        if let Some(ds) = resolve_importable_module_in_package(dp, false, ext_m) {
-                            dep_spec_opt = Some(ds);
-                            break;
-                        }
-                    }
-                    if let Some(ds) = dep_spec_opt {
+                    if let Some(ds) = dep_closure_memo.resolve_dep_pkg_matches(cfg, ext_m).first().cloned() {
                         let is_direct = node.import_specs.iter().any(|is| &is.module == ext_m);
                         if is_direct {
                             if !ds.is_exe_target
@@ -13018,14 +13758,7 @@ fn build_module_dag_inner_unchecked(
             let mut promoted_direct: Vec<String> = Vec::new();
             let mut kept_external: Vec<(String, PathBuf)> = Vec::new();
             for (ext_m, ext_p) in &node.external_olean_deps {
-                let mut dep_spec_opt = None;
-                for dp in &cfg.dep_pkgs {
-                    if let Some(ds) = resolve_importable_module_in_package(dp, false, ext_m) {
-                        dep_spec_opt = Some(ds);
-                        break;
-                    }
-                }
-                if let Some(ds) = dep_spec_opt {
+                if let Some(ds) = dep_closure_memo.resolve_dep_pkg_matches(cfg, ext_m).first().cloned() {
                     if !ds.is_exe_target
                         && (node.is_exe_target || ds.target_name != node.target_name)
                     {
@@ -13064,31 +13797,16 @@ fn build_module_dag_inner_unchecked(
             let Some(node) = nodes.get(&pm) else {
                 continue;
             };
-            let mut has_precomp_ext = false;
-            for (ext_m, _) in &node.external_olean_deps {
-                for dp in &cfg.dep_pkgs {
-                    if let Some(ds) = resolve_importable_module_in_package(dp, false, ext_m) {
-                        if ds.precompile_modules {
-                            has_precomp_ext = true;
-                        }
-                        break;
-                    }
-                }
-            }
+            let has_precomp_ext = node.external_olean_deps.iter().any(|(m, _)| {
+                dep_closure_memo.resolve_dep_pkg_matches(cfg, m).first().is_some_and(|s| s.precompile_modules)
+            });
             if !has_precomp_ext {
                 continue;
             }
             let mut promoted_direct: Vec<String> = Vec::new();
             let mut kept_external: Vec<(String, PathBuf)> = Vec::new();
             for (ext_m, ext_p) in &node.external_olean_deps {
-                let mut dep_spec_opt = None;
-                for dp in &cfg.dep_pkgs {
-                    if let Some(ds) = resolve_importable_module_in_package(dp, false, ext_m) {
-                        dep_spec_opt = Some(ds);
-                        break;
-                    }
-                }
-                if let Some(ds) = dep_spec_opt {
+                if let Some(ds) = dep_closure_memo.resolve_dep_pkg_matches(cfg, ext_m).first().cloned() {
                     if ds.precompile_modules {
                         if !ds.is_exe_target
                             && (node.is_exe_target || ds.target_name != node.target_name)
@@ -13368,9 +14086,11 @@ fn build_module_dag_inner_unchecked(
         }
     }
     let mut precompiled_by_lib: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    let mut visited_by_lib = HashMap::new();
     for other in nodes.values() {
         if !other.is_exe_target && other.precompile_modules {
-            let mut visited_trans: HashSet<String> = HashSet::new();
+            // Only the union of reachable imports for each target is observed.
+            let visited_trans = visited_by_lib.entry(&other.target_name).or_insert_with(HashSet::new);
             let mut stack: Vec<String> = other
                 .import_specs
                 .iter()
@@ -13397,12 +14117,11 @@ fn build_module_dag_inner_unchecked(
             }
         }
     }
+    let shared_modules: HashSet<_> = shared_libs.iter().flat_map(|s| &s.local_modules).collect();
     for node in nodes.values_mut() {
         let explicit_co = explicit_co_export_mods.contains(&node.module_name);
         let explicit_dy = explicit_dynlib_mods.contains(&node.module_name);
-        let in_shared_lib = shared_libs
-            .iter()
-            .any(|s| s.local_modules.iter().any(|m| m == &node.module_name));
+        let in_shared_lib = shared_modules.contains(&node.module_name);
         let imported_by_same_lib_precompiled = !node.is_exe_target
             && precompiled_by_lib
                 .get(&node.target_name)
@@ -13643,6 +14362,7 @@ fn build_module_dag_inner_unchecked(
             true,
         )?;
     }
+    let mut propagated = HashSet::new();
     for m in topological_order.iter().rev() {
         let propagate = nodes.get(m).is_some_and(|n| {
             n.needs_c && (n.precompile_modules || (!is_untrusted && exe_cone_roots.contains(m)))
@@ -13652,9 +14372,8 @@ fn build_module_dag_inner_unchecked(
                 .get(m)
                 .map(|n| n.direct_dag_deps.clone())
                 .unwrap_or_default();
-            let mut visited: HashSet<String> = HashSet::new();
             while let Some(d) = stack.pop() {
-                if !visited.insert(d.clone()) {
+                if !propagated.insert(d.clone()) {
                     continue;
                 }
                 if let Some(dn) = nodes.get_mut(&d) {
@@ -13862,6 +14581,9 @@ pub(crate) fn workspace_lake_inputs_digest(cfg: &ProjectConfig) -> Result<String
     {
         out.push_str(&format!("native:{}\n", cfg.canonical_config_digest));
     }
+    for p in cfg.dep_pkgs.iter().filter(|p| p.recipes_deferred.is_some()) {
+        out.push_str(&format!("deferred:{}\n", p.name));
+    }
     for p in std::iter::once(&cfg.root_pkg)
         .chain(cfg.dep_pkgs.iter())
         .filter(|p| !p.inputs.is_empty())
@@ -13883,6 +14605,12 @@ pub(crate) fn workspace_lake_inputs_digest(cfg: &ProjectConfig) -> Result<String
 
 pub(super) fn validate_materialized_artifacts(cfg: &ProjectConfig) -> Result<()> {
     for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
+        // H-B10: a deferred package contributes nothing to a build; `ensure_no_deferred_recipe_nodes`
+        // refuses any DAG that reaches it, so its recipes are never needed.
+        if pkg.recipes_deferred.is_some() {
+            anyhow::ensure!(pkg.pkg_root != cfg.root_pkg.pkg_root && !cfg.is_untrusted, "Lake recipes of `{}` cannot be deferred", pkg.name);
+            continue;
+        }
         for name in required_lake_recipe_names(&cfg.root_pkg.pkg_root, pkg, cfg.is_untrusted) {
             anyhow::ensure!(
                 pkg.inputs.iter().any(|i| i.name == name),
@@ -14103,7 +14831,7 @@ mod tests {
     }
 
     fn mk_test_pkg(pkg_root: PathBuf) -> PackageConfig {
-        PackageConfig {
+        PackageConfig { recipes_deferred: None,
             name: "demo".to_string(),
             base_name: "demo".to_string(),
             pkg_root,
@@ -14129,6 +14857,7 @@ mod tests {
             config_digest: String::new(),
             pre_recipe_config_digest: String::new(),
             output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -14141,7 +14870,7 @@ mod tests {
         roots: &[&str],
         globs: Vec<GlobSpec>,
     ) -> LeanLibConfig {
-        LeanLibConfig {
+        LeanLibConfig { src_dir_refused: false,
             name: name.to_string(),
             src_dir: src_dir.map(PathBuf::from),
             roots: roots.iter().map(|s| (*s).to_string()).collect(),
@@ -14159,7 +14888,79 @@ mod tests {
             native_unsupported: None,
             lib_name: None,
             link_unsupported: None,
+            refused_src_dir: None,
         }
+    }
+
+    fn prescan_fixture() -> Result<TempDirGuard> {
+        let dir = std::env::temp_dir().join(format!("tl-prescan-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir(&dir)?;
+        Ok(TempDirGuard(dir))
+    }
+
+    #[test]
+    fn prescan_claims_match_expansion() -> Result<()> {
+        let dir = prescan_fixture()?;
+        let mut pkg = mk_test_pkg(dir.0.clone());
+        let src = dir.0.join("src");
+        fs::create_dir_all(src.join("A.B"))?;
+        pkg.libs.push(mk_test_lib("demo", Some("src"), &[], vec![
+            GlobSpec::Submodules("«A.B»".into()), GlobSpec::One("Other".into()),
+        ]));
+        let compare = |pkg: &PackageConfig| {
+            for h in ["A", "A.B", "Other", "Init", ""] {
+                let expected = pkg.libs.iter().any(|lib| expand_lib_configured_modules(pkg, lib)
+                    .is_ok_and(|ms| ms.iter().any(|(m, _)| module_first_rel_segment(m) == h)));
+                assert_eq!(pkg_libs_claim_module_prefix(pkg, h), expected, "{h}");
+            }
+        };
+        compare(&pkg);
+        fs::write(src.join("Other.lean"), "")?;
+        compare(&pkg);
+        fs::write(src.join("A.B/C.lean"), "")?;
+        compare(&pkg);
+        pkg.libs[0].globs = vec![GlobSpec::AndSubmodules("Other".into())];
+        compare(&pkg);
+        fs::remove_file(src.join("Other.lean"))?;
+        reset_lake_inputs_tag_memo();
+        compare(&pkg);
+        pkg.libs[0] = mk_test_lib("demo", Some("src"), &["«A.B».C"], vec![]);
+        compare(&pkg);
+        let out = pkg_lean_lib_dir(&pkg);
+        assert!(!pkg_claims_module_prefix(&pkg, &out, "Init"));
+        fs::create_dir_all(out.join("Init"))?;
+        assert!(pkg_claims_module_prefix(&pkg, &out, "Init"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Stage 1: 15,020 files, no Lean compilation"]
+    fn prescan_15020() -> Result<()> {
+        let dir = prescan_fixture()?;
+        let root = &dir.0;
+        fs::create_dir(root.join("Bench"))?;
+        fs::write(root.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+        fs::write(root.join("lakefile.toml"), "name = \"demo\"\n[[lean_lib]]\nname = \"Bench\"\nglobs = [\"Bench.+\"]\n")?;
+        for i in 0..15020 {
+            fs::write(root.join(format!("Bench/M{i}.lean")), "import Init\n")?;
+        }
+        let start = std::time::Instant::now();
+        let cfg = resolve_project_config(root)?;
+        let config = start.elapsed();
+        let dag = build_module_dag(&cfg, &["Bench".into()])?;
+        let total = start.elapsed();
+        assert_eq!(dag.nodes.len(), 15020);
+        assert_eq!(dag.root_modules.len(), 15020);
+        let preflight = std::time::Instant::now();
+        crate::lake_build::validate_module_outputs(&cfg, &dag)?;
+        let outputs = preflight.elapsed();
+        let probe = std::time::Instant::now();
+        for _ in 0..15020 {
+            assert!(pkg_libs_claim_module_prefix(&cfg.root_pkg, "Bench"));
+            assert!(!pkg_libs_claim_module_prefix(&cfg.root_pkg, "Init"));
+        }
+        eprintln!("config={config:?} config+dag={total:?} outputs={outputs:?} mixed_claims={:?}", probe.elapsed());
+        Ok(())
     }
 
     #[test]
@@ -15106,6 +15907,19 @@ mod tests {
         Ok(())
     }
 
+    /// H-B10b (review B04-p1 item 5): both spellings Lake 4.37 accepts for the download service are
+    /// known-unsupported (output directories stay known); any other spelling stays unknown.
+    #[test]
+    fn download_cache_service_spellings_hb10b() {
+        for key in ["downloadCacheService", "downloadCacheService?"] {
+            assert!(matches!(classify_lake_field(LakeScope::Package, key, "\"svc\""), LakeField::Unsupported), "{key}");
+        }
+        for key in ["download_cache_service", "downloadcacheservice", "downloadCacheServices"] {
+            assert!(matches!(classify_lake_field(LakeScope::Package, key, "\"svc\""), LakeField::Unknown), "{key}");
+        }
+        assert!(matches!(classify_lake_field(LakeScope::Lib, "downloadCacheService", "\"svc\""), LakeField::Unknown), "package scope only");
+    }
+
     /// Lake 4.37 `[[cache_service]]` declarations are passive; unknown fields and
     /// `downloadCacheService` (which makes Lake download a dependency's artifacts) fail closed.
     #[test]
@@ -15236,5 +16050,86 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+    /// H-B3: the `meta if` source-import walk is memoized per process only while every directory and
+    /// source it read keeps its stat signature, and never for inputs inside the stat trust window.
+    #[test]
+    fn source_imports_memo_is_stat_guarded() -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = std::env::temp_dir().join(format!("tl-srcimp-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join("Sub"))?;
+        fs::write(dir.join("A.lean"), "import Foo\n")?;
+        fs::write(dir.join("Sub/B.lean"), "import Baz\n")?;
+        let walks = || SOURCE_IMPORT_WALKS.load(SeqCst);
+        let rels = |si: &SourceImports| { let mut v: Vec<String> = si.rels.iter().filter(|r| *r != "Init").cloned().collect(); v.sort(); v };
+        let age = || std::thread::sleep(std::time::Duration::from_millis(2300));
+        // Fresh inputs (inside the trust window) are never memoized.
+        let w0 = walks();
+        SourceImports::of_packages([dir.as_path()]);
+        SourceImports::of_packages([dir.as_path()]);
+        assert_eq!(walks() - w0, 2, "fresh inputs must not be reused");
+        age();
+        let w1 = walks();
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "Foo"]);
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "Foo"]);
+        assert_eq!(walks() - w1, 1, "unchanged aged inputs are reused");
+        // An added source (its directory's mtime moves) is seen.
+        fs::write(dir.join("Sub/C.lean"), "import DocGen4.Output\n")?;
+        age();
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "DocGen4/Output", "Foo"]);
+        // A same-size in-place rewrite (ctime moves) is seen.
+        fs::write(dir.join("A.lean"), "import Fox\n")?;
+        age();
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "DocGen4/Output", "Fox"]);
+        // A removed source is seen.
+        fs::remove_file(dir.join("Sub/B.lean"))?;
+        age();
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["DocGen4/Output", "Fox"]);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// B02-01: the literal namespace reader returns `None` (fail closed) for any declaration body it
+    /// cannot positively read field by field, including a field split before `:=` that Lake 4.36
+    /// accepts (`roots\n  := #[`Hidden]` builds `Hidden`).
+    #[test]
+    fn lakefile_namespaces_refuse_split_or_unread_fields() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tl-ns-split-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let read = |body: &str| -> Result<Option<Vec<NamespaceClaim>>> {
+            fs::write(dir.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage demo\ndef «x» := 1\n{body}"))?;
+            Ok(lakefile_lean_import_namespaces(&dir.join("lakefile.lean")))
+        };
+        let ok = read("lean_lib Visible where\n  roots := #[`Hidden]\n  -- a comment\n  precompileModules := true\n")?.context("single-line fields read")?;
+        assert_eq!(ok, vec![NamespaceClaim::Prefix(vec!["Hidden".into()])]);
+        for split in ["lean_lib Visible where\n  roots\n    := #[`Hidden]\n", "lean_lib Visible where\n  globs\n    := #[`Hidden]\n",
+            "lean_exe vis where\n  root\n    := `Hidden\n", "lean_lib Visible where\n  roots := #[`A,\n    `Hidden]\n",
+            "lean_lib Visible where\n  precompileModules\n", "lean_lib Visible where\n  moreLeanArgs := #[\"-a\",\n    \"-b\"\n", "package other where\n  buildDir\n    := \"o\"\n"] {
+            assert!(read(split)?.is_none(), "{split}");
+        }
+        // A multi-line value of a field that names no module is still read.
+        assert!(read("lean_lib Visible where\n  moreLeanArgs := #[\"-a\",\n    \"-b\"]\n  roots := #[`V]\n")?.is_some());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// B02-02: a source walk that cannot inspect part of the tree is incomplete, not empty.
+    #[test]
+    fn source_imports_unreadable_subtree_is_incomplete() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tl-srcimp-perm-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join("Locked"))?;
+        fs::write(dir.join("A.lean"), "import Foo\n")?;
+        fs::write(dir.join("Locked/B.lean"), "import DocGen4\n")?;
+        fs::set_permissions(dir.join("Locked"), fs::Permissions::from_mode(0o000))?;
+        let denied = fs::read_dir(dir.join("Locked")).is_err();
+        let si = SourceImports::of_packages([dir.as_path()]);
+        fs::set_permissions(dir.join("Locked"), fs::Permissions::from_mode(0o755))?;
+        if denied {
+            assert!(!si.read_all, "an unreadable directory must not read as empty");
+            assert!(si.may_import_package(&dir.join("nonexistent-dep"), None), "incomplete imports fail closed");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

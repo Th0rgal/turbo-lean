@@ -126,6 +126,7 @@ See **[`docs/ADOPTION.md#6-troubleshooting--escape-hatches`](docs/ADOPTION.md#6-
 - **[`docs/TRUSTED_BASE.md`](docs/TRUSTED_BASE.md)** — Trusted Computing Base boundary and assumptions register
 - **[`docs/dependency-cones.md`](docs/dependency-cones.md)** — Pre-replayed dependency cones for Mathlib/Batteries/ProofWidgets, shipped as deterministic ~32 MiB `TLCP` v1 zstd pack shards
 - **[`docs/specs/DAG_SCHEDULE_SPEC_CARD.md`](docs/specs/DAG_SCHEDULE_SPEC_CARD.md)** & **[`docs/specs/PROVED_RUNS_SPEC_CARD.md`](docs/specs/PROVED_RUNS_SPEC_CARD.md)** — Spec cards for DAG schedule admission and proved-vs-executed runs
+- **[`research/CHARTER.md`](research/CHARTER.md)** & **[`research/FRONTIER.md`](research/FRONTIER.md)** — Continuous performance research constitution, measured frontier, architecture, and experiment ledger across Cold Build, Incremental CI, and Multi-Agent programs
 - **[`CONTRIBUTING.md`](CONTRIBUTING.md)** & **[`ROADMAP.md`](ROADMAP.md)** — How to contribute and active work items
 
 `turbo-lean` is part of **[The Verity Lean Stack](https://veritylabs.dev/tools)** alongside [`lean-native`](https://github.com/Th0rgal/lean-native), [`lean-sys`](https://github.com/Th0rgal/lean-sys), and [`lean-ui`](https://github.com/Th0rgal/lean-ui).

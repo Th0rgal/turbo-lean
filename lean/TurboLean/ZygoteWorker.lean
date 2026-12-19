@@ -1770,11 +1770,30 @@ def plainContainerParamsOk (poly : Bool := false) : Nat → Expr → Bool
     (d == plainContainerSort || (poly && d.isSort && d.sortLevel!.isNeverZero)) && plainContainerParamsOk poly n b
   | _, _ => false
 
+/-- A non-lifting polymorphic sum, the allowlisted `Option.{u} (α : Type u) : Type u` shape (cedar's
+`Qualified (α : Type u) | optional (a : α) | required (a : α)`): at least two constructors (never
+structure-like, so no structure eta through the nested translation; a one-constructor `Poly`/`ULift`
+stays rejected), every parameter in `Type u` with `u` a single universe parameter or `0` (never
+`Sort u`, never `Prop`), every universe parameter bound by a parameter, and a result universe equal
+to the `max` of the parameter universes, so the container never lifts its contents. -/
+def nonLiftingPolySum (cv : InductiveVal) : Bool := Id.run do
+  if cv.ctors.length < 2 || cv.levelParams.isEmpty then return false
+  let mut e := cv.type
+  let mut lvls : Array Level := #[]
+  for _ in [0:cv.numParams] do
+    let .forallE _ (.sort (.succ l)) b _ := e | return false
+    unless l == .zero || l.isParam do return false
+    lvls := lvls.push l
+    e := b
+  let .sort (.succ r) := e | return false
+  let bound := cv.levelParams.all fun p => lvls.contains (.param p)
+  return bound && r.isEquiv (lvls.foldl mkLevelMax' .zero)
+
 mutual
 /-- A container the nested-inductive translation treats like `Option` or `Prod`: declared in the
 same module as the nested type (`home`, so the same audit covers it), a safe,
-monomorphic (no universe parameters), non-indexed, single, non-recursive, non-nested inductive in
-`Type` whose parameters all have type `Type` (e.g. `Alt (Code : Type)`), and whose constructor
+non-indexed, single, non-recursive, non-nested inductive that is either monomorphic in `Type` with
+parameters of type `Type` (e.g. `Alt (Code : Type)`) or a `nonLiftingPolySum`, and whose constructor
 fields are each closed, a parameter, or an allowlisted or plain container applied to such fields.
 No field may mention a parameter under a binder (function domains, lambdas) or depend on an earlier
 field, so a plain wrapper can never smuggle in a recursive or indexed container. `fuel` (2: a plain
@@ -1791,7 +1810,8 @@ partial def plainNestedContainer (env : Environment) (home : Option ModuleIdx) (
   match fuel, env.find? c with
   | fuel + 1, some (.inductInfo cv) =>
       !cv.isUnsafe && cv.numIndices == 0 && !cv.isRec && !cv.isNested && cv.all.length == 1 &&
-        (imported || cv.levelParams.isEmpty) && cv.numParams > 0 && plainContainerParamsOk imported cv.numParams cv.type &&
+        cv.numParams > 0 && (if imported then plainContainerParamsOk true cv.numParams cv.type
+          else cv.levelParams.isEmpty && plainContainerParamsOk false cv.numParams cv.type || nonLiftingPolySum cv) &&
         cv.ctors.all fun ctor => match env.find? ctor with
           | some ci => plainCtorFieldsOk env home cv.numParams fuel 0 ci.type imported
           | none => false
@@ -2229,10 +2249,25 @@ def verifyProofIrrelevantOleanUpdate (moduleName : Name) (oldPath newPath : Syst
   checkMap "exported" oldMod newMod
   checkMap "private" oldFull newFull
 
+-- EXP-A02 Linux diagnostic only: utime + stime (USER_HZ), excluding child CPU.
+-- No filenames or timing data participate in verification or authority.
+private def auditTicks : IO Nat := do
+  if (← IO.getEnv "TURBO_LEAN_AUDIT_CPU") != some "1" then return 0
+  try
+    let fields := (((← IO.FS.readFile "/proc/self/stat").splitOn ") ").getLast?.getD "").splitOn " "
+    return (fields[11]?.bind String.toNat?).getD 0 + (fields[12]?.bind String.toNat?).getD 0
+  catch _ => return 0
+
+private def auditSample (phase : String) (n start : Nat) : IO Unit := do
+  if (← IO.getEnv "TURBO_LEAN_AUDIT_CPU") == some "1" then
+    IO.eprintln s!"[audit-cpu] {phase} {n} {(← auditTicks) - start}"
+
 def replayAuditedModule (moduleName : Name) : IO Unit := do
   let (mod, full) ← readAuditedModuleParts moduleName
+  let tImport ← auditTicks
   let (_, imports) ← importModulesCore mod.imports |>.run
   let base ← finalizeImport imports mod.imports {} 0 false false (isModule := true)
+  auditSample "frontier" 1 tImport
   if (base.getModuleIdx? moduleName).isSome then
     throw <| IO.userError s!"`{moduleName}` appears in its own transitive import closure"
   let mut constants : Std.HashMap Name ConstantInfo := {}
@@ -2247,7 +2282,9 @@ def replayAuditedModule (moduleName : Name) : IO Unit := do
       else
         throw <| IO.userError s!"`{moduleName}` redeclares imported constant `{name}`"
     constants := constants.insert name ci
+  let tReplay ← auditTicks
   let kenv ← replayKernelConstants constants base
+  auditSample "kernel" 1 tReplay
   for i in [:dupProofChecks.size] do
     let tv := dupProofChecks[i]!
     let freshName := Name.mkNum (Name.mkStr `_turbo_dup_check (toString moduleName)) i
@@ -2282,8 +2319,10 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
       if !targetSet.contains imp.module && !seenFrontier.contains imp.module then
         seenFrontier := seenFrontier.insert imp.module
         frontierImports := frontierImports.push imp
+  let tImport ← auditTicks
   let (_, imports) ← importModulesCore frontierImports |>.run
   let base ← finalizeImport imports frontierImports {} 0 false false (isModule := true)
+  auditSample "frontier" moduleNames.size tImport
   for modName in moduleNames do
     if (base.getModuleIdx? modName).isSome then
       throw <| IO.userError s!"replay closure topological invariant violated: `{modName}` imported into base environment"
@@ -2312,7 +2351,9 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
           throw <| IO.userError s!"`{modName}` redeclares closure constant `{name}`"
       else
         constants := constants.insert name ci
+  let tReplay ← auditTicks
   let kenv ← replayKernelConstants constants base
+  auditSample "kernel" moduleNames.size tReplay
   for i in [:dupProofChecks.size] do
     let (modName, tv) := dupProofChecks[i]!
     let freshName := Name.mkNum (Name.mkStr `_turbo_dup_check (toString modName)) i
@@ -2408,6 +2449,9 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     let child ← IO.Process.output {
       cmd := app, args := #["--kernel-replay-module", moduleName.toString]
     }
+    if (← IO.getEnv "TURBO_LEAN_AUDIT_CPU") == some "1" then
+      for line in child.stderr.splitOn "\n" do
+        if line.startsWith "[audit-cpu] " then IO.eprintln line
     match evalKernelReplayChildOutput child with
     | .ok () =>
       replayCache.modify (·.insert moduleName true)
@@ -2452,11 +2496,14 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     dupThmExtrasRef.set (some m)
     return m
   let mut allCSimpEntries : Array (Option ModuleIdx × Lean.Compiler.CSimp.Entry) := #[]
+  let mut scopedByOwner : Array (ModuleIdx × Lean.Compiler.CSimp.Entry) := #[]
   for i in [:env.header.moduleData.size] do
     let mIdx : ModuleIdx := i
     for scEntry in Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx do
       let entry := match scEntry with | .global e | .scoped _ e => e
       allCSimpEntries := allCSimpEntries.push (some mIdx, entry)
+      if let .scoped _ e := scEntry then
+        scopedByOwner := scopedByOwner.push (mIdx, e)
   let globalCSimp := Lean.Compiler.CSimp.ext.getState env
   let scopedCSimp := (Lean.Compiler.CSimp.ext.ext.getState env).scopedEntries.map
   for (_, entry) in globalCSimp.map do
@@ -2544,15 +2591,15 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     if nameMatchesPolicy csimpPatterns name then return true
     if isImportAudit then verifiedCSimp name else pure false
   let unsfTag := "un" ++ "safe"
-  let mut violations : List String := []
-  let mut sorryDecls : List String := []
+  let mut violations : Array String := #[]
+  let mut sorryDecls : Array String := #[]
   let mut seenSorry : Std.HashMap String Bool := {}
   let mut targetIdxs : Std.HashMap ModuleIdx String := {}
   let mut allRoots : Array Name := #[]
   if !skipChildReplay then
     for (rawStr, nm) in targets do
       unless ← replayOnce nm do
-        violations := violations ++ [s!"[TurboLean.KernelReplay] independent kernel re-check of `{rawStr}` failed: {(← replayErrors.get)[nm]?.getD ""}"]
+        violations := violations.push s!"[TurboLean.KernelReplay] independent kernel re-check of `{rawStr}` failed: {(← replayErrors.get)[nm]?.getD ""}"
   for (_, nm) in targets do
     if let some modIdx := env.getModuleIdx? nm then
       if h : modIdx.toNat < env.header.moduleData.size then
@@ -2691,10 +2738,28 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
                   let (o, s) := emitHit thmName lhs rhs callerName out seenLocalHit
                   out := o; seenLocalHit := s
     return out
+  -- Keep owner and extension order: a module's own scoped entries are not imports.
+  -- Only actual scoped entries need the canonical Init provenance check.
+  -- Evaluated lazily on first demand so empty-target non-import calls remain side-effect-identical.
+  let allUnallowedScopedRef ← IO.mkRef (none : Option (Array (ModuleIdx × (Name × Name × Name))))
+  let getAllUnallowedScoped : IO (Array (ModuleIdx × (Name × Name × Name))) := do
+    if let some cached ← allUnallowedScopedRef.get then return cached
+    let mut acc : Array (ModuleIdx × (Name × Name × Name)) := #[]
+    for (mIdx, entry) in scopedByOwner do
+      let some ownerMod := env.header.moduleNames[mIdx.toNat]? | continue
+      if ownerMod.getRoot == `Init && (← isSysrootMod ownerMod) then continue
+      let matchesEntry := (env.find? entry.thmName).any fun ci =>
+        match csimpReplacementPair? env ci with
+        | some (lhs, rhs) => lhs == entry.fromDeclName && rhs == entry.toDeclName
+        | _ => false
+      if !((env.find? entry.thmName).any (·.isTheorem) && matchesEntry && (← csimpAllowed entry.thmName)) then
+        acc := acc.push (mIdx, (entry.thmName, entry.fromDeclName, entry.toDeclName))
+    allUnallowedScopedRef.set (some acc)
+    return acc
   for (rawStr, nm) in targets do
     match env.getModuleIdx? nm with
     | none =>
-      violations := violations ++ [s!"[TurboLean.KernelGate] module `{rawStr}` missing from imported environment"]
+      violations := violations.push s!"[TurboLean.KernelGate] module `{rawStr}` missing from imported environment"
     | some modIdx =>
       targetIdxs := targetIdxs.insert modIdx rawStr
       if h : modIdx.toNat < env.header.moduleData.size then
@@ -2713,12 +2778,12 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
           match cinfo with
           | .axiomInfo _ =>
             if !isAllowedAxiom patterns declName then
-              violations := violations ++ [s!"[TurboLean.KernelGate] custom axiom `{declName}` in `{rawStr}` is forbidden"]
+              violations := violations.push s!"[TurboLean.KernelGate] custom axiom `{declName}` in `{rawStr}` is forbidden"
           | .inductInfo iVal =>
             if iVal.isUnsafe && !unsafeExempt then
-              violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} inductive `{declName}` in `{rawStr}` is forbidden{kernelPolicyHint unsfTag declName}"]
+              violations := violations.push s!"[TurboLean.KernelGate] {unsfTag} inductive `{declName}` in `{rawStr}` is forbidden{kernelPolicyHint unsfTag declName}"
             if iVal.isNested && !unsafeExempt && !nestedInductiveAllowed env iVal then
-              violations := violations ++ [s!"[TurboLean.KernelGate] nested inductive type `{declName}` (sea-monster risk) through a non-core container in `{rawStr}` is forbidden"]
+              violations := violations.push s!"[TurboLean.KernelGate] nested inductive type `{declName}` (sea-monster risk) through a non-core container in `{rawStr}` is forbidden"
           | _ => pure ()
           if let some (lhs, rhs) := csimpCandidatePair? cinfo then
             let isStrict := (csimpReplacementPair? env cinfo).isSome
@@ -2729,10 +2794,10 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
           -- parent pointing back at it); see `isDerivedCtorIdxImplDecl`.
           if cinfo.isUnsafe && !unsafeExempt then
             let hint := if (Lean.Compiler.isUnsafeRecName? declName).isNone then kernelPolicyHint unsfTag declName else ""
-            violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} declaration `{declName}` in `{rawStr}` is forbidden{hint}"]
+            violations := violations.push s!"[TurboLean.KernelGate] {unsfTag} declaration `{declName}` in `{rawStr}` is forbidden{hint}"
           if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? declName).isSome) &&
              !(← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns {} (some modIdx) cinfo #[] stubs.contains allowSorry (if stubs.isEmpty then some importedAxiomMemoRef else none)) then
-            violations := violations ++ [s!"[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `{declName}` in `{rawStr}` is forbidden"]
+            violations := violations.push s!"[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `{declName}` in `{rawStr}` is forbidden"
           -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
           -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
           -- `ctorIdx` still violates.
@@ -2744,7 +2809,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
              !isPinnedFfiOpaque env ffiAllow modIdx cinfo &&
              !implByAllowed declName then
             let hint := if !Lean.isExtern env declName && (Lean.Compiler.getImplementedBy? env declName).isSome then kernelPolicyHint "implemented_by" declName else ""
-            violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{declName}` in `{rawStr}` is forbidden{hint}"]
+            violations := violations.push s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{declName}` in `{rawStr}` is forbidden{hint}"
           let cinfoAxs : Array Name := Id.run do
             if unsafeExempt then return #[]
             let mut acc := axMap[declName]?.getD #[]
@@ -2765,27 +2830,14 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
               let userNm := canonicalName (Lean.privateToUserName declName)
               if !userNm.isEmpty && !((userNm.splitOn "._").length > 1) && !((userNm.splitOn "_proof_").length > 1) && !(seenSorry[userNm]?.getD false) then
                 seenSorry := seenSorry.insert userNm true
-                sorryDecls := sorryDecls ++ [userNm]
+                sorryDecls := sorryDecls.push userNm
               else if sorryDecls.isEmpty && !userNm.isEmpty && !(seenSorry[userNm]?.getD false) then
                 seenSorry := seenSorry.insert userNm true
-                sorryDecls := sorryDecls ++ [userNm]
+                sorryDecls := sorryDecls.push userNm
             else if !(allowSorry && ax == sorryAxName) then
-              violations := violations ++ [s!"[TurboLean.KernelGate] declaration `{declName}` in `{rawStr}` transitively depends on disallowed axiom `{ax}`"]
-        let mut importedScopedCands : Array (Name × Name × Name) := #[]
-        for i in [:env.header.moduleData.size] do
-          let mIdx : ModuleIdx := i
-          if mIdx != modIdx then
-            if let some ownerMod := env.header.moduleNames[i]? then
-              if !(ownerMod.getRoot == `Init && (← isSysrootMod ownerMod)) then
-                for scEntry in Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx do
-                  if let .scoped _ entry := scEntry then
-                    let matchesEntry := (env.find? entry.thmName).any fun ci =>
-                      match csimpReplacementPair? env ci with
-                      | some (lhs, rhs) => lhs == entry.fromDeclName && rhs == entry.toDeclName
-                      | _ => false
-                    if !((env.find? entry.thmName).any (·.isTheorem) && matchesEntry && (← csimpAllowed entry.thmName)) then
-                      importedScopedCands := importedScopedCands.push (entry.thmName, entry.fromDeclName, entry.toDeclName)
-        violations := violations ++ (← auditModuleLocalCSimp modIdx rawStr csimpCandidates importedScopedCands)
+              violations := violations.push s!"[TurboLean.KernelGate] declaration `{declName}` in `{rawStr}` transitively depends on disallowed axiom `{ax}`"
+        let importedScopedCands := (← getAllUnallowedScoped).filterMap fun (idx, c) => if idx != modIdx then some c else none
+        violations := violations ++ (← auditModuleLocalCSimp modIdx rawStr csimpCandidates importedScopedCands).toArray
         for extraName in mdata.extraConstNames do
           -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
           -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
@@ -2798,23 +2850,11 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
              !((env.find? extraName).any (isPinnedFfiOpaque env ffiAllow modIdx)) &&
              !implByAllowed extraName then
             let hint := if !Lean.isExtern env extraName && (Lean.Compiler.getImplementedBy? env extraName).isSome then kernelPolicyHint "implemented_by" extraName else ""
-            violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on auxiliary `{extraName}` in `{rawStr}` is forbidden{hint}"]
+            violations := violations.push s!"[TurboLean.KernelGate] extern/implemented_by bypass on auxiliary `{extraName}` in `{rawStr}` is forbidden{hint}"
       else
-        violations := violations ++ [s!"[TurboLean.KernelGate] module `{rawStr}` index out of bounds"]
+        violations := violations.push s!"[TurboLean.KernelGate] module `{rawStr}` index out of bounds"
   if isImportAudit then
-    let mut allUnallowedScoped : Array (ModuleIdx × (Name × Name × Name)) := #[]
-    for i in [:env.header.moduleData.size] do
-      let mIdx : ModuleIdx := i
-      if let some ownerMod := env.header.moduleNames[i]? then
-        if !(ownerMod.getRoot == `Init && (← isSysrootMod ownerMod)) then
-          for scEntry in Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx do
-            if let .scoped _ entry := scEntry then
-              let matchesEntry := (env.find? entry.thmName).any fun ci =>
-                match csimpReplacementPair? env ci with
-                | some (lhs, rhs) => lhs == entry.fromDeclName && rhs == entry.toDeclName
-                | _ => false
-              if !((env.find? entry.thmName).any (·.isTheorem) && matchesEntry && (← csimpAllowed entry.thmName)) then
-                allUnallowedScoped := allUnallowedScoped.push (mIdx, (entry.thmName, entry.fromDeclName, entry.toDeclName))
+    let allUnallowedScoped ← getAllUnallowedScoped
     for i in [:env.header.moduleData.size] do
       let depIdx : ModuleIdx := i
       if !targetIdxs.contains depIdx then
@@ -2828,7 +2868,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
                 depCands := depCands.push (cinfo.name, lhs, rhs)
           let depScoped := allUnallowedScoped.filterMap fun (mIdx, c) => if mIdx != depIdx then some c else none
           if !depCands.isEmpty || !depScoped.isEmpty then
-            violations := violations ++ (← auditModuleLocalCSimp depIdx depModName.toString depCands depScoped)
+            violations := violations ++ (← auditModuleLocalCSimp depIdx depModName.toString depCands depScoped).toArray
   let mut seenCSimp : Std.HashSet (Name × Name × Name) := {}
   let entryTouchesTarget (e : Lean.Compiler.CSimp.Entry) : Bool :=
     [e.thmName, e.fromDeclName, e.toDeclName].any fun nm =>
@@ -2863,14 +2903,14 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
       let modLabel := (ownerModIdx?.bind fun idx => env.header.moduleNames[idx.toNat]?.map Name.toString).getD defaultTargetLabel
       out := [s!"[TurboLean.KernelGate] csimp replacement `{e.thmName}` ({e.fromDeclName} -> {e.toDeclName}) touching `{modLabel}` is forbidden{kernelPolicyHint "csimp" e.thmName}"]
     return out
-  let mut activeCSimpEntries : List (String × String × String) := []
+  let mut activeCSimpEntries : Array (String × String × String) := #[]
   for (ownerModIdx?, entry) in allCSimpEntries do
     let key := (entry.thmName, entry.fromDeclName, entry.toDeclName)
     if !seenCSimp.contains key && (isImportAudit || ownerModIdx?.any targetIdxs.contains || entryTouchesTarget entry) then
       seenCSimp := seenCSimp.insert key
-      activeCSimpEntries := activeCSimpEntries ++ [(entry.thmName.toString, entry.fromDeclName.toString, entry.toDeclName.toString)]
-      violations := violations ++ (← checkCSimpEntry entry ownerModIdx?)
-  return (violations, sorryDecls, activeCSimpEntries)
+      activeCSimpEntries := activeCSimpEntries.push (entry.thmName.toString, entry.fromDeclName.toString, entry.toDeclName.toString)
+      violations := violations ++ (← checkCSimpEntry entry ownerModIdx?).toArray
+  return (violations.toList, sorryDecls.toList, activeCSimpEntries.toList)
 
 def jsonStrListMap (entries : List (String × List String)) : String :=
   String.intercalate "," (entries.map fun (k, vs) =>
@@ -2882,21 +2922,23 @@ def mergeModuleCSimpMaps (a b : List (String × List String)) : List (String × 
   for (k, vs) in a ++ b do
     match acc[k]? with
     | some prev =>
-      let mut merged := prev
+      let mut merged := prev.toArray
+      let mut seen := Std.HashSet.ofList prev
       for v in vs do
-        if !merged.contains v then
-          merged := merged ++ [v]
-      acc := acc.insert k merged
+        if !seen.contains v then
+          seen := seen.insert v
+          merged := merged.push v
+      acc := acc.insert k merged.toList
     | none =>
       order := order.push k
       acc := acc.insert k vs
-  let mut out : List (String × List String) := []
+  let mut out : Array (String × List String) := #[]
   for k in order do
     if let some vs := acc[k]? then
-      out := out ++ [(k, vs)]
-  return out
+      out := out.push (k, vs)
+  return out.toList
 
-def collectEnvModuleCSimp (env : Environment) : IO (List (String × List String) × List (String × List String) × List String) := do
+def collectEnvModuleCSimp (env : Environment) (includeGraph : Bool := true) : IO (List (String × List String) × List (String × List String) × List String) := do
   let sysrootLibPrefix? : Option String ← try
     let libDir ← IO.FS.realPath ((← Lean.findSysroot) / "lib" / "lean")
     let s := libDir.toString
@@ -2916,37 +2958,44 @@ def collectEnvModuleCSimp (env : Environment) : IO (List (String × List String)
           pure false
     sysrootCache.modify (·.insert moduleName ok)
     return ok
-  let mut moduleCSimp : List (String × List String) := []
-  let mut moduleImports : List (String × List String) := []
-  let mut nonSysrootMods : List String := []
+  let mut moduleCSimp : Array (String × List String) := #[]
+  let mut moduleImports : Array (String × List String) := #[]
+  let mut nonSysrootMods : Array String := #[]
   for i in [:env.header.moduleData.size] do
     let mIdx : ModuleIdx := i
     if let some modNm := env.header.moduleNames[i]? then
+      let rawEntries := Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx
+      -- Map-only consumers never emit a key for an empty extension.
+      if !includeGraph && rawEntries.isEmpty then continue
       if !(← isSysrootMod modNm) then
         let modStr := modNm.toString
-        nonSysrootMods := nonSysrootMods ++ [modStr]
-        let mut imps : List String := []
-        if h : i < env.header.moduleData.size then
-          for imp in env.header.moduleData[i].imports do
-            if !(← isSysrootMod imp.module) then
-              let impStr := imp.module.toString
-              if !imps.contains impStr then
-                imps := imps ++ [impStr]
-        moduleImports := moduleImports ++ [(modStr, imps)]
-        let rawEntries := Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx
+        if includeGraph then
+          nonSysrootMods := nonSysrootMods.push modStr
+          let mut imps : Array String := #[]
+          let mut seenImps : Std.HashSet String := {}
+          if h : i < env.header.moduleData.size then
+            for imp in env.header.moduleData[i].imports do
+              if !(← isSysrootMod imp.module) then
+                let impStr := imp.module.toString
+                if !seenImps.contains impStr then
+                  seenImps := seenImps.insert impStr
+                  imps := imps.push impStr
+          moduleImports := moduleImports.push (modStr, imps.toList)
         if !rawEntries.isEmpty then
-          let mut toks : List String := []
+          let mut toks : Array String := #[]
+          let mut seenToks : Std.HashSet String := {}
           for scEntry in rawEntries do
             let tok := match scEntry with
               | .global e =>
                   s!"global:{canonicalName e.fromDeclName}->{canonicalName e.toDeclName}:{canonicalName e.thmName}"
               | .scoped ns e =>
                   s!"scoped:{canonicalName ns}:{canonicalName e.fromDeclName}->{canonicalName e.toDeclName}:{canonicalName e.thmName}"
-            if !toks.contains tok then
-              toks := toks ++ [tok]
+            if !seenToks.contains tok then
+              seenToks := seenToks.insert tok
+              toks := toks.push tok
           if !toks.isEmpty then
-            moduleCSimp := moduleCSimp ++ [(modStr, toks)]
-  return (moduleCSimp, moduleImports, nonSysrootMods)
+            moduleCSimp := moduleCSimp.push (modStr, toks.toList)
+  return (moduleCSimp.toList, moduleImports.toList, nonSysrootMods.toList)
 
 def dumpModuleCSimpJson (modNames : List String) : IO (Bool × String) := do
   let mut parsed : Array (String × Name) := #[]
@@ -3020,7 +3069,7 @@ def auditShardModule (target : String × Name) (ffiAllow : Array (Name × Name �
           seen := seen.insert rawNm true
           declTypes := declTypes ++ [(rawNm, h)]
     let (impViolations, impSorryDecls, impCSimpEntries) ← auditImportedModulesInEnv env #[target] ffiAllow patterns csimpPatterns stubs unsafePatterns implByPatterns false allowSorry
-    let (modCSimp, _, _) ← collectEnvModuleCSimp env
+    let (modCSimp, _, _) ← collectEnvModuleCSimp env false
     return (stubViolations ++ fastViolations ++ impViolations, decls, declTypes, impSorryDecls, impCSimpEntries, modCSimp)
   catch e =>
     return ([s!"[TurboLean.KernelGate] failed to import `{target.1}` for audit: {e}"], #[], [], [], [], [])
@@ -3117,14 +3166,18 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
   let imports : Array Import := slice.map fun (_, nm) =>
     ({ module := nm, importAll := true } : Import)
   let batchRes ← try
+    let tImport ← auditTicks
     let env ← Lean.importModules imports {} 0 #[] true false .private
+    auditSample "policy-import" slice.size tImport
     pure (Except.ok env)
   catch e =>
     pure (Except.error (toString e))
   match batchRes with
   | .ok env =>
+    let tPolicy ← auditTicks
     let (vs, sorryDecls, csimpEntries) ← auditImportedModulesInEnv env slice ffiAllow patterns csimpPatterns {} unsafePatterns implByPatterns skipChildReplay allowSorry isImportAudit
-    let (modCSimp, _, _) ← collectEnvModuleCSimp env
+    let (modCSimp, _, _) ← collectEnvModuleCSimp env false
+    auditSample "policy" slice.size tPolicy
     let vs := if !allowSorry && !sorryDecls.isEmpty then
       vs ++ [s!"[TurboLean.KernelGate] disallowed sorry declarations: {sorryDecls}"]
     else

@@ -877,9 +877,9 @@ pub(crate) fn run_check_command_inner(
                 crate::lake_build::compute_file_split_key_with_deps(&src_b3, &dep_hashes);
             let fk_path = crate::lake_build::shm_file_splits_dir(store)
                 .join(format!("fk_{}.json", &split_key[..24]));
-            let (sp, hits) = if let Ok(sp) = fs::read(&fk_path).and_then(|b| {
-                serde_json::from_slice::<splitter::SplitResult>(&b).map_err(std::io::Error::other)
-            }) {
+            let (sp, hits) = if let Some(sp) = crate::shm_cache::read_staging_nofollow(&fk_path)
+                .and_then(|b| serde_json::from_slice::<splitter::SplitResult>(&b).ok())
+            {
                 (sp, 1usize)
             } else {
                 let (mut single_parsed, hits) =

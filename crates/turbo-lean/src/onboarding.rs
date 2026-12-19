@@ -774,6 +774,20 @@ fn project_config_checks(root: &Path) -> Vec<Check> {
     checks
 }
 
+/// A store on FUSE or a network filesystem turns each SQLite page read into a round trip (#814).
+fn store_fs_check(home: &Path, fs_kind: Option<&str>) -> Option<Check> {
+    let kind = fs_kind?;
+    Some(Check::new(
+        "store_filesystem",
+        Status::Warn,
+        format!(
+            "the turbo-lean store {} is on {kind}; SQLite runs without mmap and with a 256 MiB page cache there, but a cold check can still be many times slower than on a local disk",
+            home.display()
+        ),
+        Some("export TURBO_LEAN_HOME=/tmp/turbo-lean-cache (or another directory on a local disk)"),
+    ))
+}
+
 fn doctor_checks(root: &Path) -> Vec<Check> {
     let mut checks = Vec::new();
     let exe = std::env::current_exe().unwrap_or_default();
@@ -823,6 +837,9 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
         )
     });
     checks.extend(project_config_checks(&root));
+    let home = crate::shm_cache::cache_root();
+    let fs_kind = home.ancestors().find(|p| p.exists()).and_then(crate::db::remote_fs_kind);
+    checks.extend(store_fs_check(&home, fs_kind));
 
     checks.push(match crate::trusted_tools::git(&root) {
         Ok(git) => Check::new("git", Status::Ok, format!("trusted git at {} (>= 2.46, or >= 2.39 on this provable full clone)", Path::new(git.get_program()).display()), None),
@@ -980,6 +997,20 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn doctor_warns_when_store_is_on_fuse_or_nfs() {
+        let home = Path::new("/home/u/.cache/turbo-lean");
+        assert!(store_fs_check(home, None).is_none());
+        for kind in ["FUSE", "NFS"] {
+            let c = store_fs_check(home, Some(kind)).expect("warning");
+            assert!(c.name == "store_filesystem" && c.status == Status::Warn);
+            assert!(c.detail.contains(kind) && c.detail.contains("/home/u/.cache/turbo-lean"));
+            assert!(c.fix.unwrap().contains("TURBO_LEAN_HOME=/tmp/turbo-lean-cache"));
+        }
+        // procfs is never a FUSE / network filesystem.
+        assert_eq!(crate::db::remote_fs_kind(Path::new("/proc")), None);
     }
 
     fn claude_entry(exe: &str) -> Value {

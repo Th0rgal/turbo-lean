@@ -1172,13 +1172,15 @@ fn resolve_env_tiers(
         }
     }
 
-    if let Ok(bytes) = fs::read(&shm_env_path) {
+    if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&shm_env_path) {
         if let Ok(env_map) = serde_json::from_slice::<HashMap<String, String>>(&bytes) {
             if !env_map.is_empty() {
                 // Validated BEFORE the SQLite copy: a bad shm file must not become a SQLite
                 // row. The same shared read as the SQLite tier: the cheap string rule first,
                 // then the LEAN_PATH walk. What persists is the raw map; the caller merge
-                // and the inherited append are per process.
+                // and the inherited append are per process. The read rides upstream's
+                // nofollow staging read, so a symlink planted at the shm name is never
+                // followed (their hardening, folded into the one tier read).
                 match validated_cache_form(env_map) {
                     Ok((mut venv, cache_copy)) => {
                         let _ = store.put_lake_env(key, &cache_copy);

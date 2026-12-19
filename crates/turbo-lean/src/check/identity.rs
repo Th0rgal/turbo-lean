@@ -451,15 +451,10 @@ fn resolve_identity_probe_context(
     is_untrusted: bool,
     extra_ro_olean_dirs: &[PathBuf],
 ) -> Result<IdentityProbeContext> {
-    let lean_args = if project_dir.join("lakefile.toml").try_exists()?
-        || project_dir.join("lakefile.lean").try_exists()?
-    {
-        let pkg = crate::module_builder::resolve_package_config(project_dir, is_untrusted)
-            .context("Failed to resolve Lean options for declaration identity")?;
-        crate::module_builder::resolve_file_lean_args_in_package(&pkg, file)
-    } else {
-        Vec::new()
-    };
+    // The workspace root is the root package (root-only relaxations apply, unsupported fields fail).
+    let lean_args = crate::module_builder::optional_package_config(project_dir)
+        .context("Failed to resolve Lean options for declaration identity")?
+        .map_or_else(Vec::new, |pkg| crate::module_builder::resolve_file_lean_args_in_package(&pkg, file));
     let env = if is_untrusted {
         None
     } else {

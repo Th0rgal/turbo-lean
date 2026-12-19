@@ -207,7 +207,7 @@ fn stateless_imports_replayed_in_store(
         let dep_ok = if crate::splitter::module_has_allowed_ffi(&m) {
             replay_batch.is_audited_in_store(ro_store, &cfg, local_lean_path, &m, &path)
         } else {
-            replay_batch.is_replayed_in_store(ro_store, &cfg, local_lean_path, &path)
+            replay_batch.is_replayed_in_store(ro_store, &cfg, local_lean_path, &m, &path)
         };
         if !dep_ok {
             return false;
@@ -276,7 +276,9 @@ pub fn try_stateless_remote_check(
         splitter::build_pruned_imports_shard_source(&active_src, &uncached_names);
     let need_store =
         !dep_hashes.is_empty() || (pruned_batch_src.is_none() && split.shards.len() > 1);
-    let ro_store = if need_store && cache_root.join("state.db").is_file() {
+    let ro_store = if need_store
+        && crate::db::open_store_regular_nofollow(cache_root, &cache_root.join("state.db")).is_ok()
+    {
         TurboStore::open(Some(cache_root)).ok()
     } else {
         None
@@ -496,7 +498,9 @@ fn try_stateless_remote_single_decl_check(
     let single_set = HashSet::from([rooted_target.clone()]);
     let pruned_src = splitter::build_pruned_imports_shard_source(&active_src, &single_set);
     let need_store = !dep_hashes.is_empty() || (pruned_src.is_none() && split.shards.len() > 1);
-    let ro_store = if need_store && cache_root.join("state.db").is_file() {
+    let ro_store = if need_store
+        && crate::db::open_store_regular_nofollow(cache_root, &cache_root.join("state.db")).is_ok()
+    {
         TurboStore::open(Some(cache_root)).ok()
     } else {
         None

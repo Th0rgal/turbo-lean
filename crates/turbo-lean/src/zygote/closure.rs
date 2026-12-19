@@ -68,7 +68,7 @@ pub(super) fn has_active_digest_test_hook() -> bool {
 }
 
 #[inline(always)]
-pub(super) fn run_digest_test_hook(_name: &'static str) {
+pub(crate) fn run_digest_test_hook(_name: &'static str) {
     #[cfg(test)]
     digest_test_hooks::run(_name);
 }
@@ -1244,6 +1244,120 @@ impl ClosureSnapshot {
     /// The label of the bytes the worker imports, if they are a verified snapshot.
     pub(super) fn label(&self) -> Option<&str> {
         self.materialized.as_ref().map(|m| m.label.as_str())
+    }
+
+    /// The export-visibility label of a bound full snapshot for `imports_csv`.
+    ///
+    /// When `imports_csv` does not enable Lean 4 `module` export-only visibility (`__MODULE__`),
+    /// this equals [`Self::label`]. When `__MODULE__` is active, it projects the already-bound
+    /// snapshot entries through the exact `__MODULE__` export/meta/`import all` reachability walk
+    /// (eliding `.olean.server`, `.olean.private`, and `.ilean` hashes for export-only `module`
+    /// entries) with zero extra disk reads or second snapshot materializations, keeping CoW base
+    /// labels invariant across private proof edits while full snapshots are still kernel-replayed.
+    pub(super) fn export_view_label(
+        &self,
+        imports_csv: &str,
+        toolchain_lib: Option<&Path>,
+    ) -> Option<String> {
+        let _ = self.materialized.as_ref()?;
+        if !self.complete {
+            return None;
+        }
+        if !imports_csv.split(',').any(|s| s.trim() == "__MODULE__") {
+            return self.label().map(String::from);
+        }
+        let mut worklist: Vec<(String, bool, bool)> = imports_csv
+            .split(',')
+            .filter_map(|m| {
+                parse_zygote_import_entry(m)
+                    .map(|(name, _, is_meta, imp_all)| (name, imp_all, is_meta))
+            })
+            .filter(|(name, _, _)| name != "__MODULE__" && !name.is_empty())
+            .collect();
+        let mut vis_state: std::collections::HashMap<String, (bool, bool)> =
+            std::collections::HashMap::new();
+        while let Some((mod_name, req_all, req_meta)) = worklist.pop() {
+            let mut eff_all = req_all;
+            let mut eff_meta = req_meta;
+            if let Some(&(prev_all, prev_meta)) = vis_state.get(&mod_name) {
+                if (!eff_all || prev_all) && (!eff_meta || prev_meta) {
+                    continue;
+                }
+                eff_all |= prev_all;
+                eff_meta |= prev_meta;
+            }
+            vis_state.insert(mod_name.clone(), (eff_all, eff_meta));
+            match self.entries.get(&mod_name) {
+                Some(Some((_, e))) => {
+                    let (specs, dep_is_mod) = e.parsed_imports.as_ref()?;
+                    let is_export_only = !eff_all && *dep_is_mod;
+                    if is_export_only {
+                        for sub in specs {
+                            if sub.module == mod_name {
+                                continue;
+                            }
+                            let reachable = sub.is_exported;
+                            let c_meta = eff_meta || (reachable && sub.is_meta);
+                            if reachable || c_meta {
+                                worklist.push((sub.module.clone(), false, c_meta));
+                            }
+                        }
+                    } else {
+                        for sub in specs {
+                            if sub.module != mod_name {
+                                worklist.push((
+                                    sub.module.clone(),
+                                    sub.import_all,
+                                    eff_meta || sub.is_meta,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some(None) => {}
+                None => return None,
+            }
+        }
+        let tc_canon = toolchain_lib.and_then(|p| fs::canonicalize(p).ok());
+        let mut label = blake3::Hasher::new();
+        label.update(b"turbo-zygote-closure-snapshot:v3:");
+        label.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
+        label.update(b":");
+        for (mod_name, entry) in &self.entries {
+            let Some(&(eff_all, _)) = vis_state.get(mod_name) else {
+                continue;
+            };
+            label.update(b"mod:");
+            label.update(mod_name.as_bytes());
+            let Some((src, e)) = entry else {
+                label.update(b"|toolchain-builtin;");
+                continue;
+            };
+            let canon = fs::canonicalize(src).ok()?;
+            let on_toolchain = tc_canon.as_ref().is_some_and(|t| canon.starts_with(t));
+            label.update(if on_toolchain { b"|tc" } else { b"|sn" });
+            let dep_is_mod = e.parsed_imports.as_ref().is_some_and(|(_, m)| *m);
+            let elide_priv = !eff_all && dep_is_mod;
+            let rel = PathBuf::from(format!(
+                "{}.olean",
+                crate::module_builder::module_name_to_rel_slash(mod_name)
+            ));
+            let rel_names =
+                std::iter::once(rel.clone()).chain(olean_companion_paths(&rel).map(|(_, p)| p));
+            for (idx, (rel_name, hash)) in rel_names.zip(&e.hashes).enumerate() {
+                label.update(b"|");
+                label.update(rel_name.to_string_lossy().as_bytes());
+                label.update(b"=");
+                let effective_hash = if elide_priv && (1..=3).contains(&idx) {
+                    "-"
+                } else {
+                    hash.as_deref().unwrap_or("-")
+                };
+                label.update(effective_hash.as_bytes());
+            }
+            label.update(b";");
+        }
+        Some(label.finalize().to_hex().to_string())
     }
 
     /// The worker's `LEAN_PATH`: the snapshot alone, or (unlabelled) the live search path.

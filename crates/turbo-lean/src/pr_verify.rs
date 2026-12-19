@@ -9,7 +9,7 @@ use crate::lake_build::{
     load_and_split_files_with_hashes_cached, load_project_stat_summary_cached, resolve_lake_env,
     resolve_lean_bin, resolve_remote_lean_path,
     resolve_replayed_prebuilt_module_import, resolve_replayed_proof_only_module_import,
-    seed_project_theorem_shards, seed_project_theorem_shards_from_splits, stage_lake_build_outputs,
+    seed_project_theorem_shards, seed_project_theorem_shards_from_splits,
     FileSplitsWithCacheHits, SourceFileSplit,
 };
 use crate::pack;
@@ -346,7 +346,7 @@ fn git_head_tree_cache_paths(
     if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) {
         h.update(b":wscfg:");
         h.update(cfg.canonical_config_digest.as_bytes());
-    } else if let Ok(pkg) = crate::module_builder::resolve_package_config(canon_dir, false) {
+    } else if let Ok(pkg) = crate::module_builder::resolve_package_config(canon_dir, true) {
         if !pkg.config_digest.is_empty() {
             h.update(b":cfg:");
             h.update(pkg.config_digest.as_bytes());
@@ -833,7 +833,7 @@ fn load_cached_head_entry(
     let repo_root = resolve_git_toplevel(canon_dir).ok()?;
     let sha = resolve_git_head_sha(&repo_root, "HEAD")?;
     let (cache_file, _) = git_head_tree_cache_paths(store, &repo_root, canon_dir, &sha, toolchain)?;
-    let bytes = fs::read(&cache_file).ok()?;
+    let bytes = crate::shm_cache::read_staging_nofollow(&cache_file)?;
     let mut cached_map =
         serde_json::from_slice::<std::collections::HashMap<String, CachedHeadFileEntry>>(&bytes)
             .ok()?;
@@ -981,8 +981,8 @@ pub(crate) fn warm_git_head_tree_cache(
     else {
         return;
     };
-    if cache_file.exists() {
-        if let Ok(stat_bytes) = fs::read(&stats_file) {
+    if crate::shm_cache::staging_exists_nofollow(&cache_file) {
+        if let Some(stat_bytes) = crate::shm_cache::read_staging_nofollow(&stats_file) {
             if let Ok(stat_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, (i64, i64, i64)>,
             >(&stat_bytes)
@@ -1002,7 +1002,7 @@ pub(crate) fn warm_git_head_tree_cache(
                 }
             }
         }
-        if let Ok(bytes) = fs::read(&cache_file) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&cache_file) {
             if let Ok(mut head_tree_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, CachedHeadFileEntry>,
             >(&bytes)
@@ -3496,12 +3496,12 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
         let stats_file_opt = head_tree_cache_paths_opt.as_ref().map(|(_, sf)| sf.clone());
         let prechecked_stats = stats_file_opt
             .as_ref()
-            .and_then(|sf| fs::read(sf).ok())
+            .and_then(|sf| crate::shm_cache::read_staging_nofollow(sf))
             .and_then(|sb| {
                 serde_json::from_slice::<std::collections::HashMap<String, (i64, i64, i64)>>(&sb)
                     .ok()
             });
-        if let Ok(bytes) = fs::read(cache_file) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(cache_file) {
             if let Ok(mut head_tree_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, CachedHeadFileEntry>,
             >(&bytes)
@@ -4501,7 +4501,7 @@ fn resolve_untrusted_pr_project_config(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "pr-project".to_string());
-    let root_pkg = crate::module_builder::PackageConfig {
+    let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
         base_name: pkg_name.clone(),
         name: pkg_name,
         pkg_root: canon_dir.to_path_buf(),
@@ -4527,6 +4527,7 @@ fn resolve_untrusted_pr_project_config(
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
         output_ownership_known: false,
+        output_dirs_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -4957,6 +4958,7 @@ pub fn run_ci_verify_command(
             }
         }
     }
+    update_both(format!(":host_effects_audits:{}\n", crate::splitter::audited_pinned_modules_policy()).as_bytes());
     let active_excludes = crate::splitter::active_exclude_patterns();
     if !active_excludes.is_empty() {
         let s = format!(":exclude:{}\n", active_excludes.join(","));
@@ -5284,6 +5286,11 @@ pub fn run_ci_verify_command(
         if let Some(hit_status) = singleflight_hit_status {
             (hit_status, None)
         } else {
+            // Detect an already busy store before module hits install files.
+            // Release before taking any module lease. Publication locks again.
+            if native_sources.is_some() && !has_external_dep_build {
+                drop(store.native_ingest_guard()?);
+            }
             if !oleans_up_to_date {
                 let build_rep = crate::module_builder::build_project_modules_native(
                     store,
@@ -5328,7 +5335,21 @@ pub fn run_ci_verify_command(
             let dur_ms = t0.elapsed().as_millis() as i64;
             if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir, Some(&cfg), None, None, trusted_manifest)?;
+                let mut prepared = crate::db::PreparedNativeBatch::default();
+                let (outputs, mut reg_blobs) = crate::lake_build::stage_lake_build_outputs(
+                    store, &canon_dir, Some(&cfg), None, None, trusted_manifest,
+                    native_sources.as_ref().map(|_| &mut prepared),
+                )?;
+                if let Some(plan) = &native_sources {
+                    plan.check_setups(&outputs)?;
+                }
+                let ingest = native_sources
+                    .as_ref()
+                    .map(|_| store.native_ingest_guard())
+                    .transpose()?;
+                if let Some(guard) = &ingest {
+                    prepared.publish(store, guard, &mut reg_blobs)?;
+                }
                 store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,
@@ -5348,6 +5369,7 @@ pub fn run_ci_verify_command(
                         None,
                     )),
                 )?;
+                drop(ingest);
                 drop(_pub_guard);
             }
             ("built_and_verified".to_string(), ci_transitive_csimp_posture)
@@ -5424,7 +5446,7 @@ pub fn run_ci_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
-    let ci_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+    let ci_kernel_policy_digest = crate::splitter::current_policy_identity_with_posture(
         ver_receipt.transitive_csimp_posture_digest.as_deref(),
     );
 
@@ -9167,7 +9189,7 @@ fn standalone_statement_olean_action_key(
         dep_digests.insert(m, art_dig);
         worklist.extend(imps.into_iter().map(|i| i.module));
     }
-    let policy_digest = splitter::current_kernel_policy_digest();
+    let policy_digest = splitter::current_policy_identity();
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean:standalone-stmt-olean:v7\0");
     h.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
@@ -10490,6 +10512,7 @@ fn certify_head_statement_modules_and_replay(
                         } else if !snap_batch.is_replayed_in_store_with_binds_policy(
                             store,
                             cfg,
+                            m,
                             &snap_olean,
                             binds_policy,
                         ) {
@@ -11340,7 +11363,7 @@ fn base_statement_cache_action_key_with_policy_and_diag(
     update_lp_bytes(
         &mut h,
         b"kernel_policy",
-        crate::splitter::current_kernel_policy_digest().as_bytes(),
+        crate::splitter::current_policy_identity().as_bytes(),
     );
     Ok(h.finalize().to_hex().to_string())
 }
@@ -11369,7 +11392,7 @@ fn head_statement_report_cache_action_key(
         h.update(sc.to_string_lossy().as_bytes());
     }
     h.update(b"\0");
-    h.update(crate::splitter::current_kernel_policy_digest().as_bytes());
+    h.update(crate::splitter::current_policy_identity().as_bytes());
     h.update(b"\x01");
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (module, (source, _)) in &mods {
@@ -15771,7 +15794,7 @@ pub fn run_pr_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
-    let pr_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+    let pr_kernel_policy_digest = crate::splitter::current_policy_identity_with_posture(
         ver_receipt.transitive_csimp_posture_digest.as_deref(),
     );
 
@@ -16245,6 +16268,7 @@ mod pr_verify_tests {
             hasher.update(axioms.join(",").as_bytes());
             hasher.update(b"\n");
         }
+        hasher.update(format!(":host_effects_audits:{}\n", splitter::audited_pinned_modules_policy()).as_bytes());
         hasher.update(b"P/A.lean:");
         hasher.update(blake3::hash(source.as_bytes()).as_bytes());
         hasher.update(b"\n");
@@ -16254,10 +16278,10 @@ mod pr_verify_tests {
             .join(".lake/build/.turbo_verified_sources.json");
         fs::write(&manifest, b"{}")?;
         let (untrusted, _) =
-            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, false)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, false, None)?;
         assert!(untrusted.iter().all(|entry| entry.kind != "manifest"));
         let (outputs, blobs) =
-            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, true)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, true, None)?;
         assert!(outputs.iter().any(|entry| entry.kind == "manifest"));
         fs::remove_file(manifest)?;
         store.batch_register_linked_blobs(&blobs, "untrusted:ci", 1)?;
@@ -18181,7 +18205,7 @@ allow = [
                 lake_inputs_digest: ws_inputs_digest.clone(),
                 workspace_config_digest: cfg.canonical_config_digest.clone(),
                 allowed_axioms: crate::splitter::allowed_axioms(),
-                kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                kernel_policy_digest: crate::splitter::current_policy_identity(),
                 modules: BTreeMap::new(),
                 ..Default::default()
             });
@@ -26556,7 +26580,7 @@ end ParityNs
     #[test]
     fn test_strip_materialized_recipe_inputs_restores_pre_recipe_digest_for_non_recipe_pkgs() {
         let root = PathBuf::from("/tmp/fake_root");
-        let mut pkg = crate::module_builder::PackageConfig {
+        let mut pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
             name: "sibling".to_string(),
             base_name: "sibling".to_string(),
             pkg_root: root.join(".lake/packages/sibling"),
@@ -26582,6 +26606,7 @@ end ParityNs
             config_digest: "folded_post_recipe_digest".to_string(),
             pre_recipe_config_digest: "pre_recipe_digest".to_string(),
             output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -28053,7 +28078,7 @@ end ParityNs
     }
 
     /// K1: toggling `[host_effects] trust` changes `standalone_statement_olean_action_key` (v7 +
-    /// `current_kernel_policy_digest()`), and unlisted modules remain fail-closed (`None`).
+    /// `current_policy_identity()`), and unlisted modules remain fail-closed (`None`).
     #[test]
     fn test_standalone_cas_k1_host_effects_trust_changes_key_v7() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
@@ -31164,7 +31189,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
     }
 
     fn v4_lib(name: &str, glob: &str, precompile: Option<bool>) -> crate::module_builder::LeanLibConfig {
-        crate::module_builder::LeanLibConfig {
+        crate::module_builder::LeanLibConfig { src_dir_refused: false,
             name: name.to_string(),
             src_dir: None,
             roots: vec![name.to_string()],
@@ -31182,6 +31207,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             native_unsupported: None,
             lib_name: None,
             link_unsupported: None,
+            refused_src_dir: None,
         }
     }
 
@@ -31200,7 +31226,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             // 1. An unimported `lean_exe` (Mathlib's `Cache`) with plugin args and an unimported
             //    `lean_lib` with `precompileModules = true` must NOT collapse dep_a's cone.
             let mut cfg = base_cfg.clone();
-            cfg.dep_pkgs[a].exes.push(crate::module_builder::LeanExeConfig {
+            cfg.dep_pkgs[a].exes.push(crate::module_builder::LeanExeConfig { src_dir_refused: false,
                 name: "cache".to_string(),
                 exe_name: None,
                 src_dir: None,

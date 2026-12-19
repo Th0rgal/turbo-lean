@@ -7,7 +7,7 @@ use std::path::Path;
 
 use super::archive::{
     finish_import_from_prestaged_shared_cas_inner, prestage_blobs_from_shared_cas,
-    shared_cas_blobs_dir, try_parse_v3_header, verify_cached_pack_stream_integrity_at_root,
+    shared_cas_blobs_dir_exists, try_parse_v3_header, verify_cached_pack_stream_integrity_at_root,
 };
 use super::http_sync::http_request;
 use super::manifest::{
@@ -56,25 +56,10 @@ impl Drop for AttestationsLockGuard {
 }
 
 fn acquire_imported_pack_attestations_lock(store_root: &Path) -> Result<AttestationsLockGuard> {
-    let locks_dir = crate::db::ensure_store_locks_dir_durable(store_root)?;
-    let lock_path = locks_dir.join(IMPORTED_PACK_ATTESTATIONS_LOCK);
-    let created_lock = !lock_path.exists();
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    if created_lock {
-        crate::db::sync_dir(&locks_dir)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("flock(LOCK_EX) imported_pack_attestations.lock");
-        }
+    use std::os::unix::io::AsRawFd;
+    let file = crate::db::open_store_lock_durable(store_root, IMPORTED_PACK_ATTESTATIONS_LOCK)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("flock(LOCK_EX) imported_pack_attestations.lock");
     }
     Ok(AttestationsLockGuard { file })
 }
@@ -83,9 +68,7 @@ fn load_imported_pack_attestations_unlocked(
     store_root: &Path,
     expected_epoch: &str,
 ) -> Vec<ImportedPackAttestationRecord> {
-    let locks_dir = store_root.join("locks");
-    let ledger_path = locks_dir.join(IMPORTED_PACK_ATTESTATIONS_FILE);
-    let Some((bytes, _)) = crate::db::read_regular_nofollow(&ledger_path) else {
+    let Ok(Some((bytes, _))) = crate::db::read_in_store_subdir(store_root, "locks", IMPORTED_PACK_ATTESTATIONS_FILE) else {
         return Vec::new();
     };
     match serde_json::from_slice::<ImportedPackAttestationsLedger>(&bytes) {
@@ -96,9 +79,7 @@ fn load_imported_pack_attestations_unlocked(
             ledger.records
         }
         _ => {
-            if fs::remove_file(&ledger_path).is_ok() {
-                let _ = crate::db::sync_dir(&locks_dir);
-            }
+            let _ = crate::db::unlink_in_store_subdir(store_root, "locks", IMPORTED_PACK_ATTESTATIONS_FILE, true);
             Vec::new()
         }
     }
@@ -108,11 +89,7 @@ pub(crate) fn load_imported_pack_attestations_with_epoch(
     store_root: &Path,
     expected_epoch: &str,
 ) -> Vec<ImportedPackAttestationRecord> {
-    if !store_root
-        .join("locks")
-        .join(IMPORTED_PACK_ATTESTATIONS_FILE)
-        .exists()
-    {
+    if !matches!(crate::db::read_in_store_subdir(store_root, "locks", IMPORTED_PACK_ATTESTATIONS_FILE), Ok(Some(_))) {
         return Vec::new();
     }
     let Ok(_lock) = acquire_imported_pack_attestations_lock(store_root) else {
@@ -128,13 +105,7 @@ pub(crate) fn record_imported_pack_attestation_with_epoch(
     trust_domain: &str,
     expected_epoch: &str,
 ) -> Result<()> {
-    let td = if trust_domain == "trusted" {
-        "trusted"
-    } else {
-        "untrusted"
-    };
-    let locks_dir = store_root.join("locks");
-    let created = crate::db::ensure_dir_tracking(&locks_dir, store_root)?;
+    let td = if trust_domain == "trusted" { "trusted" } else { "untrusted" };
     let _lock = acquire_imported_pack_attestations_lock(store_root)?;
     let mut records = load_imported_pack_attestations_unlocked(store_root, expected_epoch);
     let mut updated = false;
@@ -167,31 +138,18 @@ pub(crate) fn record_imported_pack_attestation_with_epoch(
         records,
     };
     let bytes = serde_json::to_vec(&ledger)?;
-    crate::db::write_bytes_durable(
-        &locks_dir.join(IMPORTED_PACK_ATTESTATIONS_FILE),
-        &bytes,
-        &created,
-    )?;
-    Ok(())
+    crate::db::write_in_store_subdir_durable(store_root, "locks", IMPORTED_PACK_ATTESTATIONS_FILE, 0o644, &bytes)
 }
 
 /// Durably invalidate `locks/imported_pack_attestations.json` when GC evicts actions or blobs so
 /// an evicted base pack can never satisfy a subsequent delta import.
 pub(crate) fn invalidate_imported_pack_attestations_durable(store_root: &Path) -> Result<()> {
-    let locks_dir = store_root.join("locks");
-    let ledger_path = locks_dir.join(IMPORTED_PACK_ATTESTATIONS_FILE);
-    if !ledger_path.exists() {
+    if crate::db::read_in_store_subdir(store_root, "locks", IMPORTED_PACK_ATTESTATIONS_FILE)?.is_none() {
         return Ok(());
     }
     let _lock = acquire_imported_pack_attestations_lock(store_root)?;
-    match fs::remove_file(&ledger_path) {
-        Ok(()) => {
-            crate::db::sync_dir(&locks_dir)?;
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    let _ = crate::db::unlink_in_store_subdir(store_root, "locks", IMPORTED_PACK_ATTESTATIONS_FILE, true)?;
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -212,14 +170,7 @@ pub(crate) fn write_cached_portable_manifest_with_epoch(
         manifest: dm.clone(),
     };
     if let Ok(dm_bytes) = serde_json::to_vec(&env) {
-        let locks_dir = store_root.join("locks");
-        if let Ok(created) = crate::db::ensure_dir_tracking(&locks_dir, store_root) {
-            let _ = crate::db::write_bytes_durable(
-                &locks_dir.join("cached_portable_manifest.json"),
-                &dm_bytes,
-                &created,
-            );
-        }
+        let _ = crate::db::write_in_store_subdir_durable(store_root, "locks", "cached_portable_manifest.json", 0o644, &dm_bytes);
     }
 }
 
@@ -227,9 +178,7 @@ pub(crate) fn load_cached_portable_manifest_with_epoch(
     store_root: &Path,
     expected_epoch: &str,
 ) -> Option<DeltaManifest> {
-    let locks_dir = store_root.join("locks");
-    let man_path = locks_dir.join("cached_portable_manifest.json");
-    let (dm_bytes, _) = crate::db::read_regular_nofollow(&man_path)?;
+    let (dm_bytes, _) = crate::db::read_in_store_subdir(store_root, "locks", "cached_portable_manifest.json").ok()??;
     match serde_json::from_slice::<CachedPortableManifestEnvelope>(&dm_bytes) {
         Ok(env)
             if env.version == CACHED_MANIFEST_ENVELOPE_VERSION
@@ -238,9 +187,7 @@ pub(crate) fn load_cached_portable_manifest_with_epoch(
             Some(env.manifest)
         }
         _ => {
-            if fs::remove_file(&man_path).is_ok() {
-                let _ = crate::db::sync_dir(&locks_dir);
-            }
+            let _ = crate::db::unlink_in_store_subdir(store_root, "locks", "cached_portable_manifest.json", true);
             None
         }
     }
@@ -270,12 +217,8 @@ pub(crate) fn read_last_full_export_with_epoch(
     header_only_shared_cas: bool,
     expected_epoch: &str,
 ) -> Option<(usize, usize, u64, Vec<u8>)> {
-    let locks_dir = store_root.join("locks");
-    let last_file = locks_dir.join(format!(
-        "last_full_export_{}.bin",
-        if header_only_shared_cas { 1 } else { 0 }
-    ));
-    let (cached_bytes, _) = crate::db::read_regular_nofollow(&last_file)?;
+    let last_name = if header_only_shared_cas { "last_full_export_1.bin" } else { "last_full_export_0.bin" };
+    let (cached_bytes, _) = crate::db::read_in_store_subdir(store_root, "locks", last_name).ok()??;
     let parsed = (|| -> Option<(usize, usize, u64, Vec<u8>)> {
         if cached_bytes.len() < 10 + 24 || &cached_bytes[..8] != LAST_FULL_EXPORT_MAGIC {
             return None;
@@ -283,24 +226,16 @@ pub(crate) fn read_last_full_export_with_epoch(
         let ep_len = u16::from_le_bytes([cached_bytes[8], cached_bytes[9]]) as usize;
         let meta_off = 10usize.checked_add(ep_len)?;
         let stream_off = meta_off.checked_add(24)?;
-        if stream_off > cached_bytes.len() {
-            return None;
-        }
-        if &cached_bytes[10..meta_off] != expected_epoch.as_bytes() {
+        if stream_off > cached_bytes.len() || &cached_bytes[10..meta_off] != expected_epoch.as_bytes() {
             return None;
         }
         let n_acts = read_u64_le_at(&cached_bytes, meta_off) as usize;
         let n_blobs = read_u64_le_at(&cached_bytes, meta_off + 8) as usize;
         let raw_bytes = read_u64_le_at(&cached_bytes, meta_off + 16);
-        Some((
-            n_acts,
-            n_blobs,
-            raw_bytes,
-            cached_bytes[stream_off..].to_vec(),
-        ))
+        Some((n_acts, n_blobs, raw_bytes, cached_bytes[stream_off..].to_vec()))
     })();
-    if parsed.is_none() && fs::remove_file(&last_file).is_ok() {
-        let _ = crate::db::sync_dir(&locks_dir);
+    if parsed.is_none() {
+        let _ = crate::db::unlink_in_store_subdir(store_root, "locks", last_name, true);
     }
     parsed
 }
@@ -322,18 +257,12 @@ pub(crate) fn read_last_import_stamp_with_epoch(
     store_root: &Path,
     expected_epoch: &str,
 ) -> Option<(String, usize, usize, String)> {
-    let locks_dir = store_root.join("locks");
-    let stamp_file = locks_dir.join("last_import_stamp");
-    let (bytes, _) = crate::db::read_regular_nofollow(&stamp_file)?;
+    let (bytes, _) = crate::db::read_in_store_subdir(store_root, "locks", "last_import_stamp").ok()??;
     let parsed = (|| -> Option<(String, usize, usize, String)> {
         let recorded = std::str::from_utf8(&bytes).ok()?;
         let mut parts = recorded.split(':');
-        let ver = parts.next()?;
-        let saved_epoch = parts.next()?;
-        let saved_stamp = parts.next()?;
-        let acts_s = parts.next()?;
-        let blobs_s = parts.next()?;
-        let saved_td = parts.next()?;
+        let (ver, saved_epoch, saved_stamp, acts_s, blobs_s, saved_td) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
         if parts.next().is_some()
             || ver != LAST_IMPORT_STAMP_VERSION
             || saved_epoch != expected_epoch
@@ -341,17 +270,10 @@ pub(crate) fn read_last_import_stamp_with_epoch(
         {
             return None;
         }
-        let n_acts: usize = acts_s.parse().ok()?;
-        let n_blobs: usize = blobs_s.parse().ok()?;
-        Some((
-            saved_stamp.to_string(),
-            n_acts,
-            n_blobs,
-            saved_td.to_string(),
-        ))
+        Some((saved_stamp.to_string(), acts_s.parse().ok()?, blobs_s.parse().ok()?, saved_td.to_string()))
     })();
-    if parsed.is_none() && fs::remove_file(&stamp_file).is_ok() {
-        let _ = crate::db::sync_dir(&locks_dir);
+    if parsed.is_none() {
+        let _ = crate::db::unlink_in_store_subdir(store_root, "locks", "last_import_stamp", true);
     }
     parsed
 }
@@ -360,35 +282,21 @@ pub(crate) fn read_last_import_stamp_with_epoch(
 /// `cached_portable_manifest.json` when no deferred-pack spool is pending) if `state.db` is missing
 /// or cold (< 4096 bytes) on `TurboStore::open`.
 pub(crate) fn purge_orphan_locks_sidecars_on_cold_db_durable(store_root: &Path) -> Result<()> {
-    let locks_dir = store_root.join("locks");
-    if !locks_dir.exists() {
-        return Ok(());
+    if let Err(e) = crate::db::open_store_subdir_fd(store_root, "locks", false) {
+        return if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.into()) };
     }
     let _pub_guard = crate::db::acquire_cas_publication_guard(store_root)?;
     let _def_lock = acquire_deferred_pack_lock(store_root)?;
-    let has_pending_deferred = !list_pending_deferred_pack_files(&locks_dir)?.is_empty();
+    let has_pending_deferred = !list_pending_deferred_pack_files(&store_root.join("locks"))?.is_empty();
     let mut removed_any = false;
-    for fixed in [
-        "last_import_stamp",
-        "last_full_export_0.bin",
-        "last_full_export_1.bin",
-        IMPORTED_PACK_ATTESTATIONS_FILE,
-    ] {
-        match fs::remove_file(locks_dir.join(fixed)) {
-            Ok(()) => removed_any = true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+    for fixed in ["last_import_stamp", "last_full_export_0.bin", "last_full_export_1.bin", IMPORTED_PACK_ATTESTATIONS_FILE] {
+        removed_any |= crate::db::unlink_in_store_subdir(store_root, "locks", fixed, false)?;
     }
     if !has_pending_deferred {
-        match fs::remove_file(locks_dir.join("cached_portable_manifest.json")) {
-            Ok(()) => removed_any = true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        removed_any |= crate::db::unlink_in_store_subdir(store_root, "locks", "cached_portable_manifest.json", false)?;
     }
     if removed_any {
-        crate::db::sync_dir(&locks_dir)?;
+        crate::db::sync_store_subdir(store_root, "locks")?;
     }
     Ok(())
 }
@@ -397,60 +305,28 @@ pub(crate) fn purge_orphan_locks_sidecars_on_cold_db_durable(store_root: &Path) 
 /// `<store_root>/locks` during the `uver < 8` SQLite migration before `replay_pending_deferred_packs`
 /// can resurrect pre-epoch actions or stateless import/sync paths can trust stale stamps/manifests.
 pub(crate) fn purge_pre_epoch_locks_sidecars_durable(store_root: &Path) -> Result<()> {
-    let locks_dir = store_root.join("locks");
-    if !locks_dir.exists() {
-        return Ok(());
+    if let Err(e) = crate::db::open_store_subdir_fd(store_root, "locks", false) {
+        return if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.into()) };
     }
     // Respect global lock order `gc_publish.lock` -> `deferred_pack.lock`.
-    let _pub_guard = crate::db::acquire_cas_publication_guard(store_root)?;
-    let _def_lock = acquire_deferred_pack_lock(store_root)?;
+    let (_pub_guard, _def_lock) = (crate::db::acquire_cas_publication_guard(store_root)?, acquire_deferred_pack_lock(store_root)?);
     let mut removed_any = false;
     for fixed in [
-        "last_import_stamp",
-        "cached_portable_manifest.json",
-        "last_full_export_0.bin",
-        "last_full_export_1.bin",
-        "deferred_pack_v3.domain",
-        "deferred_pack_v3.bin",
+        "last_import_stamp", "cached_portable_manifest.json", "last_full_export_0.bin",
+        "last_full_export_1.bin", "deferred_pack_v3.domain", "deferred_pack_v3.bin",
         IMPORTED_PACK_ATTESTATIONS_FILE,
     ] {
-        match fs::remove_file(locks_dir.join(fixed)) {
-            Ok(()) => removed_any = true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        removed_any |= crate::db::unlink_in_store_subdir(store_root, "locks", fixed, false)?;
+    }
+    for (fname, _) in crate::db::list_dir_entries_fd(&crate::db::open_store_subdir_fd(store_root, "locks", false)?)? {
+        let Some(name) = fname.to_str() else { continue; };
+        if (name.starts_with("deferred_pack") && name != "deferred_pack.lock")
+            || [".deferred_pack", ".last_import_stamp.", ".cached_portable_manifest.json.", ".imported_pack_attestations.json.", ".last_full_export_"].iter().any(|p| name.starts_with(p))
+        {
+            removed_any |= crate::db::unlink_in_store_subdir(store_root, "locks", name, false)?;
         }
     }
-    let entries = match fs::read_dir(&locks_dir) {
-        Ok(rd) => Some(rd),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(rd) = entries {
-        for entry in rd {
-            let entry = entry?;
-            let fname = entry.file_name();
-            let Some(name) = fname.to_str() else {
-                continue;
-            };
-            let is_deferred_spool = (name.starts_with("deferred_pack")
-                && name != "deferred_pack.lock")
-                || name.starts_with(".deferred_pack")
-                || name.starts_with(".last_import_stamp.")
-                || name.starts_with(".cached_portable_manifest.json.")
-                || name.starts_with(".imported_pack_attestations.json.")
-                || name.starts_with(".last_full_export_");
-            if is_deferred_spool {
-                match fs::remove_file(entry.path()) {
-                    Ok(()) => removed_any = true,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-    }
-    if removed_any {
-        crate::db::sync_dir(&locks_dir)?;
-    }
+    if removed_any { crate::db::sync_store_subdir(store_root, "locks")?; }
     Ok(())
 }
 
@@ -469,65 +345,31 @@ impl Drop for DeferredPackLockGuard {
 }
 
 pub(crate) fn acquire_deferred_pack_lock(store_root: &Path) -> Result<DeferredPackLockGuard> {
-    let locks_dir = crate::db::ensure_store_locks_dir_durable(store_root)?;
-    let lock_path = locks_dir.join("deferred_pack.lock");
-    let created_lock = !lock_path.exists();
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    if created_lock {
-        crate::db::sync_dir(&locks_dir)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("flock(LOCK_EX) deferred_pack.lock");
-        }
+    use std::os::unix::io::AsRawFd;
+    let file = crate::db::open_store_lock_durable(store_root, "deferred_pack.lock")?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("flock(LOCK_EX) deferred_pack.lock");
     }
     Ok(DeferredPackLockGuard { file })
 }
 
-pub(crate) fn list_pending_deferred_pack_files(
-    locks_dir: &Path,
-) -> Result<Vec<std::path::PathBuf>> {
-    let entries = match fs::read_dir(locks_dir) {
-        Ok(rd) => rd,
+pub(crate) fn list_pending_deferred_pack_files(locks_dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let store_root = locks_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let sub = locks_dir.file_name().and_then(|s| s.to_str()).unwrap_or("locks");
+    let locks_fd = match crate::db::open_store_subdir_fd(store_root, sub, false) {
+        Ok(fd) => fd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let mut legacy_claims = Vec::new();
-    let mut legacy_v3 = Vec::new();
-    let mut spool_v4 = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else {
-            continue;
-        };
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-            continue;
-        }
-        if name.starts_with("deferred_pack_v3.claim.") {
-            legacy_claims.push(entry.path());
-        } else if name == "deferred_pack_v3.bin" {
-            legacy_v3.push(entry.path());
-        } else if name.starts_with(DEFERRED_PACK_SPOOL_PREFIX) && name.ends_with(".bin") {
-            spool_v4.push(entry.path());
-        }
+    let (mut legacy_claims, mut legacy_v3, mut spool_v4) = (Vec::new(), Vec::new(), Vec::new());
+    for (fname, dt) in crate::db::list_dir_entries_fd(&locks_fd)? {
+        let Some(name) = fname.to_str().filter(|n| crate::db::is_regular_in_dir_nofollow(&locks_fd, n, dt)) else { continue; };
+        if name.starts_with("deferred_pack_v3.claim.") { legacy_claims.push(locks_dir.join(name)); }
+        else if name == "deferred_pack_v3.bin" { legacy_v3.push(locks_dir.join(name)); }
+        else if name.starts_with(DEFERRED_PACK_SPOOL_PREFIX) && name.ends_with(".bin") { spool_v4.push(locks_dir.join(name)); }
     }
-    legacy_claims.sort();
-    legacy_v3.sort();
-    spool_v4.sort();
-    let mut out = Vec::with_capacity(legacy_claims.len() + legacy_v3.len() + spool_v4.len());
-    out.extend(legacy_claims);
-    out.extend(legacy_v3);
-    out.extend(spool_v4);
-    Ok(out)
+    for v in [&mut legacy_claims, &mut legacy_v3, &mut spool_v4] { v.sort(); }
+    Ok([legacy_claims, legacy_v3, spool_v4].concat())
 }
 
 pub(crate) fn replay_pending_deferred_packs_inner(
@@ -547,7 +389,7 @@ pub(crate) fn replay_pending_deferred_packs_inner_with_epoch(
     expected_epoch: &str,
 ) -> Result<()> {
     let locks_dir = store.root.join("locks");
-    let _ = fs::remove_file(locks_dir.join("deferred_pack_v3.domain"));
+    let _ = crate::db::unlink_in_store_subdir(&store.root, "locks", "deferred_pack_v3.domain", false)?;
     if list_pending_deferred_pack_files(&locks_dir)?.is_empty() {
         return Ok(());
     }
@@ -566,9 +408,10 @@ pub(crate) fn replay_pending_deferred_packs_inner_with_epoch(
     let mut removed_any = false;
     let mut replay_err: Option<anyhow::Error> = None;
     for spool_path in pending {
-        let pack_bytes = match fs::read(&spool_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        let Some(spool_name) = spool_path.file_name().and_then(|s| s.to_str()) else { continue; };
+        let pack_bytes = match crate::db::read_in_store_subdir(&store.root, "locks", spool_name) {
+            Ok(Some((b, _))) => b,
+            Ok(None) => continue,
             Err(e) => {
                 replay_err = Some(e.into());
                 break;
@@ -577,7 +420,7 @@ pub(crate) fn replay_pending_deferred_packs_inner_with_epoch(
         let Some((deferred_td, manifest, deferred_pack_digest)) =
             decode_deferred_pack_record_with_epoch_and_digest(&pack_bytes, expected_epoch)
         else {
-            if fs::remove_file(&spool_path).is_ok() {
+            if matches!(crate::db::unlink_in_store_subdir(&store.root, "locks", spool_name, false), Ok(true)) {
                 removed_any = true;
             }
             continue;
@@ -598,9 +441,8 @@ pub(crate) fn replay_pending_deferred_packs_inner_with_epoch(
             true,
             deferred_pack_digest.as_deref(),
         ) {
-            Ok(_) => match fs::remove_file(&spool_path) {
-                Ok(()) => removed_any = true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => match crate::db::unlink_in_store_subdir(&store.root, "locks", spool_name, false) {
+                Ok(removed) => removed_any |= removed,
                 Err(e) => {
                     replay_err = Some(e.into());
                     break;
@@ -613,7 +455,7 @@ pub(crate) fn replay_pending_deferred_packs_inner_with_epoch(
         }
     }
     if removed_any {
-        if let Err(e) = crate::db::sync_dir(&locks_dir) {
+        if let Err(e) = crate::db::sync_store_subdir(&store.root, "locks") {
             if replay_err.is_none() {
                 replay_err = Some(e);
             }
@@ -678,13 +520,7 @@ fn stage_deferred_pack_record_locked_with_epoch(
         return false;
     };
     let canonical_root = locks_dir.parent().unwrap_or(store_root);
-    let Ok(created) = crate::db::ensure_dir_tracking(&locks_dir, canonical_root) else {
-        return false;
-    };
     let Ok(_def_lock) = acquire_deferred_pack_lock(canonical_root) else {
-        for dir in &created {
-            let _ = crate::db::sync_dir(dir);
-        }
         return false;
     };
     static DEF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -702,10 +538,10 @@ fn stage_deferred_pack_record_locked_with_epoch(
     );
     let rec =
         encode_deferred_pack_record_with_epoch_and_digest(td, v3_bytes, epoch, pack_digest_hex);
-    if crate::db::write_bytes_durable(&locks_dir.join(spool_name), &rec, &created).is_err() {
+    if crate::db::write_in_store_subdir_durable(canonical_root, "locks", &spool_name, 0o644, &rec).is_err() {
         return false;
     }
-    let _ = fs::remove_file(locks_dir.join("deferred_pack_v3.domain"));
+    let _ = crate::db::unlink_in_store_subdir(canonical_root, "locks", "deferred_pack_v3.domain", false);
     true
 }
 
@@ -867,6 +703,7 @@ pub fn try_stateless_cold_pull_sync_with_domain(
     if !is_loopback_http_url(base_url) {
         return None;
     }
+    crate::db::check_store_sqlite_files_nofollow(store_root).ok()?;
     let url = format!("{}/export-local", base_url);
     let pack_bytes = http_request("GET", &url, "application/octet-stream", &[]).ok()?;
     if pack_bytes.is_empty() {
@@ -913,20 +750,17 @@ pub(crate) fn try_stateless_noop_pull_sync_with_epoch(
     base_url: &str,
     expected_epoch: &str,
 ) -> bool {
-    let locks_dir = store_root.join("locks");
-    let db_warm = fs::metadata(store_root.join("state.db"))
-        .map(|m| m.len() >= 4096)
-        .unwrap_or(false);
-    if !db_warm {
-        if fs::remove_file(locks_dir.join("cached_portable_manifest.json")).is_ok() {
-            let _ = crate::db::sync_dir(&locks_dir);
-        }
+    if crate::db::open_store_subdir_fd(store_root, "locks", false).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
         return false;
     }
-    if list_pending_deferred_pack_files(&locks_dir)
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
+    let locks_dir = store_root.join("locks");
+    let Ok(db_len) = crate::db::check_store_sqlite_files_nofollow(store_root) else { return false; };
+    let db_warm = db_len.is_some_and(|n| n >= 4096);
+    if !db_warm {
+        let _ = crate::db::unlink_in_store_subdir(store_root, "locks", "cached_portable_manifest.json", true);
+        return false;
+    }
+    if !matches!(list_pending_deferred_pack_files(&locks_dir), Ok(v) if v.is_empty()) {
         return false;
     }
     let Some(dm) = load_cached_portable_manifest_with_epoch(store_root, expected_epoch) else {
@@ -966,30 +800,20 @@ pub(crate) fn try_stateless_push_sync_with_epoch(
     base_url: &str,
     expected_epoch: &str,
 ) -> Option<((usize, usize, u64, u64, bool), Option<DeltaManifest>)> {
-    let locks_dir = store_root.join("locks");
-    let db_warm = fs::metadata(store_root.join("state.db"))
-        .map(|m| m.len() >= 4096)
-        .unwrap_or(false);
-    if !db_warm {
-        let mut removed = false;
-        for f in [
-            "cached_portable_manifest.json",
-            "last_full_export_0.bin",
-            "last_full_export_1.bin",
-        ] {
-            if fs::remove_file(locks_dir.join(f)).is_ok() {
-                removed = true;
-            }
-        }
-        if removed {
-            let _ = crate::db::sync_dir(&locks_dir);
-        }
+    if crate::db::open_store_subdir_fd(store_root, "locks", false).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
         return None;
     }
-    if list_pending_deferred_pack_files(&locks_dir)
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
+    let locks_dir = store_root.join("locks");
+    let db_warm = crate::db::check_store_sqlite_files_nofollow(store_root).ok()?.is_some_and(|n| n >= 4096);
+    if !db_warm {
+        let mut removed = false;
+        for f in ["cached_portable_manifest.json", "last_full_export_0.bin", "last_full_export_1.bin"] {
+            removed |= crate::db::unlink_in_store_subdir(store_root, "locks", f, false).unwrap_or(false);
+        }
+        if removed { let _ = crate::db::sync_store_subdir(store_root, "locks"); }
+        return None;
+    }
+    if !matches!(list_pending_deferred_pack_files(&locks_dir), Ok(v) if v.is_empty()) {
         return None;
     }
     let dm = load_cached_portable_manifest_with_epoch(store_root, expected_epoch)?;
@@ -1009,11 +833,8 @@ pub(crate) fn try_stateless_push_sync_with_epoch(
     };
     if remote_dm.action_keys.is_empty() && remote_dm.blob_hashes.is_empty() {
         let is_loopback = is_loopback_http_url(base_url);
-        let last_file = locks_dir.join(format!(
-            "last_full_export_{}.bin",
-            if is_loopback { 1 } else { 0 }
-        ));
-        if !is_loopback || shared_cas_blobs_dir().exists() {
+        let last_name = if is_loopback { "last_full_export_1.bin" } else { "last_full_export_0.bin" };
+        if !is_loopback || shared_cas_blobs_dir_exists() {
             if let Some((n_acts, n_blobs, raw_bytes, push_bytes)) =
                 read_last_full_export_with_epoch(store_root, is_loopback, expected_epoch)
             {
@@ -1046,8 +867,8 @@ pub(crate) fn try_stateless_push_sync_with_epoch(
                             None,
                         ));
                     }
-                } else if fs::remove_file(&last_file).is_ok() {
-                    let _ = crate::db::sync_dir(&locks_dir);
+                } else {
+                    let _ = crate::db::unlink_in_store_subdir(store_root, "locks", last_name, true);
                 }
             }
         }
