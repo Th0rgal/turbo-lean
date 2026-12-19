@@ -1107,8 +1107,7 @@ pub fn serve_cas_http_with_auth(
                 ("POST", "/mcp") if local_transport && token_verified => {
                     // The whole body comes through the ONE shared struct the client
                     // serializes (`McpForwardBody`, the carry flattened inside it), so
-                    // none of the wire names can drift between the two sides (a renamed
-                    // field used to drop the carry silently under serde's defaults). Its
+                    // none of the wire names can drift between the two sides. Its
                     // `policy_tags` and `timeout_ms` are consumed by the raw-body peeks
                     // above this match, which serve every POST path; the handler reads
                     // the rest.

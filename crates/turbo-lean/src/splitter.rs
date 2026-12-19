@@ -9462,24 +9462,10 @@ fn split_lean_source_inner(
     let degrade_reason = crate::lake_build::hashes_degrade_reason(dep_interface_hashes);
     let deps_degraded = degrade_reason.is_some();
     if let Some(reason) = degrade_reason {
-        // The degraded marker rides IN the shard identity itself — THE KEY IS THE
-        // CARRIER: the theorem-shard key hashes `prefix_env_hash` and re-applies the
-        // marker on its output, the fission and client-attested keys concatenate it
-        // verbatim, and a HASHED derivation whose inputs carry a degraded entry
-        // re-prepends it (`untrusted_cut_store_key`). The store then refuses marked keys
-        // at BOTH surfaces: the lease gate in `acquire_singleflight`, ahead of every
-        // action-blob write, and the batch publish entrance. A substring check can only
-        // see a marker a derivation KEPT in the key, so a new hashed key must re-prepend
-        // like the others — that duty, plus the two gates, is how a future KEY derivation
-        // inherits the degraded-persist rule. (The split-persist writers, which hold the
-        // split and no key yet, read the recorded `deps_degraded` flag and
-        // `hashes_carry_degraded_entry` instead: three reads, one marker family.)
-        // Lookups under a marked identity can only miss (nothing marked is ever stored),
-        // which is the belt's intent: a result computed with no usable search dirs
-        // neither hits a cached row nor becomes one.
-        // The reason rides the mark (`<PREFIX>:<reason>:<hex>`), read off the degraded
-        // dep list above, so a reader of the shard's identity names the cause instead of
-        // the folded digest; the guard is the one substring predicate, not a prefix read.
+        // The degraded marker rides IN the shard identity (`key_carries_degrade`: THE KEY
+        // IS THE CARRIER), so lookups under it can only miss and nothing marked is stored.
+        // The reason rides the mark (`<PREFIX>:<reason>:<hex>`), read off the degraded dep
+        // list above, so a reader of the shard's identity names the cause.
         for shard in &mut shards {
             if !crate::lake_build::key_carries_degrade(&shard.prefix_env_hash) {
                 shard.prefix_env_hash = format!(

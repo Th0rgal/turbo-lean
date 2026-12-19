@@ -10,11 +10,8 @@ use crate::pack;
 use crate::pack::tests::session_fixture_root;
 use std::collections::HashSet;
 
-/// The whole-file fresh read's degrade gate, all four cells. The MISMATCH cells are the
-/// hole this pins: a fresh-degraded read over a healthy cached split used to take the
-/// relaxed compare (interface and prefix-env checks skipped) and then publish under the
-/// old split's unmarked keys, since the publish gate keys on the CACHED side alone; the
-/// reverse mismatch used to bail blaming the source. Both now bail NAMING both sides.
+/// The whole-file fresh read's degrade gate, all four cells: the agreeing cells proceed,
+/// and each MISMATCH cell bails NAMING both sides (`ensure_fresh_read_degrade_states_agree`).
 #[test]
 fn whole_file_fresh_read_degrade_mismatch_bails() {
     let f = Path::new("/p/File.lean");
@@ -444,10 +441,9 @@ fn cut_gate_rejects_hash_commands_and_effects_before_replay() {
     }
     gate_cut_shard("c", "theorem c : True := trivial", "target").unwrap();
     assert!(untrusted_cut_store_key("tc", &[], "", "c", "").starts_with("untrusted-cuts-v5:"));
-    // THE KEY IS THE CARRIER: the import-digest hash would destroy the degraded marker,
-    // so the derivation re-prepends it — the store's lease and batch gates then refuse
-    // the key wherever it travels. The tag is deliberately foreign (see
-    // `FOREIGN_DEGRADE_TAG`): the mark must not depend on the reason being known.
+    // The derivation re-prepends the degraded marker (`key_carries_degrade`'s doc). The
+    // tag is deliberately foreign (`FOREIGN_DEGRADE_TAG`): the mark must not depend on the
+    // reason being known.
     assert!(untrusted_cut_store_key(
         "tc",
         &[format!(

@@ -814,10 +814,7 @@ pub(super) fn check_single_file(
             let has_pkg_lib_dir = canon_dir.join(".lake/packages").is_dir();
             let (env_cache_hit, lean_path_str) = if fast_lib_lean.exists() || has_pkg_lib_dir {
                 // This arm resolves from the project's OWN DISK and reads no env-cache row,
-                // so the hit flag is FALSE here, one meaning on both branches: "a checked
-                // cache row contributed to a resolve that succeeded". A flag that meant
-                // store warmth in this arm would be indistinguishable, to a telemetry
-                // reader, from a row serve without knowing whether the lib dir existed.
+                // so the hit flag is false (`remote_lean_path_from_store` has its meaning).
                 (false, resolve_remote_lean_path(canon_dir, None))
             } else {
                 // One checked read feeds both the hit flag and the resolve; the shared
@@ -957,10 +954,9 @@ pub(super) fn check_single_file(
     let fast_verified_batch =
         use_parallel_shards && proj_build_verified && prebuilt_batch_mod.is_some();
 
-    // `lake_env_cache_hit` has ONE meaning — "the lake env this check used came from a
-    // cache row" — so the two arms below that resolve from DISK alone (no env at all for
-    // the fast batch; a disk-walked remote path for the daemon arm) report `false`
-    // whatever the store's warm flag says, the same rule as the store-backed read above.
+    // The two arms below resolve from DISK alone (no env at all for the fast batch; a
+    // disk-walked remote path for the daemon arm), so they report `lake_env_cache_hit`
+    // false whatever the store's warm flag says (`remote_lean_path_from_store`).
     let (env_vars, env_cache_hit, lean_bin, local_lean_path) = if fast_verified_batch {
         (
             HashMap::new(),

@@ -788,9 +788,7 @@ pub(crate) fn run_check_command_inner(
     {
         known_modified_vs_head = true;
         if let Some((ref st_path, _)) = st_paths_opt {
-            // Through the ONE shm-split persist gate, like every other writer: a direct
-            // row mint here would persist a degraded dep list or split that the funnel's
-            // degrade skip exists to keep out of the store.
+            // Through the ONE shm-split persist gate (`write_shm_cached_split`).
             write_shm_cached_split(
                 st_path,
                 String::new(),
@@ -1366,11 +1364,8 @@ pub(crate) fn untrusted_cut_store_key(
     let step = format!("{label}:{}", hash(source));
     let key = fission(toolchain, &env, &step, &[]);
     let base = format!("untrusted-cuts-v5:{key}");
-    // The import-digest hash above would destroy the degraded marker the digests
-    // carry; re-prepend it so THE KEY STAYS THE CARRIER — with the list's own reason
-    // tag riding along, so a reader of the derived key names the cause: the store's
-    // gates refuse it, and the replay's own economy skip reads the same marker off the
-    // same bytes.
+    // The import-digest hash above would destroy the degraded marker the digests carry;
+    // re-prepend it, with the list's own reason tag (`key_carries_degrade`'s doc).
     if let Some(reason) = crate::lake_build::hashes_degrade_reason(imports) {
         return format!(
             "{}:{reason}:{base}",
@@ -1393,13 +1388,11 @@ pub(crate) fn untrusted_cut_store_key(
 /// The text is untrusted, so each replay runs in a worker under `bwrap` (`sandbox`), never in the
 /// shared pool: elaboration can run code, and the worker is all that stands between it and the host.
 ///
-/// A key carrying the degrade marker verifies without storing its receipt: the marker
-/// means the key was built over a DEGRADED import-hash list, whose per-call belt entry no
-/// later run can re-derive — such a receipt would never be read back and only crowd the
-/// store (the hit probe above also never fires for one, for the same reason). THE KEY IS
-/// THE CARRIER (`untrusted_cut_store_key` re-prepends the marker), so the skip here is
-/// the same rule the store's lease and batch gates enforce, derived from the same bytes —
-/// not a flag a caller could thread inconsistently.
+/// A key carrying the degrade marker verifies without storing its receipt: the key was
+/// built over a DEGRADED import-hash list, whose per-call belt entry no later run can
+/// re-derive, so the receipt would never be read back (and the hit probe never fires for
+/// one). The skip reads the marker off the key (`key_carries_degrade`), the same bytes
+/// the store's gates read.
 #[allow(clippy::too_many_arguments)]
 fn replay_untrusted_cuts_audited(
     store: &mut TurboStore,
@@ -1736,10 +1729,8 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
     let sandbox = crate::zygote::UntrustedSandboxSpec {
         project_dir: project_dir.to_path_buf(),
     };
-    // Degraded import hashes poison every cut key built below (the belt entry is unique
-    // to this call): `untrusted_cut_store_key` re-prepends the marker onto such keys, so
-    // the replays still run fail-closed and the replay's own key check skips their
-    // receipts — no flag to thread.
+    // Degraded import hashes mark every cut key built below (`untrusted_cut_store_key`),
+    // so the replays still run fail-closed and skip storing their receipts.
     let replay = |store: &mut TurboStore,
                   env: &str,
                   items: &[(String, String, String)],

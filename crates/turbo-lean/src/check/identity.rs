@@ -466,10 +466,9 @@ fn resolve_identity_probe_context(
         let mut ev = crate::lake_build::spawn_and_serve_lake_env(project_dir)
             .context("Failed to serve the Lake env for declaration identity")?;
         if !extra_ro_olean_dirs.is_empty() {
-            // The checked-entry arm every builder that mints entries shares: the old
-            // `to_string_lossy` + `:` hand-join corrupted a non-UTF-8 dir into U+FFFD
-            // text and joined a `:`-carrying dir into a splittable LEAN_PATH; the
-            // helper names the offending dir instead of dying later at the spawn.
+            // The checked-entry arm every builder that mints entries shares: a non-UTF-8 or
+            // `:`-carrying dir fails here with the dir named, never a lossy or splittable
+            // LEAN_PATH entry.
             let mut prefix_parts: Vec<String> = Vec::new();
             for d in extra_ro_olean_dirs {
                 if let Some(s) = crate::module_builder::checked_lean_path_entry(d)? {

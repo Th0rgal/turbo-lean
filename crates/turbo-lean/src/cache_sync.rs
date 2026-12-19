@@ -647,8 +647,8 @@ pub fn parse_cache_config_toml(toml_str: &str) -> Result<CacheConfig> {
     let Some(cache_val) = parsed.get("cache") else {
         return Ok(CacheConfig::default());
     };
-    // Present-but-non-table FAILS CLOSED: `cache = true` or a `[[cache]]` array used to
-    // fall through to the defaults with no error, silently ignoring the config.
+    // Present-but-non-table FAILS CLOSED: `cache = true` or a `[[cache]]` array is a
+    // config the defaults would silently ignore.
     let Some(table) = cache_val.as_table() else {
         anyhow::bail!(
             "`cache` must be a `[cache]` table in `turbo-lean.toml`; a non-table value \
@@ -713,8 +713,9 @@ pub fn parse_verify_config_toml(toml_str: &str) -> Result<VerifyConfig> {
         return Ok(VerifyConfig::default());
     };
     // Present-but-non-table FAILS CLOSED: pr-verify reads `[verify]` strictly from
-    // --base's config, and `verify = true` or a `[[verify]]` array used to fall
-    // through to the defaults — silently DISABLING protected-path enforcement.
+    // --base's config, and falling back to the defaults on `verify = true` or a
+    // `[[verify]]` array would drop the configured protected paths and the mechanical
+    // limits (the implicit protected paths survive).
     let Some(table) = verify_val.as_table() else {
         anyhow::bail!(
             "`verify` must be a `[verify]` table in `turbo-lean.toml`; a non-table \
@@ -6283,9 +6284,8 @@ protected_paths = [
         assert_eq!(custom.max_mechanical_net_loc, 250);
         assert_eq!(custom.max_mechanical_files, 6);
         assert!(parse_verify_config_toml("[verify]\nmax_mechanical_net_loc = -1\n").is_err());
-        // Fail CLOSED on a present-but-non-table `verify`: the old `.and_then(as_table)`
-        // read `verify = 3` (and `[[verify]]`) as ABSENT and silently disabled
-        // protected-path enforcement.
+        // Fail CLOSED on a present-but-non-table `verify` (`verify = 3`, `[[verify]]`):
+        // never read as absent.
         for bad in ["verify = 3\n", "[[verify]]\nprotected_paths = [\"x\"]\n"] {
             let msg = format!(
                 "{:#}",
@@ -6476,9 +6476,8 @@ protected_paths = [
         assert_eq!(cfg.branch.as_deref(), Some("master"));
         assert!(parse_cache_config_toml("[cache]\nurl = \"file:///etc\"\n").is_err());
         assert!(parse_cache_config_toml("[cache]\nbranch = 3\n").is_err());
-        // Fail CLOSED on a present-but-non-table `cache`: the old `.and_then(as_table)`
-        // read `cache = true` (and `[[cache]]`) as ABSENT and silently served the
-        // defaults.
+        // Fail CLOSED on a present-but-non-table `cache` (`cache = true`, `[[cache]]`):
+        // never read as absent.
         for bad in ["cache = true\n", "[[cache]]\nauto_pull = true\n"] {
             let msg = format!(
                 "{:#}",

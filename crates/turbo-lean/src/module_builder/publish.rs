@@ -676,11 +676,11 @@ fn compile_overlay_module(
 /// a non-UTF-8 dir into its lossy spelling, split a `:`-carrying one into two bogus
 /// lookups, and emit an empty entry (the cwd to the loader) for an unset toolchain dir.
 /// The LEAN_PATH dispositions split by WHOSE dir it is: `lib` is this overlay's OWN
-/// product, so it takes the bare hard arm (`checked_lean_path_entry` — an absent own
-/// product is a real fault, never a not-yet-built dependency to skip, the overlay-entry
-/// gate's reasoning), while `toolchain_lib_lean` takes the named absent-skip wrapper the
-/// main builder uses for the SAME dir, so an absent failing toolchain dir skips in both
-/// and fails hard the moment it exists. The LD side keeps the builders' best-effort
+/// product, so it takes the bare hard arm (`checked_lean_path_entry`: a failing name
+/// fails even while the dir is absent, never skipped as a not-yet-built dependency),
+/// while `toolchain_lib_lean` takes the named absent-skip wrapper the main builder uses
+/// for the SAME dir, so an absent failing toolchain dir skips in both and fails hard
+/// the moment it exists. The LD side keeps the builders' best-effort
 /// disposition (`checked_declared_ld_entry` / `checked_ld_dir_entry`, the once-per-path
 /// drop warning): a dropped library dir degrades the search path, never the build.
 /// `posture_overlay_env_refuses_an_ungateable_dir` pins the routing.
@@ -954,14 +954,12 @@ fn compile_overlay_modules(
     // The caller-free search paths (`true`): an overlay compiles against the project's own
     // tree. The stack still resolves — overlay compiles run trusted.
     let (base_lp, ld_lp) = crate::module_builder::try_build_lean_search_path(cfg, true)?;
-    // The overlay dir takes the same hard gate as every other overlay LEAN_PATH product:
-    // a hand `format!` over `.display()` would silently split a `:`-carrying overlay root
-    // into two bogus lookups and lossy-convert a non-UTF-8 one. The empty-entry arm below
-    // is unreachable here — `overlay_root.join("lib/lean")` never prints empty — and is
-    // kept fail-closed so this gate stays the shared helper whole, not a trimmed copy.
-    // DELIBERATELY the bare helper, not the absent-skip wrapper: this dir is the overlay
-    // step's own product, so its absence is a real fault to fail on, never a
-    // not-yet-built dependency to skip.
+    // The overlay dir takes the same hard gate as every other overlay LEAN_PATH product
+    // (`posture_overlay_env`'s doc). The empty-entry arm below is unreachable here
+    // (`overlay_root.join("lib/lean")` never prints empty) and stays fail-closed so this
+    // gate is the shared helper whole. The bare helper, not the absent-skip wrapper: this
+    // dir is the overlay step's own product, so a failing name fails even while it is
+    // absent.
     let overlay_entry = crate::module_builder::checked_lean_path_entry(&overlay_lib_dir)?.ok_or_else(|| {
         anyhow::anyhow!(
             "overlay lib dir `{}` resolved to an empty LEAN_PATH entry",
@@ -1002,10 +1000,9 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
     let (root_lib_lean, root_ir_dir) = root_output_dirs(cfg);
     fs::create_dir_all(&root_lib_lean)?;
     fs::create_dir_all(&root_ir_dir)?;
-    // Nothing dirty = nothing to compile: return before resolving the compile env, so
-    // an empty snapshot stays the no-op it always was (output dirs ensured, `Ok(())`).
-    // The up-front resolve below would otherwise turn a rejected caller LEAN_PATH into
-    // a hard failure on a call that compiles nothing.
+    // Nothing dirty = nothing to compile: return before resolving the compile env, so an
+    // empty snapshot is a no-op (output dirs ensured, `Ok(())`) and a rejected caller
+    // LEAN_PATH cannot fail a call that compiles nothing.
     if dirty_mods.is_empty() {
         return Ok(());
     }
@@ -6749,8 +6746,8 @@ fn build_project_modules_native_inner(
                 let mut rbe_res: Option<Result<StagedModuleCompileOutput>> = None;
                 let mut used_rbe_fallback = false;
                 if let Some(rbe_ep) = rbe_endpoint_ref {
-                    // Trust rides in the env (the ModuleCompileEnv carry's one-truth field), so the
-                    // RBE path is offered only to trusted compiles, as upstream's standalone flag did.
+                    // The RBE path is offered only to trusted compiles; trust is read off the
+                    // env (`ModuleCompileEnv::is_untrusted`).
                     if !env_ref.is_untrusted() && !preserve_lake && !tainted_effects_ref.contains(&mod_name) {
                         match crate::rbe::try_compile_module_via_rbe(
                             rbe_ep,

@@ -433,9 +433,8 @@ pub(super) fn check_directory(
         }
     }
 
-    // `lake_env_cache_hit` has ONE meaning — "the lake env this check used came from a
-    // cache row" — and this fast arm resolves NO env at all, so it reports `false`
-    // whatever the store's warmth, the same rule as every other no-row arm.
+    // This fast arm resolves NO env at all, so it reports `lake_env_cache_hit` false
+    // whatever the store's warmth (`remote_lean_path_from_store`).
     let (env_vars, env_cache_hit) = if proj_build_verified
         && remote_http.is_none()
         && cross_eligible.len() == uncached_files.len()

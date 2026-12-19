@@ -706,8 +706,12 @@ fn invalid_search_dirs_key(reason: &str) -> String {
 }
 
 /// True when a store key carries the degrade marker anywhere: the one pre-skip predicate
-/// over keys. Hashed derivations re-prepend the marker and concatenating ones keep it
-/// inline, so this is a substring test; a prefix read would miss a mid-key marker.
+/// over keys. THE KEY IS THE CARRIER: concatenating derivations keep the marker inline
+/// and hashed ones re-prepend it (`untrusted_cut_store_key`, the theorem-shard key), so
+/// this is a substring test (a prefix read would miss a mid-key marker), and the store
+/// refuses every marked key at its lease gate (`acquire_singleflight`) and its batch
+/// publish entrance. A new hashed key derivation must re-prepend the marker; split-persist
+/// writers, which hold no key yet, read `deps_degraded` / `hashes_carry_degraded_entry`.
 pub(crate) fn key_carries_degrade(key: &str) -> bool {
     key.contains(INVALID_SEARCH_DIRS_PREFIX)
 }

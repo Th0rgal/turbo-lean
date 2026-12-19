@@ -392,13 +392,10 @@ fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
     poison_lib_with_non_utf8_symlink(&f.root, &lib);
     // 3. Eval with the caller's LEAN_PATH set, against the still-seeded row: the HIT's
     //    revalidation rejects the poisoned project (the discarding warning proves the seed
-    //    really seeded the SQLite row; the STAGING copy cannot be proven here, because a
-    //    one-shot run leaves nothing in staging at exit — the contract
-    //    check_no_daemon_leaves_no_processes_or_staging pins in this file — so the
-    //    shared-memory heal arm is pinned in-process by the unit heal test instead), eval
+    //    really seeded the SQLite row; a one-shot run leaves nothing in staging at exit,
+    //    so the shared-memory heal arm is pinned in-process by the unit heal test), eval
     //    fails closed through its gate, and the planted olean on the caller's path is never
-    //    touched — the original defect ran Lean against exactly that path from exactly this
-    //    state.
+    //    touched.
     let (status, log) = eval(Some(ext.as_path()));
     // Matched by the STABLE SUFFIX, not `planted.display()`: a subprocess that prints
     // canonicalized paths (the fixture root under a symlinked TMPDIR) would break a
@@ -445,12 +442,12 @@ fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
 
 /// The fail-closed eval gate, its cost complement, and its named escape, on one broken
 /// project. Phase 1: a file with a PROJECT import (`import App`) gates when the resolve
-/// fails, and the error names `--lean-path` — the population that used to fall back
-/// silently. Phase 2: a TOOLCHAIN-ONLY file (no explicit import; a module-less source
-/// still imports Init implicitly) evaluates on the caller's path instead of gating, with
-/// ONE warning line that says the env did not resolve and carries the resolver's cause —
-/// its imports cannot resolve against the wrong search path, so refusing it would buy no
-/// safety. Phase 3: `--lean-path` (the arm above the gate) evaluates the same file with NO
+/// fails, and the error names `--lean-path`. Phase 2: a TOOLCHAIN-ONLY file (no explicit
+/// import; a module-less source still imports Init implicitly) evaluates on the caller's
+/// path instead of gating, with ONE warning line that says the env did not resolve and
+/// carries the resolver's cause — its imports cannot resolve against the wrong search
+/// path, so refusing it would buy no safety. Phase 3: `--lean-path` (the arm above the
+/// gate) evaluates the same file with NO
 /// resolve and NO warning — the warning's absence is what tells the flag arm from phase
 /// 2's fallback arm, since both exit 0 on this file.
 #[test]
@@ -586,8 +583,7 @@ fn eval_gate_error_names_the_lean_path_escape() {
     // 2d. A workspace that DECLARES Lake file inputs gates even a toolchain-only
     //     file: declared inputs wire files into elaboration, the fallback would
     //     evaluate without them, and the remote arm already excludes such
-    //     workspaces — the two arms must agree (the pre-gate code refused these
-    //     unconditionally; the resolution-based gate must not widen them open).
+    //     workspaces: the two arms must agree.
     let declproj = f.root.join("declproj");
     fs::create_dir_all(declproj.join(".lake/build/lib")).unwrap();
     fs::create_dir_all(declproj.join(".lake/packages")).unwrap();
@@ -630,9 +626,8 @@ fn eval_gate_error_names_the_lean_path_escape() {
     );
     // 2e. The flag arm AGREES with the hint's silence: --lean-path on the declaring
     //     workspace is refused by the arm itself (declared inputs are wired by the
-    //     resolved Lake env, not a search path), so the pair closes the bypass the
-    //     unconditional hint used to teach — phase 3 below proves the same flag still
-    //     escapes for the NON-declaring population.
+    //     resolved Lake env, not a search path), so no hint teaches a bypass; phase 3
+    //     below proves the same flag still escapes for the NON-declaring population.
     let decl_lp = f.root.join("decl-lp");
     fs::create_dir_all(&decl_lp).unwrap();
     let mut cmd = f.command();
@@ -662,8 +657,8 @@ fn eval_gate_error_names_the_lean_path_escape() {
     //     positive (the may-declare text scan matches comments and strings) neither
     //     refuses the flag nor mislabels the gate error: a workspace whose lakefile
     //     only MENTIONS `input_file` in a comment gates with the hint and WITHOUT the
-    //     declaring claim, and `--lean-path` still escapes — the exact population a
-    //     scan-keyed hard refusal stranded (broken env + refused flag = no route).
+    //     declaring claim, and `--lean-path` still escapes (a broken env plus a refused
+    //     flag would leave no route).
     let scanfp = f.root.join("scanfp");
     fs::create_dir_all(scanfp.join(".lake/build/lib")).unwrap();
     fs::create_dir_all(scanfp.join(".lake/packages")).unwrap();

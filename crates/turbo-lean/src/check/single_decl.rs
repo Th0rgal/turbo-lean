@@ -4937,10 +4937,9 @@ pub(super) fn check_single_decl(
             } else {
                 None
             };
-            // `lake_env_cache_hit` has ONE meaning — "the lake env this check used came
-            // from a cache row" — so these two arms, which resolve from DISK alone (no env
-            // at all via the zygote; a disk-walked remote path), report `false` whatever
-            // the store's warm flag says: the same rule as single-file's arms.
+            // These two arms resolve from DISK alone (no env at all via the zygote; a
+            // disk-walked remote path), so they report `lake_env_cache_hit` false whatever
+            // the store's warm flag says (`remote_lean_path_from_store`).
             let (mut env_vars, mut env_cache_hit, mut lean_bin, local_lean_path) =
                 if verified_via_zygote {
                     (

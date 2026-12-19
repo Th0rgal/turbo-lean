@@ -12912,10 +12912,9 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
     /// The forwarded request's WHOLE body crosses the client/server boundary through ONE
     /// shared struct; this builds a body with the forwarder's own ungated helper (the
     /// forwarder itself is compiled out of tests), serializes it the way the wire sees it,
-    /// and deserializes it as `crate::zygote::McpForwardBody` — the SERVER handler's exact
-    /// type and call shape — because a renamed field on either side used to drop the carry
-    /// silently under serde's defaults, with no error anywhere. The nine wire names (the
-    /// four carry fields flatten to the top level) are the pinned contract.
+    /// and deserializes it as `crate::zygote::McpForwardBody`, the SERVER handler's exact
+    /// type and call shape. The nine wire names (the four carry fields flatten to the top
+    /// level) are the pinned contract.
     #[test]
     fn mcp_caller_carry_round_trips_its_wire_names() {
         let carry = super::daemon::McpCallerCarry {
@@ -12969,9 +12968,8 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         assert_eq!(back.cache_dir, PathBuf::from("/c"));
         assert_eq!(back.timeout_ms, Some(7));
         // Serde default tolerance: a body holding only the required fields deserializes
-        // with every optional one None — `policy_tags` included (absent reads as empty,
-        // the leniency the server's own raw-body peek and the raw-request handler promise;
-        // a strict field 400'd a body the old handler served).
+        // with every optional one None, `policy_tags` included (absent reads as empty, the
+        // leniency the server's own raw-body peek and the raw-request handler promise).
         let min: crate::zygote::McpForwardBody =
             serde_json::from_str(r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c"}"#)
                 .expect("the options default");
@@ -12989,8 +12987,8 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         );
         // The LENIENT half, past `default`'s reach: `"policy_tags": null` and a
         // wrong-typed `timeout_ms` are PRESENT keys the raw-body peek reads as their
-        // defaults, so the typed field must too — `default` alone covers only a MISSING
-        // key and would 400 both shapes the old handler served.
+        // defaults, so the typed field must too: `default` alone covers only a MISSING
+        // key and would 400 both shapes.
         let nulled: crate::zygote::McpForwardBody = serde_json::from_str(
             r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":null,"timeout_ms":"5000"}"#,
         )

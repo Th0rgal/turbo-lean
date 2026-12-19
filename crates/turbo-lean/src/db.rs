@@ -1645,10 +1645,9 @@ impl TurboStore {
         project_key: &str,
         project_dir: &Path,
     ) -> Result<Option<crate::lake_build::CachedLakeEnvRow>> {
-        // CAST so a BLOB, INTEGER or REAL row reads as its BYTES: a plain String column
-        // read fails with a column-type error that `.optional()` keeps (it maps only
-        // QueryReturnedNoRows), turning one corrupt row into a PERMANENT hard failure the
-        // heal below can never reach.
+        // CAST so a BLOB, INTEGER or REAL row reads as its bytes: a plain String read fails
+        // with a column-type error that `.optional()` keeps, which the heal could never
+        // reach.
         let env_bytes: Option<Option<Vec<u8>>> = self
             .conn
             .query_row(
@@ -1674,10 +1673,8 @@ impl TurboStore {
             }
             Some(Some(b)) => b,
         };
-        // Non-UTF-8 bytes heal like an unparsable row (below): both arms run the one
-        // warn-and-delete helper, and the plain `String` binding keeps the flow honest —
-        // the old `Option` wrapper here fed a `match` whose `None` arm was unreachable,
-        // since the error arm returns.
+        // Non-UTF-8 bytes heal like an unparsable row (below), through the one
+        // warn-and-delete helper.
         let env_json = match String::from_utf8(bytes) {
             Ok(s) => s,
             Err(e) => {
@@ -1698,8 +1695,7 @@ impl TurboStore {
             Err(e) => {
                 // A row that no longer deserializes heals like one that no longer
                 // validates: warn, drop it, and let the resolve fall through to a fresh
-                // spawn. Only real SQLite errors stay fatal — a corrupt row must not be
-                // a permanent failure now that eval fails closed on a failed resolve.
+                // spawn. Only real SQLite errors stay fatal.
                 self.warn_and_heal_lake_env_row(
                     project_key,
                     project_dir,
@@ -1786,11 +1782,9 @@ impl TurboStore {
         self.put_lake_env_json(project_key, env_json)
     }
 
-    /// Test-only: the raw `env_json` column AS BYTES, for asserting a heal really deleted
-    /// the row. CAST, like the production read above: with a plain String column read, a
-    /// SURVIVING non-UTF-8 row — exactly the delete regression the heal test exists to
-    /// catch — failed the probe with rusqlite's column-type error instead of the test's
-    /// own "must be DELETED" message.
+    /// Test-only: the raw `env_json` column as bytes, for asserting a heal really deleted
+    /// the row. CAST, like the production read, so a surviving non-UTF-8 row fails the
+    /// test's own assert rather than this probe.
     #[cfg(test)]
     pub(crate) fn lake_env_row_bytes_for_tests(&self, project_key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
@@ -1808,9 +1802,7 @@ impl TurboStore {
     /// keeps a concurrent writer's fresh row alive (A reads a bad row, B upserts a good one,
     /// A's by-key delete would take B's).
     pub(crate) fn delete_lake_env(&self, project_key: &str, env_json: &[u8]) -> Result<()> {
-        // Compare as BYTES on both sides: a BLOB row never equals a TEXT parameter, so the
-        // string compare let exactly the rows the unreadable heal must drop dodge the
-        // delete and re-warn on every read.
+        // Compare as bytes on both sides: a BLOB row never equals a TEXT parameter.
         self.upsert(
             "DELETE FROM lake_env_cache WHERE project_key = ?1 AND CAST(env_json AS BLOB) = ?2",
             params![project_key, env_json],
@@ -2265,21 +2257,12 @@ impl TurboStore {
         kind: &str,
         trust_domain: &str,
     ) -> Result<SingleflightOutcome> {
-        // The LEASE half of the degraded-persist gate: a key carrying the degraded
-        // search-dir marker must never create `locks/<key>.lock` (never unlinked),
-        // take the flock, or touch a row. The caller still gets a LEADER — over an
-        // anonymous handle, nothing on disk — so verification proceeds. THE STUB
-        // ITSELF ENFORCES NOTHING: each writer the lease reaches carries its own
-        // gate, and the gated set is exactly `publish_action`,
-        // `publish_action_with_blob`, `publish_ingested_worktree_action`,
-        // `write_singleflight_done`, `record_attestation` and `stage_blob_batch`'s
-        // lease path — which sees the lease only through `ingest`, built on the
-        // TRUSTED native-ingest path alone, so the csimp observers and the
-        // module-unit publisher refuse at their own Leader arms, before any
-        // staging, in EVERY trust domain (the batch routes are gated at
-        // `begin_inflight_publish_theorem_shards`' entrance instead). A
-        // NEW writer that takes a lease must add the same `key_carries_degrade`
-        // early return — the marked lease will not stop it.
+        // The lease half of the degraded-persist gate: a marked key gets a leader over an
+        // anonymous handle (no `locks/<key>.lock`, no flock, no row), so verification
+        // proceeds. The stub enforces nothing: every writer a lease reaches carries its own
+        // `key_carries_degrade` early return (`publish_action`, `publish_action_with_blob`,
+        // `publish_ingested_worktree_action`, `write_singleflight_done`,
+        // `record_attestation`, `stage_blob_batch`), and a new writer must add the same.
         if crate::lake_build::key_carries_degrade(action_key) {
             return Ok(SingleflightOutcome::Leader(SingleflightLease {
                 unit_stage: None,
@@ -2719,13 +2702,10 @@ impl TurboStore {
     }
 
     /// Stages the batch and answers `Some(entries)`. `None` is the degraded-persist
-    /// REFUSAL — a lease whose action key carries the degrade marker staged nothing —
-    /// and is DISTINCT from `Some(vec![])` (an empty input staged nothing because
-    /// there was nothing): a caller that indexes or zips the entries against its
-    /// items must not read a refusal as an empty success. The refusal outranks the
-    /// empty-input fold (a marked lease with NO items still answers `None`), and it
-    /// fires only when the caller hands its lease in through `ingest` — built on the
-    /// TRUSTED native-ingest path alone — so every caller gates its own key too.
+    /// refusal (a marked lease staged nothing), distinct from `Some(vec![])` for an empty
+    /// input, and it outranks the empty-input fold. It fires only for a lease handed in
+    /// through `ingest` (the trusted native-ingest path), so every caller gates its own key
+    /// too.
     pub(crate) fn stage_blob_batch(
         &mut self,
         items: &[(String, Vec<u8>, String, String, u64)],
@@ -2733,16 +2713,10 @@ impl TurboStore {
         pin_level: i64,
         ingest: Option<(&File, &mut SingleflightLease)>,
     ) -> Result<Option<Vec<BlobEntry>>> {
-        // The degraded-persist gate, writer's own belt (the lease rule: every writer
-        // a stub lease reaches carries its own early return). Without it a marked
-        // module-unit lease wrote CAS files AND pinned `blobs` rows here before
-        // `publish_action`'s gate answered None — REGISTERED, PINNED blobs with no
-        // action pointing at them, which a pin level can keep past GC: stronger
-        // than a plain orphan. Before the pub guard AND the empty-input fold on
-        // purpose: nothing is written, and a marked lease never reads as any kind
-        // of success, the empty kind included. The belt sees only a lease the
-        // caller passes — `ingest` exists on the trusted path alone — so it backs
-        // the callers' own Leader-arm gates rather than replacing them.
+        // The degraded-persist gate, this writer's own belt (every writer a stub lease
+        // reaches carries its own early return): a marked lease must not register and pin
+        // blobs no action points at. Before the pub guard and the empty-input fold, so
+        // nothing is written and a marked lease never reads as any kind of success.
         if let Some((_, lease)) = &ingest {
             if crate::lake_build::key_carries_degrade(&lease.action_key) {
                 return Ok(None);
@@ -3069,21 +3043,9 @@ impl TurboStore {
         items: &[(String, String, Vec<u8>, i64)],
     ) -> Result<InflightBegin> {
         let _ = self.inflight_staged_shards.borrow_mut().take();
-        // The degraded-persist gate, batch half. THE KEY IS THE CARRIER: the split
-        // marks `prefix_env_hash`, the theorem-shard key re-applies the marker on its
-        // hash output, the fission and client-attested keys concatenate it verbatim,
-        // and HASHED derivations re-prepend it when their inputs carry a degraded
-        // entry (`hashes_carry_degraded_entry`; `untrusted_cut_store_key` does).
-        // Every batch publish route funnels through this entrance, so marked keys are
-        // filtered out of each batch HERE, and the LEASE gate in
-        // `acquire_singleflight` refuses the lock/row/`.done` surface ahead of every
-        // action-blob write. A substring check can only see a marker a route KEPT in
-        // the key, so a new hashed key derivation must re-prepend like the others,
-        // and a new publish route must funnel here like the others — those duties,
-        // plus the lease gate, are the inheritance story; this filter alone is not it.
-        // The receipts were still VERIFIED; only the persist is skipped,
-        // since a degraded key can never match a later read. Sites may still pre-skip
-        // degraded files for economy; the entrance and the lease are the enforcement.
+        // The degraded-persist gate, batch half (`key_carries_degrade`'s doc): every batch
+        // publish route funnels through this entrance, so a new route must funnel here too.
+        // The receipts were still verified; only the persist is skipped.
         let filtered: Vec<(String, String, Vec<u8>, i64)>;
         let items: &[(String, String, Vec<u8>, i64)] = if items
             .iter()
@@ -3600,9 +3562,7 @@ impl TurboStore {
         let dest = self.blob_path(&blob_hash);
         let size = bytes.len() as i64;
         let staged_opt = self.prestage_cas_if_needed(&dest, &blob_hash, bytes, true)?;
-        // Upstream's CAS journal mechanics (the gate, the prestage, the staged
-        // handle its auto-merged tail consumes) with OUR manifest-hash helper:
-        // one definition of the manifest bytes instead of a re-inlined hasher.
+        // The one definition of the manifest bytes (`action_output_manifest_hash`).
         let manifest_hash = Self::action_output_manifest_hash(rel_path, &blob_hash);
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
@@ -4391,9 +4351,8 @@ impl TurboStore {
                 }
             }
 
-            // No `lake_env_cache` write here (the fn doc's contract): upstream's in-publisher
-            // insert took a raw map past `put_lake_env`'s cache-form gate, so the resolvers'
-            // validated-then-persisted copy is the only cache write.
+            // No `lake_env_cache` write here (the fn doc's contract): the resolvers'
+            // validated copy through `put_lake_env` is the only cache write.
             if let Some((checker_name, checker_version, axioms, signature)) = attestation {
                 let axioms_json = serde_json::to_string(axioms)?;
                 tx.execute(

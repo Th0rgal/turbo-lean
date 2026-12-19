@@ -939,14 +939,11 @@ pub(crate) fn try_build_lean_search_path(
     // the anchor already shaped them.
     //
     // The hard arm (`checked_lean_path_entry`): an EXISTING `:`-carrying dep lib dir
-    // fails the build instead of silently splitting into two bogus lookups; empties skip
-    // inside the helper (an unset toolchain dir is nothing to push, not a corrupt
-    // entry); and an ABSENT failing DEP dir takes the collector's declared-dir
-    // disposition (`_or_absent_skip`) — skipped with the once warning, hard once it
-    // exists — so an unbuilt `:`-named dep does not refuse a compile that `lake env`
-    // itself accepts. The ROOT package's own lib dir never takes that skip: it is this
-    // builder's product, pushed through the bare hard arm below whether or not the
-    // build has made it yet.
+    // fails the build instead of splitting into two bogus lookups, and empties skip inside
+    // the helper (an unset toolchain dir is nothing to push). An ABSENT failing DEP dir
+    // takes the declared-dir skip (`checked_lean_path_entry_or_absent_skip`), so an
+    // unbuilt `:`-named dep does not refuse a compile `lake env` accepts; the ROOT
+    // package's own lib dir does not (below).
     let push_lp = |vec: &mut Vec<String>, dir: &Path| -> Result<Option<String>> {
         let Some(s) = checked_lean_path_entry_or_absent_skip(dir)? else {
             return Ok(None);
@@ -980,13 +977,10 @@ pub(crate) fn try_build_lean_search_path(
     let root_lib_lean = root_build.join(&cfg.root_pkg.lean_lib_dir);
     let root_native_lib = root_build.join(&cfg.root_pkg.native_lib_dir);
     let root_lib = root_build.join("lib");
-    // Own-product hard arm, the rule the block comment above states: the ROOT package's
-    // lib dir is this builder's own output — absent only because the build has not made
-    // it yet (or `preserve_project` kept it away) — so a failing NAME is a hard error
-    // even while the dir is absent, never an absent-skip that drops the dir after one
-    // warning and surfaces later as a generic unknown-module compile failure. The
-    // `dep_pkgs` and toolchain pushes below keep absent-skip: an unbuilt dep is a dir
-    // Lake itself tolerates.
+    // Own product, so the bare hard arm: the ROOT lib dir is absent only because the build
+    // has not made it yet (or `preserve_project` kept it away), so a failing NAME fails
+    // now instead of surfacing later as an unknown-module compile failure. The `dep_pkgs`
+    // and toolchain pushes below keep the absent skip.
     let root_lp = crate::module_builder::checked_lean_path_entry(&root_lib_lean)?;
     if let Some(ref s) = root_lp {
         if !lp_parts.contains(s) {
@@ -1391,11 +1385,10 @@ pub(crate) fn is_test_bwrap_override_active() -> bool {
         }
         std::env::var_os("TURBO_LEAN_TEST_BWRAP_BIN").is_some()
     }
-    // The env override is a TEST hook, read in test builds only — the same gate
-    // `probe_bwrap_sandbox` already puts on it. Reading it here in a release build let an
-    // inherited TURBO_LEAN_TEST_BWRAP_BIN silently turn the landlock layer off
-    // (`use_landlock` defaults to this predicate's negation) while bwrap stayed real, so
-    // the weakening was invisible.
+    // The env override is a TEST hook, read in test builds only (the gate
+    // `probe_bwrap_sandbox` puts on it): in a release build an inherited
+    // TURBO_LEAN_TEST_BWRAP_BIN would turn the landlock layer off (`use_landlock` defaults
+    // to this predicate's negation) while bwrap stayed real.
     #[cfg(not(test))]
     false
 }
@@ -1749,7 +1742,7 @@ fn warn_absent_lean_path_skip_once(dir: &Path, e: &anyhow::Error) {
 /// `checked_lean_path_entry` with the builders' ONE absent disposition, named so no site
 /// hand-rolls its own copy of the match: an ABSENT dir whose entry fails the rule is
 /// skipped (warned once above) instead of failing the build, an EXISTING dir's failure
-/// stays the caller's hard error, and a dir the helper filters reads `None` as before.
+/// stays the caller's hard error, and a dir the helper filters reads `None`.
 pub(crate) fn checked_lean_path_entry_or_absent_skip(dir: &Path) -> Result<Option<String>> {
     match crate::module_builder::checked_lean_path_entry(dir) {
         Ok(v) => Ok(v),
@@ -1787,19 +1780,15 @@ pub(crate) fn per_worker_lean_num_threads_with_slack(
 }
 
 /// The three per-request env values a module compile carries, resolved ONCE on the REQUEST
-/// thread and passed through the staged-compile chain as one value. The rule has one home
-/// here: the scheduler compiles on POOL threads, where the scoped caller env (a
-/// thread-local) is absent, so any of the three read later would silently fall through to
-/// the daemon arm and drop a daemon-served caller's carried override — and as three
-/// adjacent positional `&str`s a swapped pair at any of the chain's call sites COMPILED
-/// and quietly exported one variable's value under the other's name. `is_untrusted` rides
-/// IN the struct for the same reason: the stack pin keys on it at construction, and as a
-/// second positional argument beside the env an INCOHERENT pair (a trusted-built env
-/// driven as untrusted, or the reverse) compiled at every consumer; one field, one truth.
-/// `LEAN_NUM_THREADS` is deliberately NOT a fourth field: the per-worker thread budget is
-/// the SERVER's resource decision, fair-shared over this process's cores and pool, so its
-/// read stays process-wide beside `available_parallelism` and a daemon-served caller's
-/// carried value does not steer the server's budget.
+/// thread and passed through the staged-compile chain as one value: the scheduler compiles
+/// on POOL threads, where the scoped caller env (a thread-local) is absent, so a later read
+/// would fall through to the daemon arm and drop a daemon-served caller's carried override.
+/// Named fields, not three positional `&str`s, so no call site can swap two of them.
+/// `is_untrusted` rides IN the struct because the stack pin keys on it at construction:
+/// one field, so no consumer can drive an env under a trust it was not built for.
+/// `LEAN_NUM_THREADS` is NOT a fourth field: the per-worker thread budget is the SERVER's
+/// resource decision, fair-shared over this process's cores and pool, so its read stays
+/// process-wide beside `available_parallelism`.
 pub(crate) struct ModuleCompileEnv {
     lean_path: String,
     ld_library_path: String,
@@ -2033,8 +2022,8 @@ pub(super) fn build_module_compile_command_with_priority(
         let landlock = crate::zygote::use_landlock();
         #[cfg(not(target_os = "linux"))]
         let landlock = false;
-        // Upstream's landlock gate, spelled on our ModuleCompileEnv carry: under landlock the
-        // launcher (below) owns LD_LIBRARY_PATH, so the bwrap --setenv is skipped.
+        // Under landlock the launcher (below) owns LD_LIBRARY_PATH, so the bwrap --setenv is
+        // skipped.
         if !landlock && !env.ld_library_path.is_empty() {
             c.args(["--setenv", "LD_LIBRARY_PATH", &env.ld_library_path]);
         }

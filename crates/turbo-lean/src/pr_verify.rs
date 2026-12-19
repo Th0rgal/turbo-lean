@@ -14734,9 +14734,9 @@ pub fn run_pr_verify_command(
             if dirs.is_empty() {
                 return Ok(lp);
             }
-            // The dirs are the trust file's own grant, so each goes through the hard entry
-            // arm before it is joined: a `:` would fragment LEAN_PATH into entries nobody
-            // granted, and a lossy conversion would name no directory. The bare helper,
+            // The dirs are this run's standalone overlay olean dirs, so each goes through the
+            // hard entry arm before it is joined: a `:` would fragment LEAN_PATH into bogus
+            // entries, and a lossy conversion would name no directory. The bare helper,
             // not the absent-skip wrapper: a name the rule rejects fails with the dir named
             // even when the dir is absent, and an absent dir with a valid name is joined.
             let mut prefix_parts = Vec::with_capacity(dirs.len());

@@ -1357,9 +1357,9 @@ fn try_resolve_remote_lean_path_impl(
         }
         Ok(())
     };
-    // The anchor base is read once and tolerantly, as in the merge: all-absolute entries
-    // never need it, and a relative entry under an unreadable cwd still fails inside the
-    // anchor.
+    // The anchor base is read once and tolerantly, as in `merge_caller_lean_path_entries`:
+    // all-absolute entries never need it, and a relative entry under an unreadable cwd
+    // still fails inside the anchor.
     let anchor_base = crate::module_builder::default_lean_path_anchor_cwd()
         .ok()
         .flatten();

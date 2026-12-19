@@ -694,9 +694,10 @@ thread_local! {
     static SCOPED_CALLER_ENV: std::cell::RefCell<Option<ScopedCallerEnv>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The guard is `!Send` (the raw-pointer marker): it restores a THREAD-local, so moved
-/// across threads its drop would un-scope the WRONG thread's carry — the compiler now
-/// proves no request scope ever hops onto a pool thread.
+/// The guard is `!Send` (the raw-pointer marker): it restores a THREAD-local, so it must
+/// drop on the thread that set it, and the marker refuses a move to another thread. It
+/// does not carry the scope anywhere: a read on a pool thread sees no carry, which is why
+/// the compile values are resolved on the request thread (`ModuleCompileEnv`).
 #[must_use = "the scope ends when this guard drops: an unbound guard un-scopes immediately"]
 pub(crate) struct ScopedCallerEnvGuard(
     Option<ScopedCallerEnv>,
@@ -737,9 +738,8 @@ fn caller_env<T>(
 ) -> T {
     // The carry is cloned out (four small Options) so the RefCell borrow is RELEASED
     // before `scoped` runs: a reader's closure can do real I/O (the anchor's
-    // canonicalize/read_link walk), and a future scoped reader creating or dropping a
-    // guard inside that window would panic BorrowMutError instead of erroring — the
-    // clone costs nothing beside the syscalls it unblocks.
+    // canonicalize/read_link walk), and a guard created or dropped inside that window
+    // would otherwise panic BorrowMutError.
     let carried = SCOPED_CALLER_ENV.with(|c| c.borrow().clone());
     if let Some(s) = carried {
         return scoped(&s);
@@ -756,7 +756,7 @@ fn caller_env<T>(
 /// library path beside its `LEAN_PATH`). A daemon path OUTSIDE a request scope reads
 /// `None` BY DESIGN, like the stack twin below: the daemon's own environment belongs to
 /// whichever client spawned it, and serving it would freeze that client's host dirs into
-/// every other client's runs — the freezing bug the carry exists to end. Every
+/// every other client's runs. Every
 /// client-triggered compile runs under the `/mcp` scope (the one request entrance), with
 /// pool threads taking the request-thread-resolved values as parameters; the unscoped
 /// daemon reads are warms and spawns whose env outcome is never persisted or
@@ -776,10 +776,9 @@ pub(crate) fn inherited_lean_stack_size_kb() -> Option<String> {
     caller_env(
         |s| s.lean_stack_size_kb.clone(),
         None,
-        // `var_os`, read lossily: a non-UTF-8 value must reach the chokepoint as a value
-        // (its lossy spelling cannot parse, so it falls back WITH the warning naming it),
-        // where `var().ok()` folds it into `None` and the default applies silently —
-        // against the chokepoint's own promise that every invalid value is named.
+        // `var_os`, read lossily: a non-UTF-8 value reaches the chokepoint as a value (its
+        // lossy spelling cannot parse, so it falls back WITH the warning naming it), where
+        // `var().ok()` would fold it into `None` and apply the default silently.
         || {
             std::env::var_os("LEAN_STACK_SIZE_KB")
                 .map(|v| v.to_string_lossy().into_owned())
@@ -800,9 +799,8 @@ pub(crate) fn resolved_lean_stack_size_kb() -> String {
     // integer within the cap passes, re-spelled CANONICALLY (`n.to_string()`, so `+512`
     // and `0512` reach no downstream parser); anything else falls back to the default
     // with a warning naming the value, once per DISTINCT value (the
-    // `warn_dropped_ld_entry_once` shape): a process-lifetime bool would go quiet after
-    // its first caller, naming only the first client's bad value in a daemon serving
-    // many while every later client's distinct one fell back silently.
+    // `warn_dropped_ld_entry_once` shape), so a daemon serving many clients names each
+    // client's distinct bad value, not only the first.
     // 16 GiB in KB: no real proof needs more stack, and an unbounded value would turn
     // the KB-to-bytes conversion in a downstream consumer into an overflow.
     const LEAN_STACK_SIZE_KB_CAP: u64 = 16 * 1024 * 1024;
@@ -869,7 +867,7 @@ pub(crate) fn checked_lean_path_entry(dir: &Path) -> Result<Option<String>> {
 /// NUL sentinel — which means the post-resolve text is the only read that sees what
 /// actually joins. One helper owns the canonicalize+check pair so no call site can
 /// resolve without re-checking. Takes the pre-resolve path by value (the sites own it);
-/// a failed canonicalize keeps that spelling, matching the sites' old fallback. Inputs
+/// a failed canonicalize keeps that spelling. Inputs
 /// are anchored absolute paths, so the conversion is never empty here (unlike the
 /// unset-toolchain case `checked_lean_path_entry` folds to `None`).
 pub(crate) fn canonicalized_checked_lean_path_entry(anchored: std::path::PathBuf) -> Result<String> {
@@ -1001,9 +999,8 @@ pub(crate) enum LakeEnvEntryError {
 
 impl LakeEnvEntryError {
     pub(crate) fn describe(&self, entry: &str, var: &str) -> String {
-        // Neutral wording, deliberately: the same rule runs in the Lake-env spawn AND the
-        // module-compile builder, so "Lake env" here pointed a toolchain or dependency
-        // error at the wrong subsystem. The callers' own contexts name the source.
+        // Neutral wording: the same rule runs in the Lake-env spawn AND the module-compile
+        // builder, and the callers' own contexts name the source.
         match self {
             Self::Empty => format!("{var} entry is empty"),
             Self::Nul => format!("{var} entry contains a NUL byte"),
@@ -1145,8 +1142,8 @@ pub(crate) fn warn_dropped_ld_entry_once(dir: &Path, reason: &str, builder: &str
 /// Split an INHERITED `var` value into entries, keeping the ones the lake-entry rule
 /// (`lake_env_entry_error`) admits. An inherited value is not a vetted input the way the
 /// tool's own dirs are: one stray entry in a caller's shell must not turn every build into
-/// an error (and must not silently empty the valid entries beside it, which is what
-/// `env::var(..).unwrap_or_default()` did). A dropped non-UTF-8 or relative entry is named
+/// an error, and must not silently empty the valid entries beside it. A dropped non-UTF-8
+/// or relative entry is named
 /// in a warning, once per process per (variable, entry). Empty entries are dropped
 /// deliberately and silently: a trailing `:` in an exported value is routine, and an empty
 /// entry means the cwd to the loader — the relative hazard again. The value splits on ALL
