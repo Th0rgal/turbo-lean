@@ -447,7 +447,8 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
 /// manifest-pinned revision (`git cat-file blob <rev>:<path>`: exact path, byte-for-byte); the module
 /// source must not itself contain those bytes; the `.olean` (a regular file) must hold them as a
 /// persistent Lean string object ([`olean_embeds_lean_string`]); and the file must be no newer than
-/// the `.olean`. `false` (fail closed) otherwise, including when Mechanism A/B is disabled.
+/// the `.olean`. An empty file is no evidence (every text contains it). `false` (fail closed)
+/// otherwise, including in untrusted mode (as for Mechanism B) and when Mechanism A/B is disabled.
 pub(crate) fn pinned_includes_embedded_in_lake_olean(
     cfg: &ProjectConfig,
     canon_pkg_root: &Path,
@@ -455,7 +456,7 @@ pub(crate) fn pinned_includes_embedded_in_lake_olean(
     src_path: &Path,
     src_raw: &str,
 ) -> bool {
-    if host_effect_audits_disabled() { return false; }
+    if cfg.is_untrusted || host_effect_audits_disabled() { return false; }
     let Some(rels) = crate::splitter::extract_include_str_paths_strict(src_raw) else { return false };
     let [rel] = rels.as_slice() else { return false };
     if !pkg_root_is_clean_git_pinned_dep(cfg, canon_pkg_root) { return false; }
@@ -493,10 +494,11 @@ pub(crate) fn pinned_includes_embedded_in_lake_olean(
     if fs::canonicalize(&target).ok().as_ref() != Some(&target) || mtime > olean_mtime { return false; }
     let Ok(content) = fs::read(&target) else { return false };
     // The module's own text may not produce those bytes: neither raw nor in any decoded string literal
-    // (`"…\n…"` decodes to bytes its source does not contain verbatim).
-    if src_raw.as_bytes().windows(content.len().max(1)).any(|w| w == content.as_slice()) { return false; }
+    // (`"…\n…"` decodes to bytes its source does not contain verbatim). Empty content is in every
+    // text, so it refuses here.
+    if bytes_contain(src_raw.as_bytes(), &content) { return false; }
     let Some(literals) = decoded_lean_string_literals(&crate::splitter::strip_lean_comments(src_raw)) else { return false };
-    if literals.iter().any(|l| l.as_bytes().windows(content.len().max(1)).any(|w| w == content.as_slice())) { return false; }
+    if literals.iter().any(|l| bytes_contain(l.as_bytes(), &content)) { return false; }
     if !olean_embeds_lean_string(&olean_bytes, &content) { return false; }
     // Byte-for-byte the blob of that exact path at the pinned revision (no pathspec interpretation).
     let Some(rel_str) = rel_to_pkg.to_str().map(|s| s.replace('\\', "/")) else { return false };
@@ -505,54 +507,120 @@ pub(crate) fn pinned_includes_embedded_in_lake_olean(
     git.output().is_ok_and(|o| o.status.success() && o.stdout == content)
 }
 
-/// Every `"…"` string literal of comment-free Lean source, decoded (`\\n`, `\\t`, `\\r`, `\\\\`, `\\"`,
-/// `\\'`, `\\xHH`, `\\uHHHH`, `\\u{…}`; interpolation braces kept verbatim). `None` on any escape or
-/// literal it cannot decode (fail closed). A `'"'` character literal is skipped.
+/// Whether `needle` occurs in `hay`. An empty needle occurs everywhere, so a check that refuses on a
+/// match refuses it: it proves nothing.
+fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Every string literal of comment-free Lean source, decoded: a `"…"` literal's escapes (`\\n`,
+/// `\\t`, `\\r`, `\\\\`, `\\"`, `\\'`, `\\xHH`, `\\uHHHH`, `\\u{…}`; interpolation braces kept
+/// verbatim), and a raw string's content as written. Literal boundaries are the splitter lexer's
+/// ([`crate::splitter::skip_lean_lexeme`]), so a quote inside a char literal (`'"'`, `'\"'`), a
+/// `«…»` name or a raw string never opens or closes a literal here. `None` (fail closed) on an escape
+/// it cannot decode, an unterminated literal, or a literal whose decoded end is not the lexer's (an
+/// interpolation holding a nested literal).
 pub(crate) fn decoded_lean_string_literals(code: &str) -> Option<Vec<String>> {
+    let bytes = code.as_bytes();
     let mut out = Vec::new();
-    let mut chars = code.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c == '\'' && code[i..].starts_with("'\"'") {
-            chars.next();
-            chars.next();
+    let mut i = 0;
+    while i < code.len() {
+        let Some(span) = crate::splitter::skip_lean_lexeme(code, i) else {
+            i += code[i..].chars().next()?.len_utf8();
             continue;
-        }
-        if c != '"' { continue; }
-        let mut lit = String::new();
-        loop {
-            let (_, c) = chars.next()?;
-            match c {
-                '"' => break,
-                '\\' => {
-                    let (_, e) = chars.next()?;
-                    match e {
-                        'n' => lit.push('\n'), 't' => lit.push('\t'), 'r' => lit.push('\r'),
-                        '\\' | '"' | '\'' | '{' | '}' => lit.push(e),
-                        'x' => {
-                            let h: String = (0..2).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?;
-                            lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
-                        }
-                        'u' => {
-                            let h: String = if chars.peek().is_some_and(|(_, c)| *c == '{') {
-                                chars.next();
-                                let mut h = String::new();
-                                loop { let (_, c) = chars.next()?; if c == '}' { break; } h.push(c); }
-                                h
-                            } else {
-                                (0..4).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?
-                            };
-                            lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
-                        }
-                        '\n' => { while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) { chars.next(); } }
-                        _ => return None,
-                    }
-                }
-                c => lit.push(c),
+        };
+        let start = std::mem::replace(&mut i, span.end);
+        if !span.is_literal { continue; }
+        match bytes[start] {
+            b'"' => {
+                let (lit, end) = decode_lean_string_body(code, start + 1)?;
+                if end != span.end { return None; }
+                out.push(lit);
             }
+            b'r' => {
+                let hashes = bytes[start + 1..].iter().take_while(|&&b| b == b'#').count();
+                let open = start + hashes + 2;
+                let close = span.end.checked_sub(hashes + 1).filter(|&c| {
+                    c >= open && bytes[c] == b'"' && bytes[c + 1..span.end].iter().all(|&b| b == b'#')
+                })?;
+                out.push(code[open..close].to_string());
+            }
+            _ => {} // a char literal
         }
-        out.push(lit);
     }
     Some(out)
+}
+
+/// The decoded body of the `"…"` literal whose text starts at byte `from` (just past its opening
+/// quote), with the byte offset just past its closing quote. `None` when it is unterminated or holds
+/// an escape this decoder cannot read.
+fn decode_lean_string_body(code: &str, from: usize) -> Option<(String, usize)> {
+    let mut lit = String::new();
+    let mut chars = code[from..].char_indices().peekable();
+    loop {
+        let (at, c) = chars.next()?;
+        match c {
+            '"' => return Some((lit, from + at + 1)),
+            '\\' => {
+                let (_, e) = chars.next()?;
+                match e {
+                    'n' => lit.push('\n'), 't' => lit.push('\t'), 'r' => lit.push('\r'),
+                    '\\' | '"' | '\'' | '{' | '}' => lit.push(e),
+                    'x' => {
+                        let h: String = (0..2).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?;
+                        lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
+                    }
+                    'u' => {
+                        let h: String = if chars.peek().is_some_and(|(_, c)| *c == '{') {
+                            chars.next();
+                            let mut h = String::new();
+                            loop { let (_, c) = chars.next()?; if c == '}' { break; } h.push(c); }
+                            h
+                        } else {
+                            (0..4).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?
+                        };
+                        lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
+                    }
+                    '\n' => { while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) { chars.next(); } }
+                    _ => return None,
+                }
+            }
+            c => lit.push(c),
+        }
+    }
+}
+
+/// The literal decoder takes its boundaries from the splitter lexer: a quote inside a char literal,
+/// a `«…»` name or a raw string neither hides a real literal nor invents one, and every shape it
+/// cannot align with the lexer fails closed.
+#[cfg(test)]
+#[test]
+fn decoded_lean_string_literals_follow_the_splitter_lexer() {
+    let one = |s: &str| Some(vec![s.to_string()]);
+    // An escaped-quote char literal opens nothing: the literal after it is decoded, and the plain
+    // `'"'` char literal later closes nothing.
+    assert_eq!(
+        decoded_lean_string_literals("def q : Char := '\\\"'\ndef s : String := \"a\\nb\"\ndef r : Char := '\"'\n"),
+        one("a\nb")
+    );
+    assert_eq!(decoded_lean_string_literals("def «a\"b» := \"c\\nd\"\n"), one("c\nd"));
+    assert_eq!(
+        decoded_lean_string_literals("def r := r#\"x\"y\"#\ndef s := \"e\\nf\"\n"),
+        Some(vec!["x\"y".to_string(), "e\nf".to_string()])
+    );
+    // Controls the old scan also read right: a plain quote char literal, a prime after a name, an
+    // interpolation without a nested literal (braces kept).
+    assert_eq!(decoded_lean_string_literals("def q : Char := '\"'\ndef s := \"a\\tb\"\n"), one("a\tb"));
+    assert_eq!(decoded_lean_string_literals("def x' := \"p\\nq\"\n"), one("p\nq"));
+    assert_eq!(decoded_lean_string_literals("def s := s!\"n={n}\\n\"\n"), one("n={n}\n"));
+    for code in [
+        "def s := s!\"a{f \"b\\nc\"}d\"\n",
+        "def s := \"open\n",
+        "def s := \"\\q\"\n",
+        "def r := r#\"open\"\n",
+    ] {
+        assert_eq!(decoded_lean_string_literals(code), None, "{code}");
+    }
 }
 
 /// Whether `olean` holds `content` as a persistent Lean string object: header rc 0, `m_cs_sz` 1,

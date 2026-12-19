@@ -23695,6 +23695,97 @@ lean_lib «Analysis» where
         res
     }
 
+    /// H-B11a' Mechanism A without a Lean compile: a clean git-pinned `dep` whose `Dep.Asset` embeds
+    /// `widget/a.js` with `include_str`, judged against a synthetic `.olean` holding one persistent
+    /// string object.
+    struct MechanismAFixture {
+        dir: PathBuf,
+        dep: PathBuf,
+    }
+
+    impl MechanismAFixture {
+        fn new(tag: &str) -> Result<Option<Self>> {
+            if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(None); }
+            let dir = make_temp_test_dir(tag);
+            let dep = dir.join(".lake/packages/dep");
+            let fx = Self { dir, dep };
+            fs::create_dir_all(fx.dep.join("Dep"))?;
+            fs::create_dir_all(fx.dep.join("widget"))?;
+            fs::write(fx.dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n")?;
+            fs::write(fx.dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(fx.dep.join(".gitignore"), "/.lake/\n")?;
+            fs::write(fx.dep.join("Dep/Asset.lean"), "def js : String := include_str \"..\" / \"widget\" / \"a.js\"\n")?;
+            fs::write(fx.dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(fx.dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+            fs::write(fx.dir.join("App.lean"), "import Dep.Asset\n")?;
+            anyhow::ensure!(crate::trusted_tools::git(&fx.dep)?.args(["init", "-q"]).arg(&fx.dep).status()?.success(), "git init");
+            Ok(Some(fx))
+        }
+
+        fn git(&self, args: &[&str]) -> Result<String> {
+            let out = crate::trusted_tools::git(&self.dep)?.arg("-C").arg(&self.dep).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+
+        /// Commits `asset` as `widget/a.js`, pins it, writes an `.olean` holding `olean_string`, and
+        /// returns Mechanism A's verdict under a trusted or untrusted configuration.
+        fn embedded(&self, asset: &[u8], olean_string: &[u8], untrusted: bool) -> Result<bool> {
+            fs::write(self.dep.join("widget/a.js"), asset)?;
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            fs::File::options().write(true).open(self.dep.join("widget/a.js"))?.set_modified(old)?;
+            self.git(&["add", "."])?;
+            self.git(&["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "asset"])?;
+            let rev = self.git(&["rev-parse", "HEAD"])?;
+            fs::write(self.dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "dep", "rev": "{rev}", "url": "https://example.invalid/dep", "inherited": false, "configFile": "lakefile.toml"}}]}}"#))?;
+            let olean = self.dep.join(".lake/build/lib/lean/Dep/Asset.olean");
+            fs::create_dir_all(olean.parent().context("olean dir")?)?;
+            let mut obj = vec![0, 0, 0, 0, 1, 0, 0, 249];
+            let size = (olean_string.len() as u64 + 1).to_le_bytes();
+            obj.extend_from_slice(&size);
+            obj.extend_from_slice(&size);
+            obj.extend_from_slice(&(std::str::from_utf8(olean_string)?.chars().count() as u64).to_le_bytes());
+            obj.extend_from_slice(olean_string);
+            obj.push(0);
+            fs::write(&olean, obj)?;
+            crate::module_builder::clear_clean_git_pin_memo();
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let mut cfg = resolve_project_config(&self.dir)?;
+            cfg.is_untrusted = untrusted;
+            let src = self.dep.join("Dep/Asset.lean");
+            let raw = fs::read_to_string(&src)?;
+            Ok(pinned_includes_embedded_in_lake_olean(&cfg, &self.dep.canonicalize()?, "Dep.Asset", &src, &raw))
+        }
+    }
+
+    impl Drop for MechanismAFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// H-B11a' Mechanism A: an empty embedded file is no evidence. Every source contains it and an
+    /// `.olean` can hold an empty string object for any reason, so only the mtime check would stand
+    /// between a stale `.olean` and reuse.
+    #[test]
+    fn pinned_include_str_empty_asset_is_no_evidence_hb11a() -> Result<()> {
+        let Some(fx) = MechanismAFixture::new("hb11a_empty")? else { return Ok(()) };
+        let asset = b"export const a = 1;\n";
+        assert!(fx.embedded(asset, asset, false)?, "control: the fixture reaches every evidence check");
+        assert!(!fx.embedded(b"", b"", false)?, "an empty embedded file must be refused");
+        Ok(())
+    }
+
+    /// H-B11a' Mechanism A, like Mechanism B, is never relied on in untrusted mode.
+    #[test]
+    fn pinned_include_str_evidence_is_off_in_untrusted_mode_hb11a() -> Result<()> {
+        let Some(fx) = MechanismAFixture::new("hb11a_untrusted")? else { return Ok(()) };
+        let asset = b"export const a = 1;\n";
+        assert!(fx.embedded(asset, asset, false)?, "control: a trusted configuration accepts the embed");
+        assert!(!fx.embedded(asset, asset, true)?, "an untrusted configuration must not rely on Mechanism A");
+        Ok(())
+    }
+
     /// H-B11a' Mechanism B: a reviewed clean pinned module is reused only at exactly its reviewed
     /// source digest, on both the cached and raw paths, never in untrusted mode; sources that use its
     /// invoking syntax or call its host-reading helpers keep reading host state in both detectors.
