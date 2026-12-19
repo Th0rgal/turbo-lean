@@ -3015,6 +3015,10 @@ fn execute_check_shards_batch_payload_deferred(
 
 /// The fallback compile's LEAN_PATH: the anchored request path with the toolchain's own
 /// `lib/lean` dir appended, unless an entry already names it or the toolchain has none.
+/// The appended dir is an entry like any other, so it takes the shared hard arm
+/// (`checked_lean_path_entry`): a `:` in its text would split the joined value at a
+/// boundary nobody wrote, so it is refused with the dir named. Not resolved first: this
+/// path joins the SPELLED dir, so the spelled text is what must pass.
 fn append_toolchain_lean_path(full_lean_path: String, lean_bin: &Path) -> Result<String> {
     let Some(tc_lib_lean) = lean_bin
         .parent()
@@ -3024,13 +3028,64 @@ fn append_toolchain_lean_path(full_lean_path: String, lean_bin: &Path) -> Result
     else {
         return Ok(full_lean_path);
     };
-    let tc_lib_str = crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)?;
+    // `None` is an empty conversion, which a joined `lib/lean` never is; total anyway.
+    let Some(tc_lib_str) = crate::module_builder::checked_lean_path_entry(&tc_lib_lean)? else {
+        return Ok(full_lean_path);
+    };
     if crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&full_lean_path))
         .any(|e| e == tc_lib_lean)
     {
         return Ok(full_lean_path);
     }
     Ok(format!("{}:{}", full_lean_path, tc_lib_str))
+}
+
+#[cfg(test)]
+mod toolchain_lean_path_tests {
+    use super::append_toolchain_lean_path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// A fake toolchain at `root/<name>`: a placeholder `bin/lean` (never run) and an
+    /// existing `lib/lean` dir, which is all the append derives from the compiler path.
+    fn fake_toolchain(root: &Path, name: &str) -> PathBuf {
+        let tc = root.join(name);
+        fs::create_dir_all(tc.join("bin")).unwrap();
+        fs::create_dir_all(tc.join("lib/lean")).unwrap();
+        fs::write(tc.join("bin/lean"), b"").unwrap();
+        tc.join("bin/lean")
+    }
+
+    /// The appended toolchain dir passes the entry rule like every other entry: a `:` in
+    /// its text is refused with the dir named instead of splitting the joined LEAN_PATH.
+    #[test]
+    fn toolchain_dir_with_a_separator_is_refused_not_appended() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_srv_tc_sep_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let head = "/req/lib".to_string();
+        // Control: a separator-free toolchain dir is appended once, and not again when an
+        // entry already names it.
+        let ok_bin = fake_toolchain(&root, "tc_ok");
+        let ok_dir = root.join("tc_ok/lib/lean");
+        let joined = format!("{head}:{}", ok_dir.display());
+        assert_eq!(append_toolchain_lean_path(head.clone(), &ok_bin).unwrap(), joined);
+        assert_eq!(append_toolchain_lean_path(joined.clone(), &ok_bin).unwrap(), joined);
+        let bad_bin = fake_toolchain(&root, "tc:sep");
+        let bad_dir = root.join("tc:sep/lib/lean").display().to_string();
+        let err = append_toolchain_lean_path(head.clone(), &bad_bin)
+            .expect_err("a `:`-carrying toolchain dir was appended to LEAN_PATH");
+        let msg = format!("{err:#}");
+        let needle = crate::module_builder::LakeEnvEntryError::Separator(':')
+            .describe(&bad_dir, "LEAN_PATH");
+        assert!(
+            msg.contains(&needle) && msg.contains(&format!("`{bad_dir}` cannot be a LEAN_PATH entry")),
+            "{msg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

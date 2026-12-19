@@ -4029,13 +4029,73 @@ fn cow_pool_effective_lean_path(
         }
     }
     if let Some(ref tc) = tc_lib {
-        let norm_pb = fs::canonicalize(tc).unwrap_or_else(|_| tc.clone());
-        let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+        // The toolchain dir joins like every entry above: resolved, then the entry rule
+        // on the RESOLVED text (the shared helper), so a `:` anywhere in it (a toolchain
+        // home under a `:`-carrying dir, a symlink target carrying one) is refused by name
+        // instead of splitting the joined LEAN_PATH, as the zygote context resolve
+        // already refuses the same dir.
+        let norm = crate::module_builder::canonicalized_checked_lean_path_entry(tc.clone())?;
         if !parts.iter().any(|x| x == &norm) {
             parts.push(norm);
         }
     }
     Ok(parts.join(":"))
+}
+
+#[cfg(test)]
+mod cow_pool_lean_path_tests {
+    use super::*;
+
+    /// A fake toolchain at `root/<name>`: a placeholder `bin/lean` (never run) and an
+    /// existing `lib/lean` dir, which is all the pool derives from the compiler path.
+    fn fake_toolchain(root: &Path, name: &str) -> PathBuf {
+        let tc = root.join(name);
+        fs::create_dir_all(tc.join("bin")).unwrap();
+        fs::create_dir_all(tc.join("lib/lean")).unwrap();
+        fs::write(tc.join("bin/lean"), b"").unwrap();
+        tc.join("bin/lean")
+    }
+
+    /// The toolchain lib dir takes the pool's resolve-then-check arm like every other
+    /// entry: a `:` in its resolved text is refused with the dir named, never joined into
+    /// a LEAN_PATH that would split it in two.
+    #[test]
+    fn toolchain_lib_dir_with_a_separator_is_refused_not_joined() {
+        let _g = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "cow_pool_tc_sep_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let wt = root.join("wt");
+        let lib = root.join("lib_ok");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&lib).unwrap();
+        let lib_s = fs::canonicalize(&lib).unwrap().display().to_string();
+        // Control: a separator-free toolchain joins after the override entry.
+        let ok_bin = fake_toolchain(&root, "tc_ok");
+        let ok_tc = fs::canonicalize(root.join("tc_ok/lib/lean")).unwrap();
+        let lp = cow_pool_effective_lean_path(&wt, Some(&lib_s), &ok_bin)
+            .expect("a separator-free toolchain lib dir joins");
+        assert_eq!(lp, format!("{}:{}", lib_s, ok_tc.display()));
+        let bad_bin = fake_toolchain(&root, "tc:sep");
+        let bad_tc = fs::canonicalize(root.join("tc:sep/lib/lean"))
+            .unwrap()
+            .display()
+            .to_string();
+        let err = cow_pool_effective_lean_path(&wt, Some(&lib_s), &bad_bin)
+            .expect_err("a `:`-carrying toolchain lib dir was joined into LEAN_PATH");
+        let msg = format!("{err:#}");
+        let needle = crate::module_builder::LakeEnvEntryError::Separator(':')
+            .describe(&bad_tc, "LEAN_PATH");
+        assert!(
+            msg.contains(&needle) && msg.contains(&format!("`{bad_tc}` cannot be a LEAN_PATH entry")),
+            "{msg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 /// Resolve Lean source roots for `canon_wt` honoring Lake `srcDir` (package and library-level)
