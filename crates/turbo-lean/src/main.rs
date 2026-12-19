@@ -2666,12 +2666,16 @@ fn run(cli: Cli) -> Result<()> {
             let proj_dir = project_dir
                 .map(|p| lake_build::find_project_root(&p))
                 .unwrap_or_else(|| lake_build::find_project_root(&file));
-            // The PRECISE declared-inputs signal: the parse-level inputs tag (Some =
-            // the ROOT config really declares `input_file`/`input_dir`, read by the
-            // same pass the per-file keys trust). The SCAN (`may_declare_inputs`
-            // below) over-approximates by design — it matches comments, strings and
-            // dep configs, and reads an unreadable candidate as true — which is the
-            // safe direction for the FALLBACK gate (a false positive only refuses a
+            // The PRECISE declared-inputs signal: the parse-level inputs tag, read by
+            // the same pass the per-file keys trust. It reads the RESOLVED workspace,
+            // not the root alone: Some when the root or any dependency the resolve
+            // adopts declares `input_file`/`input_dir`, and also when any of them
+            // declares a custom `target` or an `extern_lib`, or a dependency's
+            // recipes were deferred (`workspace_lake_inputs_digest`). The SCAN
+            // (`may_declare_inputs` below) over-approximates by design — it matches
+            // comments and strings, reads candidate configs the resolve may not
+            // adopt, and reads an unreadable candidate as true — which is the safe
+            // direction for the FALLBACK gate (a false positive only refuses a
             // scratch eval) but far too blunt to hard-refuse an EXPLICIT flag on.
             let declared_inputs_tag = if lake_build::has_lake_config(&proj_dir) {
                 module_builder::try_project_lake_inputs_tag(&proj_dir)?
@@ -2699,10 +2703,13 @@ fn run(cli: Cli) -> Result<()> {
                 // The refusal keys on the PRECISE parse-level signal, never the text
                 // scan: hard-refusing an explicit flag on a scan that matches comments
                 // and reads an unreadable DEP config as true would strand exactly the
-                // broken workspaces the flag exists to escape.
+                // broken workspaces the flag exists to escape. The SPLIT is deliberate:
+                // the fallback gate below keeps the scan, so the two differ only on a
+                // scan false positive, which gates there, is offered this flag by the
+                // hint (keyed on this same tag), and evaluates here.
                 if declares_inputs {
                     anyhow::bail!(
-                        "--lean-path cannot evaluate `{}`, which declares Lake file inputs: declared inputs are wired by the resolved Lake environment, not by a search path",
+                        "--lean-path cannot evaluate `{}`, which declares Lake file inputs: declared inputs are wired by the resolved Lake environment, not by a search path, and nothing ties the oleans an explicit path names to the inputs' current contents",
                         proj_dir.display()
                     );
                 }
@@ -2769,7 +2776,9 @@ fn run(cli: Cli) -> Result<()> {
                         // that DECLARES Lake file inputs gates whatever the imports
                         // say, as the remote arm above already does: declared inputs
                         // mean the workspace wires files into elaboration, and this
-                        // arm would evaluate without them.
+                        // arm would evaluate without them. This conjunct reads the
+                        // SCAN, never the tag the --lean-path refusal keys on: here a
+                        // false positive costs only a scratch eval.
                         let toolchain_only = !may_declare_inputs
                             && hdr.header_error.is_none()
                             && match module_builder::resolve_toolchain_compiler_with_trust(
@@ -2817,7 +2826,8 @@ fn run(cli: Cli) -> Result<()> {
                             // resolved env, not a search path), so offering the flag here
                             // would spell out the gate's own bypass. Both the declaring
                             // claim and the hint's omission key on the PRECISE signal,
-                            // so a scan false positive (a comment, a dep config) neither
+                            // so a scan false positive (a comment, a string, a config
+                            // the resolve does not adopt) neither
                             // mislabels the project nor hides the escape that works.
                             return Err(e.context(format!(
                                 "Failed to resolve Lake environment for `{}`{}: fail-closed eval gate{}",

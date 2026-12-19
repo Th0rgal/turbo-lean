@@ -649,9 +649,10 @@ fn eval_gate_error_names_the_lean_path_escape() {
     assert!(
         !status.success()
             && log.contains("--lean-path cannot evaluate")
-            && log.contains("declared inputs are wired by the resolved Lake environment"),
-        "--lean-path on a declaring workspace must be refused by the flag arm \
-         ({status}):\n{log}"
+            && log.contains("declared inputs are wired by the resolved Lake environment")
+            && log.contains("nothing ties the oleans an explicit path names"),
+        "--lean-path on a declaring workspace must be refused by the flag arm, and the \
+         refusal must say why ({status}):\n{log}"
     );
     // 2f. The refusal keys on the PRECISE parse-level signal, so a SCAN false
     //     positive (the may-declare text scan matches comments and strings) neither
