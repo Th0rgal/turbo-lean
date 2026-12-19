@@ -8671,12 +8671,14 @@ pub(crate) fn snapshot_import_config(project_dir: &Path) -> Result<ProjectConfig
 
 /// Calls `f(file, names)` for every `.lean`/`.olean` file under `dir` (following symlinks, skipping
 /// `.git` and `.lake/packages`), with `names` the file stem and every directory between. Returns
-/// false if a directory could not be read (a missing `dir` reads as empty).
+/// false if a directory could not be read (a missing `dir` reads as empty, and so does a dangling
+/// symlink whose name is no `.lean`/`.olean` file, such as a stale build-output link).
 pub(super) fn walk_lean_names(dir: &Path, f: &mut dyn FnMut(&Path, &[String])) -> bool {
     walk_lean_names_watched(dir, f, &mut None)
 }
 
-/// `walk_lean_names`, also recording every directory it reads into `dirs`.
+/// `walk_lean_names`, also recording into `dirs` every directory it reads and every dangling
+/// symlink it reads as empty (a watcher must see its target appear).
 pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
     fn go(d: &Path, names: &mut Vec<String>, seen: &mut HashSet<PathBuf>, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
         // Only a confirmed absence reads as "nothing here" (B02-02); any other canonicalization,
@@ -8693,8 +8695,20 @@ pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[Str
             let Ok(p) = p else { ok = false; continue };
             let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if n == ".git" || (n == "packages" && names.last().is_some_and(|l| l == ".lake")) { continue; }
-            // A listed entry that cannot be inspected (dangling symlink, race, permission) is unknown.
-            let Ok(meta) = fs::metadata(&p) else { ok = false; continue };
+            // A listed entry that cannot be inspected (race, permission, a dangling link named like a
+            // module file) is unknown. A dangling symlink with any other name holds nothing now: it
+            // is recorded so the memo watches for its target.
+            let meta = match fs::metadata(&p) {
+                Ok(meta) => meta,
+                Err(e) if not_found(&e)
+                    && !p.extension().is_some_and(|x| x == "lean" || x == "olean")
+                    && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) =>
+                {
+                    if let Some(dirs) = dirs { dirs.push(p); }
+                    continue;
+                }
+                Err(_) => { ok = false; continue }
+            };
             let is_dir = meta.is_dir();
             if is_dir { names.push(n); ok &= go(&p, names, seen, f, dirs); names.pop(); }
             else if p.extension().is_some_and(|e| e == "lean" || e == "olean") {
@@ -8730,15 +8744,16 @@ impl SourceImports {
     /// and every source it parsed to keep its stat signature (dev, inode, size, mtime, ctime: an
     /// added, removed, renamed or rewritten file changes one of them). A result whose inputs are
     /// newer than the stat trust window, or on a filesystem without subsecond timestamps, or that
-    /// could not read everything, is never memoized.
+    /// could not read everything, is never memoized. A dangling symlink the walk read as empty is
+    /// watched as absent: its target appearing is a miss.
     pub(super) fn of_packages<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
-        type Memo = HashMap<Vec<PathBuf>, (Vec<(PathBuf, crate::zygote::OleanFileStatSig)>, SourceImports)>;
+        type Memo = HashMap<Vec<PathBuf>, (Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>, SourceImports)>;
         static MEMO: std::sync::OnceLock<std::sync::Mutex<Memo>> = std::sync::OnceLock::new();
         let sig = |p: &Path| fs::metadata(p).ok().map(|m| crate::zygote::OleanFileStatSig::from_meta(&m));
         let roots: Vec<PathBuf> = roots.into_iter().map(Path::to_path_buf).collect();
         let memo = MEMO.get_or_init(Default::default);
         if let Some((watch, hit)) = memo.lock().ok().and_then(|m| m.get(&roots).cloned()) {
-            if watch.iter().all(|(p, s)| sig(p) == Some(*s)) { return hit; }
+            if watch.iter().all(|(p, s)| sig(p) == *s) { return hit; }
         }
         #[cfg(test)]
         SOURCE_IMPORT_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -8750,8 +8765,14 @@ impl SourceImports {
             out.read_all &= ok;
             watched.extend(dirs.into_iter().chain(files));
         }
-        let watch: Option<Vec<_>> = watched.into_iter().map(|p| sig(&p).map(|s| (p, s))).collect();
-        if let Some(watch) = watch.filter(|w| out.read_all && w.iter().all(|(_, s)| crate::module_builder::olean_stat_sig_trusted_at(s, started))) {
+        // A path without a signature is kept (as absent) only when it is a symlink the walk could
+        // have read as empty; any other input that vanished under the walk is never memoized.
+        let watch: Option<Vec<_>> = watched.into_iter().map(|p| match sig(&p) {
+            Some(s) => Some((p, Some(s))),
+            None => (!p.extension().is_some_and(|x| x == "lean" || x == "olean")
+                && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())).then_some((p, None)),
+        }).collect();
+        if let Some(watch) = watch.filter(|w| out.read_all && w.iter().all(|(_, s)| s.as_ref().is_none_or(|s| crate::module_builder::olean_stat_sig_trusted_at(s, started)))) {
             if let Ok(mut m) = memo.lock() { if m.len() >= 64 { m.clear(); } m.insert(roots, (watch, out.clone())); }
         }
         out
@@ -16053,6 +16074,38 @@ mod tests {
         age();
         assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["DocGen4/Output", "Fox"]);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A dangling symlink under a walked root (a stale build-output link) reads as empty, not as an
+    /// incomplete walk, unless its name is a module file's; and the memo watches it, so a target
+    /// that appears later is seen.
+    #[test]
+    fn source_imports_dangling_symlink_reads_as_empty_and_stays_watched() -> Result<()> {
+        let base = TempDirGuard(std::env::temp_dir().join(format!("tl-srcimp-dangle-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let (root, outside) = (base.0.join("root"), base.0.join("outside"));
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&outside)?;
+        fs::write(root.join("A.lean"), "import Foo\n")?;
+        std::os::unix::fs::symlink(outside.join("gone"), root.join("result"))?;
+        assert!(fs::symlink_metadata(root.join("result"))?.file_type().is_symlink() && !root.join("result").exists(), "control: a dangling link");
+        let rels = |si: &SourceImports| { let mut v: Vec<String> = si.rels.iter().filter(|r| *r != "Init").cloned().collect(); v.sort(); v };
+        // Aged, so the walk below is memoized.
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        let si = SourceImports::of_packages([root.as_path()]);
+        assert!(si.read_all, "a dangling non-module link must not make the walk incomplete");
+        assert_eq!(rels(&si), ["Foo"]);
+        assert!(!si.may_import_package(&base.0.join("nonexistent-dep"), None), "resolution stays precise");
+        // The link's target appears outside the root (the root's own directory does not change).
+        fs::create_dir_all(outside.join("gone"))?;
+        fs::write(outside.join("gone/T.lean"), "import Bar\n")?;
+        assert_eq!(rels(&SourceImports::of_packages([root.as_path()])), ["Bar", "Foo"], "the memo must see the target appear");
+        // A dangling link named like a module file stays unknown.
+        let modular = base.0.join("modular");
+        fs::create_dir_all(&modular)?;
+        fs::write(modular.join("A.lean"), "import Foo\n")?;
+        std::os::unix::fs::symlink(outside.join("missing.lean"), modular.join("B.lean"))?;
+        assert!(!SourceImports::of_packages([modular.as_path()]).read_all, "a dangling module file is unknown");
         Ok(())
     }
 
