@@ -5963,17 +5963,32 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         Ok(g) => g,
         Err(e) => {
             let more = dynamic_lake_constructs(&splitter::strip_string_literals(&raw), is_root_pkg, lean_path);
+            let listing = lexical_guard_errors(&raw, is_root_pkg, e);
+            let msg = format!(
+                "Unsupported Lean syntax in {}: {}{}: fail-closed static Lake config gate",
+                lean_path.display(),
+                listing,
+                more.iter().map(|m| format!(";\n  {m}")).collect::<String>()
+            );
+            // The wrap is SPLIT by refusal class. `buildType` is the FORBIDDEN_IDENTS
+            // member the model refuses by CLASS, not by readability (the TOML arm
+            // classes it Soundness), so a guard refusal naming it stays UNMARKED —
+            // fatal in the trusted stock-lake guard — instead of riding the
+            // can't-model fallback into real lake, which would honor the refused
+            // build type. The listing is the guard's own composed refusals (idents
+            // backticked by its forbidden-word arm; no guard error quotes a source
+            // span), so this test fires exactly when the guard refused on it, and a
+            // same-file unmodelable error beside it cannot launder the soundness
+            // refusal back into the fallback.
+            if listing.contains("`buildType`") {
+                anyhow::bail!("{msg}");
+            }
             // The opt-in can't-model marker's second site: Lean syntax the static lexer
             // cannot read is the model's limitation, not the config's fault — real lake
             // loads it. The marker CARRIES upstream's composed message (the per-error
             // listing plus the dynamic constructs), so the trusted guard's downcast
             // still classes the refusal while a human reads the same text.
-            return Err(anyhow::Error::new(UnmodeledLakeConfig(format!(
-                "Unsupported Lean syntax in {}: {}{}: fail-closed static Lake config gate",
-                lean_path.display(),
-                lexical_guard_errors(&raw, is_root_pkg, e),
-                more.iter().map(|m| format!(";\n  {m}")).collect::<String>()
-            ))));
+            return Err(anyhow::Error::new(UnmodeledLakeConfig(msg)));
         }
     };
     if guarded != splitter::strip_lean_comments(&raw) {

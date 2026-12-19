@@ -1983,6 +1983,29 @@ mod check_ownership {
             marker_in(&lean_err),
             "a lakefile.lean the model cannot represent must carry the typed marker: {lean_err:#}"
         );
+        // The SOUNDNESS flank of the lexical guard's wrap: `buildType` is refused by
+        // CLASS, not by readability (the TOML arm classes it Soundness), so a
+        // lakefile.lean carrying it must NOT ride the can't-model fallback — under the
+        // blanket wrap this exact shape fell through to the warn-and-run arm, which
+        // would have run real lake honoring the refused build type.
+        let bt_proj = tmp.join("btproj");
+        fs::create_dir_all(&bt_proj)?;
+        fs::write(bt_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            bt_proj.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app where\n  buildType := .debug\n",
+        )?;
+        let bt_err = crate::module_builder::resolve_project_config(&bt_proj.canonicalize()?)
+            .expect_err("a lakefile.lean `buildType` must refuse");
+        assert!(
+            !marker_in(&bt_err),
+            "a soundness refusal (`buildType`) must NOT carry the can't-model marker: {bt_err:#}"
+        );
+        assert!(
+            bt_err.to_string().contains("buildType")
+                && bt_err.to_string().contains("fail-closed static Lake config gate"),
+            "the refusal must name the field: {bt_err}"
+        );
         // The REFUSAL flank: a config the model read and REFUSED (a non-allowlisted
         // `moreLeanArgs` entry) must NOT carry the marker. The marker is OPT-IN at the
         // can't-model sites, so a refusal is fatal BY DEFAULT — under the earlier

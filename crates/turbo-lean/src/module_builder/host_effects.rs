@@ -1381,14 +1381,23 @@ impl Drop for ScopedTestBwrapOverride {
 
 pub(crate) fn is_test_bwrap_override_active() -> bool {
     #[cfg(test)]
-    if TEST_BWRAP_BIN_OVERRIDE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some()
     {
-        return true;
+        if TEST_BWRAP_BIN_OVERRIDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return true;
+        }
+        std::env::var_os("TURBO_LEAN_TEST_BWRAP_BIN").is_some()
     }
-    std::env::var_os("TURBO_LEAN_TEST_BWRAP_BIN").is_some()
+    // The env override is a TEST hook, read in test builds only — the same gate
+    // `probe_bwrap_sandbox` already puts on it. Reading it here in a release build let an
+    // inherited TURBO_LEAN_TEST_BWRAP_BIN silently turn the landlock layer off
+    // (`use_landlock` defaults to this predicate's negation) while bwrap stayed real, so
+    // the weakening was invisible.
+    #[cfg(not(test))]
+    false
 }
 
 pub(crate) fn probe_bwrap_sandbox(project: &Path) -> Option<PathBuf> {
