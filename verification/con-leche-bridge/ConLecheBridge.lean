@@ -8,6 +8,10 @@ open Lean Elab Command
 
 def bridgedTheorems : List Name :=
   [ ``ConLecheBridge.checkDecls_verified_model_exists
+  , ``ConLecheBridge.constant_named_assignment
+  , ``ConLecheBridge.stored_type_resolves
+  , ``ConLecheBridge.false_empty_of_stored
+  , ``ConLecheBridge.eq_equality_of_stored
   , ``ConLecheBridge.checkDecls_empty_stream_accepts_with_model
   , ``ConLecheBridge.checkDecls_jobs_accepts_streamEnv_with_model
   , ``ConLecheBridge.checkDecls_verified_no_Empty_constant
@@ -44,7 +48,7 @@ def bridgedTheorems : List Name :=
   , ``ConLecheBridge.checkDecls_extension_accepts_prefix_with_model
   ]
 
-def minAuditedTheorems : Nat := 31
+def minAuditedTheorems : Nat := 39
 
 theorem bridgedTheorems_nodup : bridgedTheorems.Nodup := by
   decide

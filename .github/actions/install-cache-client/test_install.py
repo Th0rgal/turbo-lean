@@ -22,9 +22,21 @@ class InstallClientTest(unittest.TestCase):
                         GITHUB_ACTION_PATH=str(HERE), REVISION="a" * 40,
                         RUNNER_OS="Linux", RUNNER_ARCH="X64", OUTPUT_DIR=str(self.root / "out"),
                         PATH=f"{self.bin}:{os.environ['PATH']}")
-        self.script("lean", 'if [ "$1" = "--print-prefix" ]; then echo "$HOME"; else echo "Lean (version 4.36.0, test)"; fi')
-        self.script("lake", 'test "$*" = "build LeanSys"')
-        self.script("elan", "exit 21")
+        pin = (HERE.parents[2] / "lean/lean-toolchain").read_text().strip()
+        self.version = pin.removeprefix("leanprover/lean4:v")
+        self.env.update(EXPECTED_PIN=pin, DIRECT_VERSION=self.version)
+        self.script("lean", """case "$1" in
+  --print-prefix) echo "$HOME" ;;
+  --version) echo "Lean (version $DIRECT_VERSION, test)" ;;
+  *) exit 22 ;;
+esac""")
+        self.script("lake", 'touch "$HOME/lake-called"; test "$*" = "build LeanSys"')
+        self.script("elan", """test "$ELAN_TOOLCHAIN" = "$EXPECTED_PIN"
+case "$*" in
+  "which lean") exit 1 ;;
+  "toolchain install $EXPECTED_PIN") exit 21 ;;
+  *) exit 23 ;;
+esac""")
         self.script("cargo", """test "$TURBO_LEAN_BIN" = "$HOME/bin/lean"
 mkdir -p "$CARGO_TARGET_DIR/release"
 printf '#!/bin/sh\\necho built\\n' > "$CARGO_TARGET_DIR/release/turbo-lean"
@@ -44,7 +56,28 @@ chmod 755 "$CARGO_TARGET_DIR/release/turbo-lean" """)
         self.script("gh", "exit 1")
         proc = self.install()
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.root / "lake-called").exists())
         self.assertEqual(subprocess.check_output([self.root / "out/turbo-lean"]).strip(), b"built")
+
+    def test_wrong_direct_version_requires_pinned_install(self):
+        self.script("gh", "exit 1")
+        for version in ("4.36.0", "4.37.1", "4.38.0-rc1", self.version + "0"):
+            if version == self.version:
+                continue
+            with self.subTest(version=version):
+                self.env["DIRECT_VERSION"] = version
+                proc = self.install()
+                self.assertEqual(proc.returncode, 21, proc.stderr)
+                self.assertFalse((self.root / "lake-called").exists())
+                self.assertEqual(list((self.root / "out").iterdir()), [])
+
+    def test_wrong_elan_compiler_fails_before_build(self):
+        self.script("gh", "exit 1")
+        self.script("elan", 'test "$*" = "which lean"; echo "$HOME/bin/lean"')
+        self.env["DIRECT_VERSION"] = self.version + "0"
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse((self.root / "lake-called").exists())
+        self.assertEqual(list((self.root / "out").iterdir()), [])
 
     def test_download_digest_is_enforced_before_execution(self):
         archive = self.root / "binary.zip"

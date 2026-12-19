@@ -211,7 +211,7 @@ fn milestone_m2_g1b_real_olean_header_theorems_and_trusted_boundary() {
         "def RealOleanHeaderSpec",
         "def parseRealOlean",
         "def checkRealOleanDecl",
-        "def realOleanHeaderSize : Nat := 96",
+        "def realOleanHeaderSize : Nat := 104",
     ] {
         assert!(src.contains(def), "ConLeche.lean must define `{def}`");
     }
@@ -253,8 +253,8 @@ fn milestone_m2_g1b_real_olean_header_theorems_and_trusted_boundary() {
     // Cross-check the pinned constants against the real toolchain `.olean` when available.
     let lean_version = literal_after(&src, "def realOleanLeanVersion");
     let githash = literal_after(&src, "def realOleanGithash");
-    assert_eq!(lean_version, "4.36.0");
-    assert_eq!(githash.len(), 40, "githash field is 40 bytes");
+    assert_eq!(lean_version, "4.37.1");
+    assert_eq!(githash, "6be762c4573d467cf3159beda61a8e74cc269a36");
     let toolchain = fs::read_to_string(root.join("lean/lean-toolchain")).unwrap();
     assert!(
         toolchain.trim().ends_with(&format!("v{lean_version}")),
@@ -268,18 +268,15 @@ fn milestone_m2_g1b_real_olean_header_theorems_and_trusted_boundary() {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-    let Some(prefix) = prefix else {
-        eprintln!("skipping real .olean cross-check: `lean --print-prefix` unavailable");
-        return;
-    };
+    let prefix = prefix.expect("Lean 4.37.1 required for real header cross-check");
     let prelude = prefix.join("lib/lean/Init/Prelude.olean");
     let bytes = fs::read(&prelude).unwrap_or_else(|e| panic!("read {}: {e}", prelude.display()));
     assert!(
-        bytes.len() >= 96,
-        "real .olean shorter than the 96-byte header"
+        bytes.len() >= 104,
+        "real .olean shorter than the 104-byte header"
     );
     assert_eq!(&bytes[0..5], b"olean");
-    assert!(matches!(bytes[5], 2 | 3), "version byte {}", bytes[5]);
+    assert_eq!(&bytes[5..7], &[4, 1]);
     let mut version_field = lean_version.as_bytes().to_vec();
     version_field.resize(33, 0);
     assert_eq!(
@@ -293,8 +290,10 @@ fn milestone_m2_g1b_real_olean_header_theorems_and_trusted_boundary() {
         "bytes 40..80 must be the pinned githash"
     );
     let le = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) as u128;
-    let (base, root_ptr, size) = (le(80), le(88), bytes.len() as u128);
-    assert!(base + 96 <= root_ptr, "root pointer inside header");
-    assert!(root_ptr + 8 <= base + size, "root pointer past region end");
+    let (base, root_ptr, size) = (le(80), le(96), bytes.len() as u128);
+    assert!(base + 104 <= root_ptr, "root pointer inside header");
+    let end = 96 + le(88);
+    assert!(end + 8 <= size, "data overlaps relocation trailer");
+    assert!(root_ptr + 8 <= base + end, "root pointer past region end");
     assert_eq!((root_ptr - base) % 8, 0, "root pointer misaligned");
 }

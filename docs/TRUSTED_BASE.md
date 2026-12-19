@@ -12,18 +12,21 @@
 ## 1. Upstream Lean 4 Kernel & Independent `con-leche` Auditor
 
 - **Primary trusted kernel (upstream)**: the toolchain is pinned by [`lean/lean-toolchain`](../lean/lean-toolchain)
-  (`leanprover/lean4:v4.36.0`). The kernel that finally accepts Lean proofs is the upstream Lean 4
-  `v4.36.0` kernel shipped by that toolchain.
+  (`leanprover/lean4:v4.37.1`). The kernel that finally accepts Lean proofs is the upstream Lean 4
+  `v4.37.1` kernel shipped by that toolchain.
 - **Pluggable kernel routing (proved in Lean, C-ABI linked)**: `turbo-lean` wraps kernel *selection*,
   not the kernel itself, in [`crates/turbo-lean/src/kernel.rs`](../crates/turbo-lean/src/kernel.rs)
   (`parse_selection`, `resolve_kernel_engine_in_workspace`), backed by the C-ABI gate
   `routeKernelEngine` in [`lean/TurboLean/PolicyGates.lean`](../lean/TurboLean/PolicyGates.lean).
 - **Independent `con-leche` second-kernel auditor (zero TCB expansion)**:
-  - Upstream `leanprover/con-leche` is pinned at commit `525bff7f8fc2eb65e0a5ea909cba43bdebb540a0`
+  - Upstream `leanprover/con-leche` is pinned at commit `4b413316a972b63468800e19d9180c1b6c64bcad`
     in both [`crates/turbo-lean/src/kernel.rs`](../crates/turbo-lean/src/kernel.rs) and
-    [`verification/con-leche-bridge/`](../verification/con-leche-bridge/) (`31` audited bridge
-    theorems verified in CI by [`scripts/check_con_leche_bridge_sync.py`](../scripts/check_con_leche_bridge_sync.py),
+    [`verification/con-leche-bridge/`](../verification/con-leche-bridge/) (the bridge requires 39
+    audited theorems and a successful build, plus [`scripts/check_con_leche_bridge_sync.py`](../scripts/check_con_leche_bridge_sync.py),
     with `0 sorryAx` and only standard axioms).
+  - Receipt pinning checks the toolchain and upstream revision before comparing digests.
+    The archived 4.36 receipt is historical evidence. Generate a fresh receipt from the
+    exact binary and validate it before requiring that binary for this compiler.
   - Under `--kernel auto`, `PolicyGates.routeKernelEngine` routes to `con-leche` only when
     `probe_con_leche_support_for_selection` succeeds (exact pinned toolchain match, checkout-boundary
     check, single-pass SHA-256 digest verification with optional
@@ -36,6 +39,25 @@
     provenance to `standard` without writing a `con-leche` cache key. Historical differential parity
     evidence across the `Proofs/**` corpus is archived in
     [`benchmarks/h3_con_leche_native_receipt.json`](../benchmarks/h3_con_leche_native_receipt.json).
+
+### Independent executable roots
+
+A ConLeche result covers each requested module together with its entire import
+closure. Independent executables may each define a top-level `main`. Their
+closures need not form a single importable environment. The planner uses source
+headers only to choose batches. It checks every requested root exactly once,
+including dependent roots. Shared imports can be checked more than once.
+All batches use one sealed snapshot and the same pinned checker. A conflict
+inside a root's imports fails verification. A rejected batch is never split
+or retried to obtain acceptance. In auto mode a decline defers the downgrade
+until all remaining batches have been checked, so a later rejection still fails.
+
+The `independent-main-closures-v1` policy separates ConLeche and both-engine
+shard digests and CI/PR receipt action keys from the previous single-environment
+policy. Preserve historical receipts as evidence. Verify against the expected
+action key when checking authorization for the current workload. A receipt's
+integrity check alone cannot establish that it covers a different action.
+Standard and Alien verification retain their existing key domains.
 
 ### Alien export cache
 
@@ -71,7 +93,7 @@ partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex
   [`lean/TurboLean/Proofs/KernelElabProofs.lean`](../lean/TurboLean/Proofs/KernelElabProofs.lean)
   via `Lean.collectAxioms` (`0 sorryAx`, `0` non-standard axioms).
 - **Trusted elaboration & runtime components**: the upstream Lean 4 elaborator (`Lean.Elab`),
-  `libleanrt` runtime, and `lake` driver shipped by `leanprover/lean4:v4.36.0` remain part of the
+  `libleanrt` runtime, and `lake` driver shipped by `leanprover/lean4:v4.37.1` remain part of the
   trusted toolchain when producing `.olean` files; `turbo-lean` pins toolchain binary resolution and
   validates Lake compiler flags against a strict static allowlist.
 
@@ -122,7 +144,7 @@ partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex
 
 ## 6. Assumptions Register (Relied On, Not Proved In-Repo)
 
-1. **Upstream toolchain & host OS TCB**: the Lean 4 `v4.36.0` kernel, `libleanrt`, host C/Rust
+1. **Upstream toolchain & host OS TCB**: the Lean 4 `v4.37.1` kernel, `libleanrt`, host C/Rust
    compilers (`cc`/`rustc`), `bwrap`, `git >= 2.46`, and Linux kernel isolation primitives behave
    according to their specifications.
 2. **Host-effect trust declarations (`[host_effects] trust`)**: modules explicitly listed by a
@@ -136,10 +158,11 @@ partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex
 4. The `Contract V4 M2`/`M3` theorems are stated over the in-repo `"OLEN"` v1 model —
    [`lean/TurboLean/ConLeche.lean`](../lean/TurboLean/ConLeche.lean) says so in-file (module
    docstring: "binary `"OLEN"` v1 … shard model format, NOT raw Lean 4 `.olean`"). Leaf `G1b` adds a
-   real-`.olean` layer in the same file (section "Real Lean 4 v4.36.0 `.olean` Header & Root-Bounds
-   Validator"): `parseRealOleanHeader` checks the 96-byte v4.36.0 header (magic `"olean"`, version
-   `2`/`3`, NUL-padded `"4.36.0"`, githash `611c117b…`, little-endian `base_addr` and root pointer)
-   and that the root lands 8-aligned inside the object region; `parseRealOleanHeader_iff`,
+   real-`.olean` layer in the same file (section "Real Lean 4 v4.37.1 `.olean` Header & Root-Bounds
+   Validator"): `parseRealOleanHeader` checks the 104-byte v4.37.1 header (magic `"olean"`, version
+   `4`, GMP flag `1`, NUL-padded `"4.37.1"`, githash `6be762c4…`, little-endian `base_addr`, data length and root pointer)
+   and that the root lands 8-aligned inside the data section. The model requires room for the trailer counts without decoding relocation entries.
+   `parseRealOleanHeader_iff`,
    `olen_shard_not_real_olean`, `real_olean_bridge_sound` and `real_olean_checkDecl_sound` are
    kernel-checked with `0 sorryAx` and only `propext`, `Quot.sound`, `Classical.choice`.
    **Trusted, not proved:** the compacted object region is decoded into declarations by Lean's C
@@ -147,7 +170,7 @@ partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex
    reader's output as the `decoded` argument of `parseRealOlean`; the theorems say those
    declarations are CIC-valid in the `ConLeche` model once the header passes, not that the reader
    decodes the region faithfully, nor that the `ConLeche` model is Lean's kernel. The header layout
-   was checked against all 2,591 `.olean` files of the v4.36.0 toolchain, not proved from Lean's C
+   was checked against all 2,657 `.olean` files of the v4.37.1 toolchain, not proved from Lean's C
    sources. The kernel-backed witness of leaf `A2` (`audit-spec --kernel`) reads real `.olean` files
    through Lean's own kernel replay, but it trusts Lake's trace and `.hash` sidecars to bind the
    `.olean` to its source: an attacker who rewrites the `.olean`, its sidecar and its trace

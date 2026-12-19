@@ -3003,6 +3003,17 @@ end SmokeA
         assert!(!sig_inst_100.has_opaque_ext);
         assert!(!sig_inst_100.instance_entries.is_empty());
 
+        // A private proof cannot change an exported instance or its import summary.
+        fs::write(
+            proj.join("Smoke/A.lean"),
+            format!("{inst_v1}private theorem extra : 2 = 2 := rfl\n"),
+        )?;
+        lake_build_modules(&canon_proj, &["Smoke.A".to_string()], None)?;
+        let sig_inst_private = crate::zygote::read_module_public_signature_with_zygote(
+            &store.root, &cfg, "Smoke.A", &replay_lp, &[], false,
+        )?;
+        assert_eq!(sig_inst_100, sig_inst_private);
+
         fs::write(proj.join("Smoke/A.lean"), inst_v2)?;
         lake_build_modules(&canon_proj, &["Smoke.A".to_string()], None)?;
         let sig_inst_200 = crate::zygote::read_module_public_signature_with_zygote(
@@ -3013,6 +3024,8 @@ end SmokeA
             &[],
             false,
         )?;
+        assert!(!sig_inst_200.has_opaque_ext);
+        assert_ne!(sig_inst_100.instance_entries, sig_inst_200.instance_entries);
         assert_ne!(
             sig_inst_100.public_sig_digest, sig_inst_200.public_sig_digest,
             "instance priority change in Meta.instanceExtension must alter olean public_sig_digest"

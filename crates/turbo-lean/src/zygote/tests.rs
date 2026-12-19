@@ -492,6 +492,11 @@ use super::*;
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        // The shard plan assumes 1024 MiB per worker, but the replay width
+        // otherwise assumes 4096 MiB. Under a small CI budget that takes the
+        // serial path without ever asking for the two occupied permits.
+        let _replay_jobs = EnvVarGuard::unset("TURBO_LEAN_REPLAY_JOBS");
+        let _worker_rss = EnvVarGuard::set("TURBO_LEAN_REPLAY_WORKER_RSS_MB", "1024");
         let _total_guard = EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "2048");
         let _timeout_guard = EnvVarGuard::set("TURBO_LEAN_TIMEOUT_MS", "20000");
         let (dir, store, mut env, lean_bin) = open_test_zygote_env("permit_shortage").unwrap();
@@ -499,8 +504,11 @@ use super::*;
         env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.into(), policy_tag);
         // Both of the plan's two slots (2048 MiB total / 1024 MiB workers) are held by
         // "another fan-out" for the whole eval.
+        assert_eq!(parallel_replay_plan(2, 0).unwrap(), (2, 2));
+        assert_eq!(replay_worker_budget_with_jobs(replay_jobs_env(), false).parallelism, 2);
         let far = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let _held = REPLAY_PERMITS.acquire(2, 2, far).unwrap();
+        assert_eq!(_held.len(), 2);
         let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem ps_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem ps_b : True := True.intro\n";
         let rep = eval_with_zygote_pool(
             &store,
@@ -523,6 +531,12 @@ use super::*;
                 .iter()
                 .any(|m| m.contains("fell back to the serial arm")),
             "the shortage reason must survive into the reply: {rep:?}"
+        );
+        assert!(
+            rep.messages.iter().any(|m| m.contains(
+                "2 replay workers stay live until the request deadline"
+            )),
+            "expected the permit wait itself to expire, not a rejected RAM plan: {rep:?}"
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3398,6 +3412,14 @@ use super::*;
         assert_eq!(key.len(), 16);
     }
 
+    // Explicit opt-in for dedicated CI workers with an external memory guard.
+    // These limits are private to the full-import fixtures and the replay test.
+    // Production and unrelated tests keep their inherited planner configuration.
+    fn guarded_fixture_budget(limit: &str) -> Option<EnvVarGuard> {
+        (std::env::var("TURBO_LEAN_TEST_GUARDED_FIXTURES").as_deref() == Ok("1"))
+            .then(|| EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", limit))
+    }
+
     fn open_test_zygote_env(
         tag: &str,
     ) -> Option<(
@@ -3989,9 +4011,9 @@ use super::*;
         ) {
             return;
         }
-        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("multi_imp") else {
-            return;
-        };
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("multi_imp").expect("Lean v4.36.0 toolchain required");
         let toolchain = "leanprover/lean4:v4.36.0";
 
         let rep1 = eval_with_zygote_pool_opts(
@@ -4057,9 +4079,12 @@ use super::*;
 
     #[test]
     fn test_zygote_eval_mode_preserves_info_messages_and_sorry_strings() {
-        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("eval_info") else {
-            return;
-        };
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("eval_info").expect("Lean v4.36.0 toolchain required");
         let toolchain = "leanprover/lean4:v4.36.0";
 
         let harness = "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  logInfo \"RSGB_RESULT {\\\"name\\\":\\\"foo\\\",\\\"note\\\":\\\"sorry\\\"}\"\n#eval (40 + 2)\n";
@@ -5219,10 +5244,12 @@ use super::*;
 
     #[test]
     fn test_zygote_delta_prefix_chaining_and_used_constants_distillation() {
-        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("delta_distill")
-        else {
-            return;
-        };
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("delta_distill").expect("Lean v4.36.0 toolchain required");
         let toolchain = "leanprover/lean4:v4.36.0";
 
         let prefix1 = "namespace DeltaChainTest\ndef shiftByFour (n : Nat) : Nat := n + 4\n";
@@ -7037,9 +7064,12 @@ for raw in sys.stdin:
         assert!(!mark_runtime_panic(&mut benign, false) && benign.ok);
         assert!(mark_runtime_panic(&mut benign, true) && !benign.ok);
 
-        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("panic_guard") else {
-            return;
-        };
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("4608");
+        let (tmp_dir, store, env_vars, lean_bin) =
+            open_test_zygote_env("panic_guard").expect("Lean v4.36.0 toolchain required");
         let lp = tmp_dir.to_string_lossy().to_string();
         let tc = "leanprover/lean4:v4.36.0";
         let idle_workers = || -> usize {
@@ -7122,6 +7152,7 @@ for raw in sys.stdin:
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         TEST_NO_DAEMON.with(|c| c.set(true));
+        let _budget = guarded_fixture_budget("4608");
         let (tmp_dir, store, env_vars, lean_bin) =
             open_test_zygote_env("eval_cache_upgrade").expect("Lean v4.36.0 toolchain required");
         let tc = "leanprover/lean4:v4.36.0";
@@ -7246,6 +7277,7 @@ for raw in sys.stdin:
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         TEST_NO_DAEMON.with(|c| c.set(true));
+        let _budget = guarded_fixture_budget("4608");
         let (tmp_dir, store, env_vars, lean_bin) =
             open_test_zygote_env("eval_cache_replay_upgrade")
                 .expect("Lean v4.36.0 toolchain required");
@@ -10686,8 +10718,28 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             assert!(!p.to_string_lossy().contains('\''), "{p:?}");
         }
         fs::rename(&worker, &real).unwrap();
+        // A test may opt into a bounded barrier by creating the log's .parallel
+        // directory. All three live child processes must arrive before any real
+        // worker runs, so a fast rejection cannot cancel an unstarted slice.
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = --spy-probe ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{log}'\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}' ]; then kill -KILL $$; fi\nexec '{real}' \"$@\"\n",
+            r#"#!/bin/sh
+if [ "$1" = --spy-probe ]; then exit 0; fi
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = --kernel-replay-closure ] && [ -e '{marker}' ]; then kill -KILL $$; fi
+barrier='{log}.parallel'
+if [ -d "$barrier" ]; then
+    [ "$1" = --kernel-replay-module ] || exit 70
+    case "$2" in Rc.Base|Rc.Good|Rc.Bad) ;; *) exit 70 ;; esac
+    : > "$barrier/$2" || exit 70
+    tries=0
+    while [ ! -f "$barrier/Rc.Base" ] || [ ! -f "$barrier/Rc.Good" ] || [ ! -f "$barrier/Rc.Bad" ]; do
+        tries=$((tries+1))
+        [ "$tries" -le 15 ] || exit 71
+        sleep 1
+    done
+fi
+exec '{real}' "$@"
+"#,
             log = log.display(),
             marker = kill_closure_marker.display(),
             real = real.display()
@@ -10988,6 +11040,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _budget = guarded_fixture_budget("7680");
         let tmp_dir = std::env::temp_dir().join(format!(
             "turbo_lean_replay_closure_argv_{}_{}",
             std::process::id(),
@@ -11019,11 +11072,8 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             "import Lean\nimport Rc.Base\nset_option debug.skipKernelTC true\n",
         );
         fs::write(proj.join("Rc/Bad.lean"), bad).unwrap();
-        let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else {
-            eprintln!("skipped: no usable Lean toolchain for the fixture project");
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return;
-        };
+        let cfg = crate::module_builder::resolve_project_config(&proj)
+            .expect("Lean v4.36.0 required for retry-ladder fixture");
         let olean_dir = proj.join(".lake/build/lib/lean/Rc");
         fs::create_dir_all(&olean_dir).unwrap();
         compile_fixture_olean(
@@ -11141,6 +11191,11 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         //    or parallel: when one slice fails, the slices that replayed keep their rows (so an
         //    interrupted first replay resumes from them) and the failed module gets none.
         fs::remove_file(&kill_marker).unwrap();
+        // 4608 MiB admits three workers but full imports need more address space. The default
+        // estimate of 4096 MiB per worker otherwise serializes even jobs=3.
+        // Leave the operator's total memory and admission limits intact.
+        let _estimate = EnvVarGuard::set("TURBO_LEAN_REPLAY_WORKER_RSS_MB", "1536");
+        let barrier = tmp_dir.join("worker-argv.log.parallel");
         let keys = ["TURBO_LEAN_REPLAY_CLOSURE_BATCH_SIZE", "TURBO_LEAN_REPLAY_JOBS"];
         let _restore_env: Vec<_> = keys.iter().map(|k| EnvVarGuard::capture(k)).collect();
         std::env::set_var(keys[0], "1");
@@ -11160,11 +11215,33 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             ("3", &["Rc.Base", "Rc.Good", "Rc.Bad"], &["Base.olean", "Good.olean"]),
         ] {
             std::env::set_var(keys[1], jobs);
+            let budget = replay_worker_budget_with_jobs(replay_jobs_env(), false);
+            assert_eq!(
+                budget.parallelism, jobs.parse::<usize>().unwrap(),
+                "replay admission needs at least 4608 MiB for jobs={jobs}"
+            );
+            if jobs == "3" {
+                fs::create_dir(&barrier).unwrap();
+            }
             store.conn.execute("DELETE FROM kernel_replayed_oleans_auth", []).unwrap();
             let modules: Vec<String> = modules.iter().map(|m| m.to_string()).collect();
             let err = kernel_replay_modules_with_zygote(&store, &cfg, &modules, &lean_path_env)
                 .expect_err("an ill-typed member must fail the replay closed");
             assert!(format!("{err:#}").contains("`Rc.Bad`"), "{err:#}");
+            assert!(format!("{err:#}").contains("(kernel) declaration type mismatch"), "{err:#}");
+            let mut observed = take_argv();
+            let mut expected: Vec<_> = modules.iter()
+                .map(|m| format!("--kernel-replay-module {m}"))
+                .collect();
+            if jobs == "3" {
+                for module in &modules {
+                    assert!(barrier.join(module).is_file(), "{module} never arrived");
+                }
+                observed.sort();
+                expected.sort();
+            }
+            assert_eq!(observed, expected, "jobs={jobs}: unexpected replay children");
+            eprintln!("jobs={jobs}: admitted={} children={observed:?}", budget.parallelism);
             for olean in kept {
                 assert!(replayed(olean), "jobs={jobs}: replayed slice {olean} lost its row");
             }
@@ -11592,6 +11669,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         ) {
             return;
         }
+        let _budget = guarded_fixture_budget("4608");
         let (dir, store, env, lean) = open_test_zygote_env("warm_master").expect("Lean toolchain");
         let eval = |src: &str| {
             let reply = eval_with_zygote_pool(&store, "leanprover/lean4:v4.36.0",
@@ -12874,7 +12952,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             "no unguarded .spilled reference may appear outside #emit_zygote_toolchain_shims"
         );
         // Verify real compilation of the embedded ZygoteWorker modules on every installed
-        // stack toolchain (v4.36.0, plus pre-v4.36 toolchains v4.35.0 / v4.31.0 when present).
+        // stack toolchain, including the production and rollback compilers.
         let current_lean = PathBuf::from(
             crate::lake_build::resolve_lean_bin(Path::new(".")).expect("active lean binary"),
         );
@@ -12884,7 +12962,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             .and_then(|p| p.parent())
             .and_then(|p| p.parent())
         {
-            for ver in ["v4.35.0", "v4.31.0"] {
+            for ver in ["v4.37.1", "v4.36.0", "v4.35.0", "v4.31.0"] {
                 let candidate = toolchains_dir
                     .join(format!("leanprover--lean4---{ver}"))
                     .join("bin/lean");

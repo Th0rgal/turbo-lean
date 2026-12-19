@@ -15,7 +15,7 @@ universe w
 /-! ## Restricted `.olean` closure read (`--constant=`) -/
 
 /-- The `some cs` counterpart of `readOleans_closure_thm_in_prepared_filled_stream`. Upstream
-`Olean.readOleans_thm` covers only `constants = none`. When the read starts from the named
+`Olean.readOleansAt_thm` covers only `constants = none`. When the read starts from the named
 constants `cs`, a `.thm` constant of a module of the import closure whose name is in `cs` still
 appears, with its statement, in the prepared and filled stream. -/
 theorem readOleans_restricted_closure_thm_in_prepared_filled_stream
@@ -24,7 +24,7 @@ theorem readOleans_restricted_closure_thm_in_prepared_filled_stream
     {c : Olean.CEntryF Name Expr} {v : Expr} {all : List Name}
     {pre : PreludeIx} {used : Declaration → Array Name} {F : Expr → Expr}
     {hs hs' : HS}
-    (hrd : (Olean.readOleans sp roots (some cs) jobs : ModelIO _) fs hs (.ok (.ok rd)) hs')
+    (hrd : (Olean.readOleansAt sp roots (some cs) jobs : ModelIO _) fs hs (.ok (.ok rd)) hs')
     (hcl : Olean.InClosure sp fs roots m)
     (hv : Olean.ViewOf sp fs m d)
     (hc : c ∈ d.constants) (hk : c.kind = .thm v all) (hcs : c.name ∈ cs) :
@@ -32,9 +32,9 @@ theorem readOleans_restricted_closure_thm_in_prepared_filled_stream
       Declaration.thmDecl ⟨c.name, c.levelParams, c.type⟩ v' ∈
         (prepareD pre rd.decls used).decls.map (Cached.fillDecl F) := by
   obtain ⟨order, ls, mg, rs, -, h1, h2, hco, hcr, hstand, hm, hb, hr, hds, -, -⟩ :=
-    Olean.readOleans_ok hrd
+    Olean.readOleansAt_ok rfl hrd
   have hrs : rs = cs := by
-    simp only [Olean.rootConstants] at hr
+    simp only [Bool.false_eq_true, ↓reduceIte, Olean.rootConstants] at hr
     split at hr
     · cases hr
     · cases hr
@@ -148,23 +148,23 @@ theorem checkDecls_extension_accepts_prefix_with_model (V : Type w) [SetTheory V
     {pins : List NatOpPinSet} {maxNatSize : Nat} {ds extra : Array Declaration} {env' : Env}
     (hacc : Cached.checkDecls .verified pins maxNatSize (ds ++ extra) = .ok env') :
     ∃ env, Cached.checkDecls .verified pins maxNatSize ds = .ok env ∧
-      env' = Cached.streamEnv extra.toList env ∧
+      env' = ConLeche.streamEnv extra.toList env ∧
       env'.consts = (Cached.recsConsts extra.toList).reverse ++ env.consts ∧
       Nonempty (Model V env) := by
   obtain ⟨n, fe, run, rfl⟩ := Cached.checkDecls_run .verified hacc
   have hfold := Cached.DeclsRun.foldlM .verified run
-  rw [Array.toList_append, List.foldlM_append] at hfold
-  cases hfst : ds.toList.foldlM (Cached.declStep .verified pins maxNatSize)
+  simp only [Cached.sideRecords, Cached.solutionOf, Option.map_none, Array.toList_append, List.foldlM_append] at hfold
+  cases hfst : ds.toList.foldlM (Cached.declStep .verified pins maxNatSize none)
       (0, mkFEnv Env.empty) with
   | error e => simp only [hfst, Bind.bind, Except.bind] at hfold <;> exact nomatch hfold
   | ok p₁ =>
     obtain ⟨n₁, fe₁⟩ := p₁
     simp only [hfst, Bind.bind, Except.bind] at hfold
-    have hpre := Cached.checkDecls_of_run .verified
+    have hpre := Cached.checkDecls_of_run .verified (justify := none) (ds := ds)
       (Cached.DeclsRun.of_foldlM .verified ds.toList _ hfst)
     have henv := Cached.declsRun_env .verified
       (Cached.DeclsRun.of_foldlM .verified extra.toList _ hfold)
     exact ⟨fe₁.env, hpre, henv, henv ▸ Cached.streamEnv_consts _ _,
-      ConLeche.model_exists V pins maxNatSize ds _ hpre⟩
+      bridgeModelOfAccept V hpre⟩
 
 end ConLecheBridge

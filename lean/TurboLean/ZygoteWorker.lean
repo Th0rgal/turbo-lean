@@ -3515,11 +3515,35 @@ def dumpPublicSignatureJson (modStr : String) : IO String := do
       nsExtOpt := some pExt
     else if pNameStr == "_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsExt" then
       axExtOpt := some pExt
+  -- Lean 4.37 preprocesses global [instance] and [simp] entries for import.
+  -- The summary extension is type-erased and is not exposed by a typed accessor.
+  -- Require the registered builtin, its corresponding typed globals and exactly
+  -- one summary. Bind the entire exported artifact below rather than casting
+  -- untrusted extension payloads or assuming the acceleration data is redundant.
+  let registered ← persistentEnvExtensionsRef.get
+  let instSummary := `Lean.Meta.instanceExtension.moduleSummary
+  let simpSummary := `Lean.Meta.simpExtension.moduleSummary
+  let mut seenInstSummary := false
+  let mut seenSimpSummary := false
   let mut privExtCounts : Array String := #[]
   for (extName, arr) in md.entries do
     if arr.size > 0 then
       let extStr := canonicalName extName
-      if !isWhitelistedPublicSigExtName extStr then
+      if extName == instSummary || extName == simpSummary then
+        let isInst := extName == instSummary
+        let seen := if isInst then seenInstSummary else seenSimpSummary
+        let hasGlobal := if isInst then
+            (Meta.instanceExtension.ext.getModuleEntries env idx).any fun
+              | .global _ => true
+              | _ => false
+          else
+            (Meta.simpExtension.ext.getModuleEntries env idx).any fun
+              | .global _ => true
+              | _ => false
+        if seen || arr.size != 1 || !hasGlobal || !(registered.any (·.name == extName)) then
+          hasOpaqueExt := true
+        if isInst then seenInstSummary := true else seenSimpSummary := true
+      else if !isWhitelistedPublicSigExtName extStr then
         hasOpaqueExt := true
       if extStr == "_private.Lean.Structure.0.Lean.structureExt"
         || extStr == "_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt"
@@ -3810,6 +3834,9 @@ def dumpPublicSignatureJson (modStr : String) : IO String := do
     let allAxStr := String.intercalate "," (allAxioms.qsort (· < ·)).toList
     sigPieces := sigPieces.push s!"c:{cname}|{kind}|{stmtHash}|{bodyHash}|red={red}|inl={inl}|ext=[{extDataStr}]|exp={expNameStr}|impl={implBy}|spec={specFlags}|flags={protFlag},{noConfFlag},{auxRecFlag},{sparseCasesFlag},{recCoreFlag},{noncompFlag},{matchPatFlag},{elabElimFlag},{defeqFlag},{bwdDefeqFlag},{compBlFlag}|orig={origKindStr}|proj={projStr}|struct={structStr}|depr={deprStr}|lcnfty={lcnfTypeInfoStr}|alias=[{aliasStr}]|axioms=[{allAxStr}]"
     declJsons := declJsons.push s!"\{\"name\":\"{jsonEscape cname}\",\"kind\":\"{jsonEscape kind}\",\"type_hash\":\"{jsonEscape stmtHash}\",\"body_hash\":\"{jsonEscape bodyHash}\",\"reducibility\":\"{jsonEscape red}\",\"inline\":\"{jsonEscape inl}\"}"
+  if seenInstSummary || seenSimpSummary then
+    let exportedHash := TurboLean.Blake3.blake3Bytes (← IO.FS.readBinFile oleanPath)
+    sigPieces := sigPieces.push s!"builtin-summary-v1:instance={seenInstSummary}:simp={seenSimpSummary}:olean={exportedHash}"
   let pubDigest := TurboLean.Blake3.blake3Bytes (String.intercalate "\n" sigPieces.toList).toUTF8
   return s!"\{\"ok\":true,\"module\":\"{jsonEscape (canonicalName nm)}\",\"is_module\":{isMod},\"has_opaque_ext\":{hasOpaqueExt},\"public_sig_digest\":\"{pubDigest}\",\"exported_imports\":[{jsonStrList expImports.toList}],\"simp_entries\":[{jsonStrList simpEntries.toList}],\"csimp_entries\":[{jsonStrList csimpEntries.toList}],\"instance_entries\":[{jsonStrList instEntries.toList}],\"decls\":[{String.intercalate "," declJsons.toList}]}"
 

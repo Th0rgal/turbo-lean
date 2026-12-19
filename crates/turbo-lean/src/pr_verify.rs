@@ -5149,27 +5149,19 @@ pub fn run_ci_verify_command(
                 crate::kernel::verify_and_run_alien_olean(prov, Some(&canon_dir), &search_paths, &root_mods, None, &ctx_label)?;
                 return Ok(false);
             }
-            match crate::kernel::verify_and_run_con_leche_olean(
-                prov,
-                &search_paths,
-                &root_mods,
-                &[],
-                None,
-                None,
-                &ctx_label,
+            let sources = ci_dag.nodes.values()
+                .filter(|n| n.is_root_pkg)
+                .map(|n| (n.module_name.clone(), n.src_path.clone()))
+                .collect();
+            if let Some(downgraded) = verify_con_leche_roots(
+                &cfg, prov, &root_mods, &sources, &lp, None, "`.olean` module closure",
             )? {
-                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(false),
-                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
-                    downgraded,
-                    ..
-                } => {
-                    // Fail-closed auto fallback: NEVER record a con-leche key; downgrade provenance
-                    // and switch to the standard action key (standard Lean kernel already ran above).
-                    *prov = downgraded;
-                    *cur_action_key = std_action_key.to_string();
-                    Ok(true)
-                }
+                // A decline under Auto invalidates the ConLeche key for the whole action.
+                *prov = downgraded;
+                *cur_action_key = std_action_key.to_string();
+                return Ok(true);
             }
+            Ok(false)
         };
 
     let has_external_dep_build = crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir);
@@ -9574,8 +9566,8 @@ fn source_declares_top_level_main(src: &str) -> bool {
     false
 }
 
-fn partition_statement_dump_batches(
-    modules: &BTreeMap<String, String>,
+fn partition_statement_dump_batches<V>(
+    modules: &BTreeMap<String, V>,
     source_paths: &BTreeMap<String, PathBuf>,
 ) -> Vec<Vec<String>> {
     let mut direct_main = std::collections::HashSet::<String>::new();
@@ -9649,6 +9641,87 @@ fn partition_statement_dump_batches(
         batches.push(vec![m]);
     }
     batches
+}
+
+/// Validate the whole plan before running a checker. A declined batch under
+/// Auto cannot hide a later rejection or turn a partial result into authority.
+fn verify_root_partition<T>(
+    roots: &[String],
+    batches: &[Vec<String>],
+    mut verify: impl FnMut(&[String]) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let mut remaining: BTreeSet<&str> = roots.iter().map(String::as_str).collect();
+    anyhow::ensure!(
+        !roots.is_empty() && remaining.len() == roots.len(),
+        "Empty or duplicate ConLeche root set"
+    );
+    for batch in batches {
+        anyhow::ensure!(!batch.is_empty(), "Empty ConLeche root batch");
+        for name in batch {
+            anyhow::ensure!(
+                remaining.remove(name.as_str()),
+                "Unexpected or repeated ConLeche root {name}"
+            );
+        }
+    }
+    anyhow::ensure!(remaining.is_empty(), "Missing ConLeche roots: {remaining:?}");
+    let mut downgrade = None;
+    for batch in batches {
+        let outcome = verify(batch)?;
+        if downgrade.is_none() {
+            downgrade = outcome;
+        }
+    }
+    Ok(downgrade)
+}
+
+/// Separate independent executables, never the imports within a root. Source
+/// analysis only chooses the grouping. Each run checks complete .olean closures
+/// against identical search paths, binary digest and original kernel policy.
+/// Never retry a rejected batch by splitting it.
+fn verify_con_leche_roots(
+    cfg: &crate::module_builder::ProjectConfig,
+    prov: &crate::kernel::KernelProvenance,
+    roots: &[String],
+    sources: &BTreeMap<String, PathBuf>,
+    live_path: &str,
+    bound: Option<&crate::zygote::ClosureSnapshot>,
+    context: &str,
+) -> Result<Option<crate::kernel::KernelProvenance>> {
+    let modules = roots.iter().cloned().map(|m| (m, ())).collect();
+    let batches = partition_statement_dump_batches(&modules, sources);
+    // Keep an existing head snapshot. CI's live search path needs one sealed
+    // snapshot of the entire root set before the first of several invocations.
+    let owned = if bound.is_none() && batches.len() > 1 {
+        Some(crate::zygote::materialize_bound_audit_closure(cfg, roots, live_path)?)
+    } else {
+        None
+    };
+    let snapshot = bound.or(owned.as_ref());
+    let path = if let Some(snap) = snapshot {
+        crate::zygote::ensure_bound_audit_closure(snap, "con_leche_partition")?.0
+    } else {
+        live_path.to_owned()
+    };
+    let paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let result = verify_root_partition(roots, &batches, |batch| {
+        if let Some(snap) = snapshot {
+            crate::zygote::ensure_bound_audit_closure(snap, "con_leche_before_batch")?;
+        }
+        let label = format!("{context} {batch:?}");
+        match crate::kernel::verify_and_run_con_leche_olean(
+            prov, &paths, batch, &[], None, None, &label,
+        )? {
+            crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(None),
+            crate::kernel::ConLecheExecutionOutcome::FallbackToStandard { downgraded, .. } => {
+                Ok(Some(downgraded))
+            }
+        }
+    })?;
+    if let Some(snap) = snapshot {
+        crate::zygote::ensure_live_closure_matches_snapshot(snap, "con_leche_after_batches")?;
+    }
+    Ok(result)
 }
 
 fn built_kernel_statement_report_bound(
@@ -10269,27 +10342,17 @@ fn certify_head_statement_modules_and_replay(
                 crate::kernel::verify_and_run_alien_olean(kernel_prov, Some(head_project), &search_paths, &all_mods, None, &ctx_label)?;
                 return Ok(());
             }
-            match crate::kernel::verify_and_run_con_leche_olean(
-                kernel_prov,
-                &search_paths,
-                &all_mods,
-                &[],
-                None,
-                None,
-                &ctx_label,
+            let sources = statement_modules.iter()
+                .map(|(name, (source, _))| (name.clone(), source.clone()))
+                .collect();
+            if let Some(downgraded) = verify_con_leche_roots(
+                cfg, kernel_prov, &all_mods, &sources, &search_path_str, snap_opt.as_ref(),
+                "head statement `.olean` closure",
             )? {
-                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(()),
-                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
-                    downgraded, ..
-                } => {
-                    // Under `auto`, standard Lean kernel audit/replay already verified the bound
-                    // closure snapshot before this helper ran; mutate caller provenance to
-                    // `Standard` (`shard_cache_digest() == None`) so downstream shard keys,
-                    // CAS publishing, and receipts never claim `con-leche` on a declined closure.
-                    *kernel_prov = downgraded;
-                    Ok(())
-                }
+                // Preserve the standard-only receipt and cache domain on Auto decline.
+                *kernel_prov = downgraded;
             }
+            Ok(())
         };
 
     if is_untrusted {
@@ -26337,6 +26400,47 @@ end ParityNs
         crate::zygote::purge_snapshot_dir(&dir);
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    #[test]
+    fn con_leche_partition_requires_an_exact_nonempty_cover_before_execution() {
+        let names = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let roots = names(&["A", "B"]);
+        for bad in [
+            vec![],
+            vec![names(&["A"])],
+            vec![names(&["A", "B"]), vec![]],
+            vec![names(&["A"]), names(&["B", "A"])],
+            vec![names(&["A", "C"])],
+        ] {
+            assert!(verify_root_partition::<()>(&roots, &bad, |_| panic!("invalid plan ran")).is_err());
+        }
+        for bad_roots in [vec![], names(&["A", "A"])] {
+            assert!(verify_root_partition::<()>(&bad_roots, &[], |_| panic!("invalid roots ran")).is_err());
+        }
+    }
+
+    #[test]
+    fn con_leche_partition_rejects_late_failure_even_after_auto_decline() -> Result<()> {
+        let roots = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
+        let batches: Vec<_> = roots.iter().map(|name| vec![name.clone()]).collect();
+        let mut calls = vec![];
+        let error = verify_root_partition(&roots, &batches, |batch| {
+            calls.push(batch[0].clone());
+            match batch[0].as_str() {
+                "A" => Ok(Some("declined")),
+                "B" => Ok(None),
+                _ => anyhow::bail!("conflict inside a root closure"),
+            }
+        }).unwrap_err();
+        assert!(error.to_string().contains("conflict inside a root closure"));
+        assert_eq!(calls, roots);
+        let fallback = verify_root_partition(&roots, &batches, |batch| {
+            Ok((batch[0] == "B").then_some("declined"))
+        })?;
+        assert_eq!(fallback, Some("declined"));
+        assert_eq!(verify_root_partition::<()>(&roots, &batches, |_| Ok(None))?, None);
+        Ok(())
     }
 
     #[test]
