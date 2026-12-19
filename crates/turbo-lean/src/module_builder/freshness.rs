@@ -1253,12 +1253,16 @@ pub(crate) fn normalize_lean_path_components(anchored: &Path) -> (PathBuf, bool)
 /// it; the result is the entry as it joins. THE lake-entry rule runs HERE, on the
 /// anchored text, so every caller inherits it — the string anchor below, the caller
 /// merge, the remote resolve, the module-compile builder and the zygote paths alike — and
-/// none can join what it rejects. The raw entries arrive split on `:`, so a separator in
-/// the anchored text was introduced by the anchoring itself (a `:`-carrying base, or `..`
-/// resolved through a symlink whose target carries one), and a later `join(":")` would
-/// silently fragment it into bogus lookups; the hint rides only that case and names the
-/// raw entry. Resolve-time symlink rewrites past this point are the resolving sites' own
-/// recheck (`canonicalized_checked_lean_path_entry`).
+/// none can join what it rejects. A `:` in the anchored text that the raw entry does not
+/// carry was introduced by the anchoring itself (a `:`-carrying base, or `..` resolved
+/// through a symlink whose target carries one), and a later `join(":")` would silently
+/// fragment it into bogus lookups; the hint rides only that case and names the raw entry.
+/// A raw entry that carries its own `:` (a caller passing an unsplit value) gets the
+/// rule's plain wording. The rule reads the SPELLED anchored text, so a site that joins
+/// only the resolved form still refuses a spelled `:` whose symlink target is clean: the
+/// one rule for every caller, the stricter reading on purpose. Resolve-time symlink
+/// rewrites past this point are the resolving sites' own recheck
+/// (`canonicalized_checked_lean_path_entry`).
 pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Path>) -> Result<PathBuf> {
     anyhow::ensure!(p.to_str().is_some_and(|s| !s.contains('\0')), "non-UTF8 LEAN_PATH is unsupported");
     let raw_entry = p.clone();
@@ -1277,7 +1281,8 @@ pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Pat
     }
     let s = path_to_utf8_lean_path_entry(&norm)?;
     if let Some(err) = lake_env_entry_error(&s, "LEAN_PATH") {
-        let hint = if matches!(err, LakeEnvEntryError::Separator(_)) {
+        let introduced = raw_entry.to_str().is_some_and(|raw| !raw.contains(':'));
+        let hint = if matches!(err, LakeEnvEntryError::Separator(_)) && introduced {
             format!(
                 "; the anchored or resolved form of `{}` contains a separator — use a base path and symlink targets without `:`",
                 raw_entry.display()

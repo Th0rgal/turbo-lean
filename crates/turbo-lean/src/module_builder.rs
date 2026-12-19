@@ -16005,6 +16005,56 @@ root = "Main"
         );
     }
 
+    /// The separator hint rides only a `:` the anchoring introduced: an entry handed over
+    /// with its own `:` gets the rule's plain wording, since nothing about a base or a
+    /// symlink caused it.
+    #[test]
+    fn anchor_hint_names_only_a_separator_the_anchoring_introduced() {
+        let hint = "the anchored or resolved form of";
+        let raw = format!(
+            "{:#}",
+            anchor_lean_path_entry_with_base(PathBuf::from("/abs:x"), None)
+                .expect_err("an entry carrying its own `:` was accepted")
+        );
+        assert!(
+            raw.contains(&LakeEnvEntryError::Separator(':').describe("/abs:x", "LEAN_PATH"))
+                && !raw.contains(hint),
+            "{raw}"
+        );
+        let minted = format!(
+            "{:#}",
+            anchor_lean_path_entry_with_base(PathBuf::from("rel"), Some(Path::new("/base:colon")))
+                .expect_err("a `:` the base minted was accepted")
+        );
+        assert!(minted.contains(hint), "{minted}");
+    }
+
+    /// The rule reads the SPELLED anchored entry, so a `:`-spelled caller dir is refused
+    /// even when its symlink resolves to a clean target: the one rule every anchor caller
+    /// inherits, the zygote sites that join only the resolved form included.
+    #[cfg(unix)]
+    #[test]
+    fn anchor_refuses_a_spelled_separator_whose_symlink_target_is_clean() {
+        let root = make_temp_test_dir("anchor_spelled_sep");
+        let clean = root.join("clean");
+        fs::create_dir_all(clean.join("deps")).unwrap();
+        let spelled = root.join("a:b");
+        std::os::unix::fs::symlink(&clean, &spelled).unwrap();
+        let msg = format!(
+            "{:#}",
+            anchor_lean_path_entry_with_base(PathBuf::from("deps"), Some(&spelled))
+                .expect_err("a `:`-spelled base was accepted because its target is clean")
+        );
+        let spelled_entry = spelled.join("deps").display().to_string();
+        assert!(
+            msg.contains(&LakeEnvEntryError::Separator(':').describe(&spelled_entry, "LEAN_PATH")),
+            "{msg}"
+        );
+        // Control: the clean target itself anchors.
+        assert!(anchor_lean_path_entry_with_base(PathBuf::from("deps"), Some(&clean)).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     struct ScopedSchedulerTrace {
         _active: (),
     }

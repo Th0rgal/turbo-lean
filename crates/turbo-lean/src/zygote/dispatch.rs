@@ -418,9 +418,11 @@ pub(crate) fn try_resolve_zygote_context(
                 dir,
                 caller_cwd_opt.as_deref(),
             )?;
-            // The anchor checked the SPELLED entry; canonicalize follows symlinks, so
-            // the resolved text joins `path_parts.join(":")` below and must pass the
-            // entry rule itself — the shared helper owns that resolve+check pair.
+            // The anchor holds the SPELLED entry to the entry rule, so a `:` the caller
+            // cwd spells is refused even when its symlink target is clean: the serving
+            // anchor's rule, the stricter reading kept on purpose. Canonicalize follows
+            // symlinks, so the resolved text joins `path_parts.join(":")` below and must
+            // pass the rule as well; the shared helper owns that resolve+check pair.
             let norm = crate::module_builder::canonicalized_checked_lean_path_entry(anchored)?;
             if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref()) && !path_parts.contains(&norm) {
                 path_parts.push(norm);
@@ -3993,8 +3995,10 @@ fn cow_pool_effective_lean_path(
                 }
             } else {
                 let anchored = crate::module_builder::anchor_lean_path_entry(p)?;
-                // Resolve-then-recheck through the shared helper: the symlink target's
-                // text joins the final LEAN_PATH, not the spelled entry the anchor saw.
+                // The anchor holds the spelled entry to the entry rule (a spelled `:` is
+                // refused even when its symlink target is clean, as everywhere), and the
+                // resolve-then-recheck through the shared helper covers the symlink
+                // target's text, which is what joins the final LEAN_PATH.
                 let norm = crate::module_builder::canonicalized_checked_lean_path_entry(anchored)?;
                 if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
                     && !parts.iter().any(|x| x == &norm)
