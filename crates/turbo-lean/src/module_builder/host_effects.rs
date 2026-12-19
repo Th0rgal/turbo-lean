@@ -654,15 +654,66 @@ thread_local! {
 
 fn host_effect_audits_disabled() -> bool { HOST_EFFECT_AUDITS_DISABLED.with(|c| c.get()) }
 
+/// Turns Mechanisms A and B off on this thread until dropped, then restores the state it found, so a
+/// panic inside the probe cannot leave a pooled thread with them off (the shape of
+/// `ScopedTestBwrapOverride`).
+struct HostEffectAuditsOff(bool);
+
+impl HostEffectAuditsOff {
+    fn new() -> Self { Self(HOST_EFFECT_AUDITS_DISABLED.with(|c| c.replace(true))) }
+}
+
+impl Drop for HostEffectAuditsOff {
+    fn drop(&mut self) { HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(self.0)); }
+}
+
 /// Whether reusing this clean pinned module's Lake `.olean` relies on Mechanism A or B (it is eligible,
 /// but would not be without them). Such an `.olean` is reused locally only, never flattened into a
 /// trusted publication (review B04-p2a item 6).
 pub(crate) fn reuse_relies_on_host_effect_audits(cfg: &ProjectConfig, pkg_root: &Path, module_name: &str, src_path: &Path, src_raw: &str) -> bool {
     if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) { return false; }
-    HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(true));
-    let without = source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw);
-    HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(false));
-    without
+    let _off = HostEffectAuditsOff::new();
+    source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw)
+}
+
+/// The audits-off probe restores the thread's previous state instead of resetting it.
+#[cfg(test)]
+#[test]
+fn host_effect_audits_probe_restores_the_thread_state() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("tl-audits-off-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+    fs::create_dir_all(&dir)?;
+    let res = (|| -> Result<()> {
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"M\"\n")?;
+        fs::write(dir.join("M.lean"), "def m := 1\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let src = dir.join("M.lean");
+        let raw = fs::read_to_string(&src)?;
+        assert!(!source_ineligible_for_stamp_reuse(&cfg, &dir, "M", &src, &raw), "control: an eligible module runs the probe");
+        HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(true));
+        let _ = reuse_relies_on_host_effect_audits(&cfg, &dir, "M", &src, &raw);
+        let kept = HOST_EFFECT_AUDITS_DISABLED.with(|c| c.replace(false));
+        assert!(kept, "the probe must restore a caller's audits-off state, not reset it");
+        assert!(!reuse_relies_on_host_effect_audits(&cfg, &dir, "M", &src, &raw));
+        assert!(!host_effect_audits_disabled(), "the probe leaves the audits on when it found them on");
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+/// A probe that unwinds while the audits are off still turns them back on for the thread.
+#[cfg(test)]
+#[test]
+fn host_effect_audits_off_restores_on_unwind() {
+    assert!(!host_effect_audits_disabled());
+    let unwound = std::panic::catch_unwind(|| {
+        let _off = HostEffectAuditsOff::new();
+        assert!(host_effect_audits_disabled());
+        panic!("a probe that unwinds");
+    });
+    assert!(unwound.is_err());
+    assert!(!host_effect_audits_disabled(), "an unwinding probe must leave the audits on");
 }
 
 pub(crate) fn source_ineligible_for_stamp_reuse(
