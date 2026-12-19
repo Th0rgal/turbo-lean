@@ -1148,7 +1148,9 @@ pub(crate) fn warn_dropped_ld_entry_once(dir: &Path, reason: &str, builder: &str
 /// deliberately and silently: a trailing `:` in an exported value is routine, and an empty
 /// entry means the cwd to the loader — the relative hazard again. The value splits on ALL
 /// of `var`'s separators: kept whole, `/opt/lib;rel` would read as one absolute
-/// `LD_LIBRARY_PATH` entry here while the loader still searches `rel` from the cwd.
+/// `LD_LIBRARY_PATH` entry here while the loader still searches `rel` from the cwd. The
+/// split runs on the raw bytes, before any UTF-8 read, so a non-UTF-8 piece is dropped
+/// alone: its valid neighbors are kept, and the warning names only that piece.
 pub(crate) fn split_inherited_utf8_env_entries(
     value: &std::ffi::OsStr,
     var: &str,
@@ -1187,30 +1189,33 @@ pub(crate) fn classify_inherited_env_entries(
         [_, rest @ ..] => rest,
         [] => &[],
     };
+    // The byte split below compares single bytes, which is exact only for ASCII separators
+    // (every one `path_list_separators` names).
+    debug_assert!(extra.iter().all(char::is_ascii), "list separators must be ASCII");
     let (mut parts, mut dropped) = (Vec::new(), Vec::new());
     for p in std::env::split_paths(value) {
-        match p.to_str() {
-            Some(s) => {
-                for piece in s.split(|c: char| extra.contains(&c)) {
-                    match lake_env_entry_error(piece, var) {
-                        None => parts.push(piece.to_owned()),
-                        Some(LakeEnvEntryError::Empty) => {}
-                        Some(LakeEnvEntryError::Relative) => {
-                            dropped.push(("relative", piece.as_bytes().to_vec()));
-                        }
-                        // Unreachable from real env input (an env value cannot carry a NUL
-                        // byte, and every separator was just split on), kept total so a new
-                        // rule clause cannot slip through here silently.
-                        Some(LakeEnvEntryError::Nul) => {
-                            dropped.push(("NUL-carrying", piece.as_bytes().to_vec()));
-                        }
-                        Some(LakeEnvEntryError::Separator(_)) => {
-                            dropped.push(("separator-carrying", piece.as_bytes().to_vec()));
-                        }
-                    }
+        // Split the RAW bytes on the extra separators FIRST, then read each piece as UTF-8
+        // on its own, so a non-UTF-8 piece drops alone and is the only thing named:
+        // `/opt/good;/bad<0xff>` keeps `/opt/good`. An ASCII byte never occurs inside a
+        // multi-byte UTF-8 sequence, so this cuts exactly where a string split would.
+        let bytes = p.as_os_str().as_encoded_bytes();
+        for piece in bytes.split(|b| extra.iter().any(|c| u32::from(*c) == u32::from(*b))) {
+            let Ok(piece_str) = std::str::from_utf8(piece) else {
+                dropped.push(("non-UTF8", piece.to_vec()));
+                continue;
+            };
+            match lake_env_entry_error(piece_str, var) {
+                None => parts.push(piece_str.to_owned()),
+                Some(LakeEnvEntryError::Empty) => {}
+                Some(LakeEnvEntryError::Relative) => dropped.push(("relative", piece.to_vec())),
+                // Unreachable from real env input (an env value cannot carry a NUL byte,
+                // and every separator was just split on), kept total so a new rule clause
+                // cannot slip through here silently.
+                Some(LakeEnvEntryError::Nul) => dropped.push(("NUL-carrying", piece.to_vec())),
+                Some(LakeEnvEntryError::Separator(_)) => {
+                    dropped.push(("separator-carrying", piece.to_vec()));
                 }
             }
-            None => dropped.push(("non-UTF8", p.as_os_str().as_encoded_bytes().to_vec())),
         }
     }
     (parts, dropped)

@@ -15938,6 +15938,41 @@ root = "Main"
         );
     }
 
+    /// A non-UTF-8 piece inside one `:` chunk drops ALONE: the splitter cuts the raw bytes
+    /// on the loader's `;` before reading UTF-8, so `/opt/good` beside `/bad<0xff>` is kept
+    /// on `LD_LIBRARY_PATH`. On `LEAN_PATH` `;` is a literal, so the first chunk is one
+    /// non-UTF-8 entry and drops whole, and the second is one absolute entry.
+    #[cfg(unix)]
+    #[test]
+    fn split_inherited_env_keeps_valid_neighbors_of_a_non_utf8_piece() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = b"/opt/good;/bad\xff:/x;rel;/y";
+        let parts =
+            split_inherited_utf8_env_entries(std::ffi::OsStr::from_bytes(value), "LD_LIBRARY_PATH");
+        assert_eq!(parts, ["/opt/good", "/x", "/y"], "a non-UTF-8 piece took its neighbors");
+        let lean_parts =
+            split_inherited_utf8_env_entries(std::ffi::OsStr::from_bytes(value), "LEAN_PATH");
+        assert_eq!(lean_parts, ["/x;rel;/y"], "LEAN_PATH kept set mismatch");
+    }
+
+    /// The warning names only the dropped piece, never the joined chunk: the dropped list
+    /// the warning loop prints carries `/bad<0xff>` and `rel` exactly, and nothing of the
+    /// kept neighbors.
+    #[cfg(unix)]
+    #[test]
+    fn split_inherited_env_names_only_the_dropped_piece() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = b"/opt/good;/bad\xff:/x;rel";
+        let (kept, dropped) =
+            classify_inherited_env_entries(std::ffi::OsStr::from_bytes(value), "LD_LIBRARY_PATH");
+        assert_eq!(kept, ["/opt/good", "/x"]);
+        assert_eq!(
+            dropped,
+            [("non-UTF8", b"/bad\xff".to_vec()), ("relative", b"rel".to_vec())],
+            "the dropped pieces must be named one by one"
+        );
+    }
+
     struct ScopedSchedulerTrace {
         _active: (),
     }
