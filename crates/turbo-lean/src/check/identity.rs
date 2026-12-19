@@ -518,14 +518,17 @@ fn identity_reader_lean_path(parts: impl IntoIterator<Item = String>) -> String 
 }
 
 /// The untrusted identity reader's LEAN_PATH: the frozen scratch dir, the checked extras,
-/// then the static project search path.
+/// then the static project search path. The scratch dir is an entry like any other, so it
+/// takes the shared hard arm (`checked_lean_path_entry`): a `:` in it (one the temp root
+/// carries) is refused with the dir named instead of splitting the joined value.
 fn untrusted_reader_lean_path(
     scratch: &Path,
     extras: &[CheckedExtraDir],
     base_lp: String,
 ) -> Result<String> {
     Ok(identity_reader_lean_path(
-        std::iter::once(scratch.display().to_string())
+        crate::module_builder::checked_lean_path_entry(scratch)?
+            .into_iter()
             .chain(extras.iter().map(|(_, s)| s.clone()))
             .chain(std::iter::once(base_lp)),
     ))
@@ -534,25 +537,36 @@ fn untrusted_reader_lean_path(
 /// The trusted identity reader's `(LEAN_PATH, LD_LIBRARY_PATH)`, from the toolchain prefix
 /// `lean --print-prefix` printed: the search path is the frozen scratch dir, the checked
 /// extras, the served value and the toolchain's `lib/lean`; the library path is the
-/// toolchain's `lib/lean` and `lib`.
+/// toolchain's `lib/lean` and `lib`. Every dir this function joins takes the rule its
+/// variable's builders share. The scratch and `lib/lean` dirs take the hard LEAN_PATH arm
+/// (`checked_lean_path_entry`): a `:`-carrying prefix fails with the dir named instead of
+/// splitting the search path into a relative piece that would resolve against the
+/// reader's cwd. The two library dirs take the best-effort arm (`checked_ld_dir_entry`),
+/// which drops a dir the loader would split (a `;` in it) with its warning. A non-UTF-8
+/// prefix is refused outright: a lossy read would name no dir at all.
 fn trusted_reader_search_paths(
     scratch: &Path,
     extras: &[CheckedExtraDir],
     served_lean_path: Option<&str>,
     prefix_stdout: &[u8],
 ) -> Result<(String, String)> {
-    let prefix = PathBuf::from(String::from_utf8_lossy(prefix_stdout).trim());
+    let prefix = std::str::from_utf8(prefix_stdout)
+        .context("`lean --print-prefix` printed a non-UTF-8 toolchain prefix")?
+        .trim();
+    let prefix = Path::new(prefix);
+    let tc_lib_lean = prefix.join("lib/lean");
     let lean_path = identity_reader_lean_path(
-        std::iter::once(scratch.display().to_string())
+        crate::module_builder::checked_lean_path_entry(scratch)?
+            .into_iter()
             .chain(extras.iter().map(|(_, s)| s.clone()))
             .chain(served_lean_path.map(str::to_owned))
-            .chain(std::iter::once(prefix.join("lib/lean").display().to_string())),
+            .chain(crate::module_builder::checked_lean_path_entry(&tc_lib_lean)?),
     );
-    let ld_library_path = format!(
-        "{}:{}",
-        prefix.join("lib/lean").display(),
-        prefix.join("lib").display()
-    );
+    let ld_library_path = [tc_lib_lean.clone(), prefix.join("lib")]
+        .iter()
+        .filter_map(|d| crate::module_builder::checked_ld_dir_entry(d, "the identity reader"))
+        .collect::<Vec<_>>()
+        .join(":");
     Ok((lean_path, ld_library_path))
 }
 
@@ -1722,6 +1736,67 @@ end Consumer
             "/s:/x:/tc"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Both readers hold the scratch dir and the toolchain dirs they join to the entry rule
+    /// every other entry passes: a `:`-carrying or non-UTF-8 prefix and a `:`-carrying
+    /// scratch dir are refused with the dir named, and a library dir the loader would
+    /// split is dropped from the library path.
+    #[test]
+    fn readers_check_the_scratch_and_toolchain_dirs_they_join() {
+        let sep = |entry: &str| {
+            crate::module_builder::LakeEnvEntryError::Separator(':').describe(entry, "LEAN_PATH")
+        };
+        let scratch = Path::new("/s/scratch");
+        // Control: clean dirs join in order, with the served value in place.
+        let (lp, ld) = trusted_reader_search_paths(scratch, &[], Some("/a:/b"), b"/opt/tc\n")
+            .expect("a clean prefix joins");
+        assert_eq!(lp, "/s/scratch:/a:/b:/opt/tc/lib/lean");
+        assert_eq!(ld, "/opt/tc/lib/lean:/opt/tc/lib");
+        assert_eq!(
+            untrusted_reader_lean_path(scratch, &[], "/p".to_string()).expect("a clean scratch joins"),
+            "/s/scratch:/p"
+        );
+        let bad_lib = "/opt/tc:4.36/lib/lean";
+        let msg = format!(
+            "{:#}",
+            trusted_reader_search_paths(scratch, &[], None, b"/opt/tc:4.36\n")
+                .expect_err("a `:`-carrying toolchain prefix was joined into LEAN_PATH")
+        );
+        assert!(
+            msg.contains(&format!("`{bad_lib}` cannot be a LEAN_PATH entry")) && msg.contains(&sep(bad_lib)),
+            "{msg}"
+        );
+        let msg = format!(
+            "{:#}",
+            trusted_reader_search_paths(scratch, &[], None, b"/opt/t\xffc\n")
+                .expect_err("a non-UTF-8 toolchain prefix was read")
+        );
+        assert!(msg.contains("non-UTF-8 toolchain prefix"), "{msg}");
+        let bad_scratch = Path::new("/t:x/scratch");
+        for msg in [
+            format!(
+                "{:#}",
+                trusted_reader_search_paths(bad_scratch, &[], None, b"/opt/tc\n")
+                    .expect_err("the trusted reader joined a `:`-carrying scratch dir")
+            ),
+            format!(
+                "{:#}",
+                untrusted_reader_lean_path(bad_scratch, &[], String::new())
+                    .expect_err("the untrusted reader joined a `:`-carrying scratch dir")
+            ),
+        ] {
+            assert!(
+                msg.contains("`/t:x/scratch` cannot be a LEAN_PATH entry") && msg.contains(&sep("/t:x/scratch")),
+                "{msg}"
+            );
+        }
+        // A `;` is a literal on LEAN_PATH but a loader separator, so both library dirs
+        // drop and the reader sets no library path at all.
+        let (lp, ld) = trusted_reader_search_paths(scratch, &[], None, b"/opt/t;c\n")
+            .expect("a `;` prefix still joins LEAN_PATH");
+        assert_eq!(lp, "/s/scratch:/opt/t;c/lib/lean");
+        assert!(ld.is_empty(), "{ld}");
     }
 
     /// The reader join carries no empty element, whether a part is empty or a part itself
