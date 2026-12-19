@@ -159,6 +159,12 @@ fn prepare_stateless_remote_file(
         toolchain.clone()
     };
     let local_lean_path = resolve_remote_lean_path(&canon_dir, None);
+    // The sentinel is the resolver's in-band failure answer, never a search path (the
+    // store-backed sibling's hit test): declining keeps it out of the import hashes, the
+    // replay lookups and every request built here, and the file goes to the full check.
+    if local_lean_path == crate::module_builder::INVALID_LEAN_PATH_SENTINEL {
+        return Ok(None);
+    }
     let dep_hashes = compute_imported_olean_interface_hashes(
         &active_src,
         &canon_dir,
@@ -625,4 +631,62 @@ fn try_stateless_remote_single_decl_check(
         dur_ms,
     )?;
     Ok(true)
+}
+
+#[cfg(all(test, unix))]
+mod sentinel_tests {
+    use super::*;
+
+    /// A remote search path that resolves to the NUL sentinel never reaches the stateless
+    /// remote init, so no request either stateless arm builds carries it. The plant is a
+    /// non-UTF-8 caller `LEAN_PATH` on a `prelude` fixture (import-free, so the freshness
+    /// gate passes under it); control: the clean fixture is prepared with a real path.
+    #[test]
+    fn sentinel_remote_lean_path_never_reaches_the_stateless_init() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("remote-sentinel-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(dir.join("App.lean"), "prelude\ndef appValue : Nat := 1\n")?;
+        let dir = dir.canonicalize()?;
+        let file = dir.join("App.lean");
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+            return Ok(());
+        }
+        let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+        let init = prepare_stateless_remote_file(&file, &dir, None)?
+            .expect("control: the clean fixture must reach the stateless remote init");
+        assert_ne!(
+            init.5, sentinel,
+            "control: a clean env must resolve a real remote search path"
+        );
+        std::env::set_var(
+            "LEAN_PATH",
+            std::ffi::OsStr::from_bytes(b"/turbo-sentinel-\xff-entry"),
+        );
+        assert_eq!(
+            resolve_remote_lean_path(&dir, None),
+            sentinel,
+            "fixture: a non-UTF-8 caller LEAN_PATH must make the remote resolver answer the sentinel"
+        );
+        if let Some(planted) = prepare_stateless_remote_file(&file, &dir, None)? {
+            panic!(
+                "the sentinel must never reach the stateless remote init (its search path {:?})",
+                planted.5
+            );
+        }
+        Ok(())
+    }
 }

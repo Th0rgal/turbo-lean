@@ -1763,6 +1763,42 @@ mod check_ownership {
         Ok(())
     }
 
+    /// An explicit lean path carrying the NUL sentinel mints the invalid-caller degrade, in
+    /// the search key and in the hash list a split reads `deps_degraded` from. Control: a
+    /// NUL-free relative non-dir entry still drops without degrading.
+    #[test]
+    fn explicit_sentinel_lean_path_mints_the_invalid_caller_degrade() {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let sentinel = crate::module_builder::INVALID_LEAN_PATH_SENTINEL;
+        let ctl_entry = format!("turbo-sentinel-ctl-{}", crate::pack::next_tmp_id());
+        let (_, ctl_key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(&ctl_entry));
+        assert!(
+            degraded_search_reason(&ctl_key).is_none(),
+            "control: a relative entry the filter drops must not degrade the key: {ctl_key}"
+        );
+        let (dirs, key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(sentinel));
+        assert_eq!(
+            degraded_search_reason(&key),
+            Some(DEGRADE_REASON_INVALID_CALLER_LEAN_PATH),
+            "the sentinel as an explicit lean path must mint the invalid-caller degrade: {key:?}"
+        );
+        assert!(dirs.is_empty(), "a degraded resolve serves no dirs: {dirs:?}");
+        let hashes = compute_imported_olean_interface_hashes(
+            "import App\n",
+            Path::new("/nonexistent-sentinel-project"),
+            Some(sentinel),
+        );
+        assert_eq!(
+            hashes_degrade_reason(&hashes),
+            Some(DEGRADE_REASON_INVALID_CALLER_LEAN_PATH),
+            "the hash list under an explicit sentinel must carry the invalid-caller reason: {hashes:?}"
+        );
+    }
+
     /// The degrade reason parse's contract: detection is the marker alone (an invented
     /// reason detects as the explicit unknown), the known tags round-trip off both the bare
     /// key and the belt-entry shape, and an unmarked string is the only None.
