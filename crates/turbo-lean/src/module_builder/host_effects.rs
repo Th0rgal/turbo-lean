@@ -518,8 +518,8 @@ fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
 /// verbatim), and a raw string's content as written. Literal boundaries are the splitter lexer's
 /// ([`crate::splitter::skip_lean_lexeme`]), so a quote inside a char literal (`'"'`, `'\"'`), a
 /// `«…»` name or a raw string never opens or closes a literal here. `None` (fail closed) on an escape
-/// it cannot decode, an unterminated literal, or a literal whose decoded end is not the lexer's (an
-/// interpolation holding a nested literal).
+/// it cannot decode, an unterminated literal, a literal whose decoded end is not the lexer's (an
+/// interpolation holding a nested literal), or a literal kind it does not know.
 pub(crate) fn decoded_lean_string_literals(code: &str) -> Option<Vec<String>> {
     let bytes = code.as_bytes();
     let mut out = Vec::new();
@@ -545,7 +545,8 @@ pub(crate) fn decoded_lean_string_literals(code: &str) -> Option<Vec<String>> {
                 })?;
                 out.push(code[open..close].to_string());
             }
-            _ => {} // a char literal
+            b'\'' => {} // a char literal holds no string content
+            _ => return None, // a literal kind this decoder does not know
         }
     }
     Some(out)
@@ -608,8 +609,8 @@ fn decoded_lean_string_literals_follow_the_splitter_lexer() {
         decoded_lean_string_literals("def r := r#\"x\"y\"#\ndef s := \"e\\nf\"\n"),
         Some(vec!["x\"y".to_string(), "e\nf".to_string()])
     );
-    // Controls the old scan also read right: a plain quote char literal, a prime after a name, an
-    // interpolation without a nested literal (braces kept).
+    // A plain quote char literal, a prime after a name and an interpolation with no nested literal
+    // (braces kept) decode as written.
     assert_eq!(decoded_lean_string_literals("def q : Char := '\"'\ndef s := \"a\\tb\"\n"), one("a\tb"));
     assert_eq!(decoded_lean_string_literals("def x' := \"p\\nq\"\n"), one("p\nq"));
     assert_eq!(decoded_lean_string_literals("def s := s!\"n={n}\\n\"\n"), one("n={n}\n"));
