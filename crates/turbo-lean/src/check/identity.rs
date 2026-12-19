@@ -503,16 +503,18 @@ fn resolve_identity_probe_context(
     Ok((lean_args, env, extras))
 }
 
-/// The identity reader's LEAN_PATH: the NON-EMPTY `parts`, joined in order. An empty
-/// element would make a module lookup through it a relative path against the reader's
-/// cwd (the project dir), so none is ever joined — the checked extras carry none, and an
-/// empty served value contributes none.
+/// The identity reader's LEAN_PATH: every part split on `:` and joined in order, with its
+/// empty elements dropped. An empty element would make a module lookup through it a
+/// relative path against the reader's cwd (the project dir), so the joined value carries
+/// none whatever a part spells: an empty part, or a served value such as `/x:` or
+/// `/a::/b`. Splitting is exact here: the entries were checked to carry no `:`, and a
+/// served value is itself a `:`-joined list.
 fn identity_reader_lean_path(parts: impl IntoIterator<Item = String>) -> String {
-    parts
-        .into_iter()
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(":")
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        out.extend(part.split(':').filter(|e| !e.is_empty()).map(str::to_owned));
+    }
+    out.join(":")
 }
 
 /// Build the local zygote on the local miss path while preserving the caller's command start `t0`
@@ -1689,6 +1691,24 @@ end Consumer
             "/s:/x:/tc"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The reader join carries no empty element, whether a part is empty or a part itself
+    /// spells one (a served value ending in `:` or holding `::`).
+    #[test]
+    fn reader_join_drops_empty_elements_inside_every_part() {
+        assert_eq!(
+            identity_reader_lean_path([
+                "/s".to_string(),
+                "/x:".to_string(),
+                String::new(),
+                "/a::/b".to_string(),
+                ":/c".to_string(),
+                "/tc".to_string(),
+            ]),
+            "/s:/x:/a:/b:/c:/tc"
+        );
+        assert_eq!(identity_reader_lean_path([String::new(), ":".to_string()]), "");
     }
 
     /// The checked extras pair each granted dir with its entry, in order, with empty dirs
