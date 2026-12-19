@@ -281,6 +281,9 @@ class KernelGateAudit(unittest.TestCase):
         gen_src = (
             "import Lean\n"
             "open Lean\n"
+            # The multi-part writer initializes the constant trie used by Lean 4.37 import checks.
+            "def saveFixture (path : System.FilePath) (name : Name) (data : ModuleData) : IO Unit :=\n"
+            "  saveModuleDataParts name #[(path, data)]\n"
             "def main (args : List String) : IO Unit := do\n"
             "  initSearchPath (← findSysroot)\n"
             "  let outDir := System.FilePath.mk args[0]!\n"
@@ -297,14 +300,14 @@ class KernelGateAudit(unittest.TestCase):
             "    constNames := #[`chk_ok], constants := #[sorryDup],\n"
             "    extraConstNames := #[], entries := #[]\n"
             "  }\n"
-            "  saveModuleData (outDir / \"FxDupSorry.olean\") `FxDupSorry mSorry\n"
+            "  saveFixture (outDir / \"FxDupSorry.olean\") `FxDupSorry mSorry\n"
             "  let badDup : ConstantInfo := .thmInfo { tv with value := mkConst ``Nat.zero }\n"
             "  let mBad : ModuleData := {\n"
             "    isModule := false, imports := imp,\n"
             "    constNames := #[`chk_ok], constants := #[badDup],\n"
             "    extraConstNames := #[], entries := #[]\n"
             "  }\n"
-            "  saveModuleData (outDir / \"FxDupIllTyped.olean\") `FxDupIllTyped mBad\n"
+            "  saveFixture (outDir / \"FxDupIllTyped.olean\") `FxDupIllTyped mBad\n"
             "  let some origDef := base.find? `chk | throw (IO.userError \"missing chk\")\n"
             "  let .defnInfo dv := origDef | throw (IO.userError \"not defn\")\n"
             "  let badDef : ConstantInfo := .defnInfo { dv with value := mkConst ``Bool.false }\n"
@@ -313,7 +316,7 @@ class KernelGateAudit(unittest.TestCase):
             "    constNames := #[`chk], constants := #[badDef],\n"
             "    extraConstNames := #[], entries := #[]\n"
             "  }\n"
-            "  saveModuleData (outDir / \"FxDupDivergentDef.olean\") `FxDupDivergentDef mDef\n"
+            "  saveFixture (outDir / \"FxDupDivergentDef.olean\") `FxDupDivergentDef mDef\n"
             "  let impPartial : Array Import := #[{ module := `FxPartialOk, importAll := false, isExported := true, isMeta := false }]\n"
             "  let tyNatNat := mkForall `n .default (mkConst ``Nat) (mkConst ``Nat)\n"
             "  let idVal := mkLambda `n .default (mkConst ``Nat) (mkBVar 0)\n"
@@ -336,7 +339,7 @@ class KernelGateAudit(unittest.TestCase):
             "    constants := #[fakeMutCi, safeLoopCi, twinCi],\n"
             "    extraConstNames := #[], entries := #[]\n"
             "  }\n"
-            "  saveModuleData (outDir / \"FxPartialPeerHijack.olean\") `FxPartialPeerHijack mPeerHijack\n"
+            "  saveFixture (outDir / \"FxPartialPeerHijack.olean\") `FxPartialPeerHijack mPeerHijack\n"
             "  let fakeIbelowName := Name.mkStr `Nat \"ibelow\"\n"
             "  let fakeIbelowCi : ConstantInfo := .defnInfo { name := fakeIbelowName, levelParams := [], type := tyNatNat, value := idVal, hints := .opaque, safety := .safe }\n"
             "  let ibelowTargetCi : ConstantInfo := .defnInfo {\n"
@@ -356,7 +359,7 @@ class KernelGateAudit(unittest.TestCase):
             "    constants := #[fakeIbelowCi, ibelowTargetCi, ibelowTwinCi],\n"
             "    extraConstNames := #[], entries := #[]\n"
             "  }\n"
-            "  saveModuleData (outDir / \"FxPartialIbelowHijack.olean\") `FxPartialIbelowHijack mIbelowHijack\n"
+            "  saveFixture (outDir / \"FxPartialIbelowHijack.olean\") `FxPartialIbelowHijack mIbelowHijack\n"
         )
         gen_file = cls.tmp / "GenTamperedDup.lean"
         gen_file.write_text(gen_src)
@@ -645,8 +648,12 @@ class KernelGateAudit(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         self.assert_rejected("FxDupSorry", "disallowed axiom `sorryAx`")
         self.assert_rejected("FxDupIllTyped", "duplicate realized theorem `chk_ok` in `FxDupIllTyped` failed kernel check")
-        self.assert_rejected("FxDupDivergentDef", "already contains 'chk'")
-        self.assert_replay_rejected("FxDupDivergentDef", "`FxDupDivergentDef` redeclares imported constant `chk`")
+        # From Lean 4.37 the importer assumes a module already checked its own
+        # imports. Independent kernel replay must still catch the forged definition.
+        conflict = "`FxDupDivergentDef` redeclares imported constant `chk`"
+        version = subprocess.check_output(["lean", "--short-version"], env=self.env, text=True)
+        self.assert_rejected("FxDupDivergentDef", "already contains 'chk'" if version.startswith("4.36.") else conflict)
+        self.assert_replay_rejected("FxDupDivergentDef", conflict)
 
     def audit_env(self, mods: list[str], **extra_env: str) -> dict:
         res = subprocess.run([str(ZYGOTE), "--audit-modules", *mods], env=dict(self.env, **extra_env),

@@ -1077,7 +1077,7 @@ pub(super) fn read_olean_name_at(bytes: &[u8], base_addr: u64, mut ptr: u64) -> 
     let mut depth = 0usize;
     while ptr != 1 {
         depth += 1;
-        if depth > 256 || (ptr & 1) != 0 || ptr < base_addr {
+        if depth > 256 || ptr < base_addr || (ptr - base_addr) % 8 != 0 {
             return None;
         }
         let off = usize::try_from(ptr - base_addr).ok()?;
@@ -1086,7 +1086,7 @@ pub(super) fn read_olean_name_at(bytes: &[u8], base_addr: u64, mut ptr: u64) -> 
             1 => {
                 let pre_ptr = read_le_u64_at(bytes, off.checked_add(8)?)?;
                 let str_ptr = read_le_u64_at(bytes, off.checked_add(16)?)?;
-                if (str_ptr & 1) != 0 || str_ptr < base_addr {
+                if str_ptr < base_addr || (str_ptr - base_addr) % 8 != 0 {
                     return None;
                 }
                 let str_off = usize::try_from(str_ptr - base_addr).ok()?;
@@ -1100,6 +1100,9 @@ pub(super) fn read_olean_name_at(bytes: &[u8], base_addr: u64, mut ptr: u64) -> 
                 }
                 let data_start = str_off.checked_add(32)?;
                 let data_end = data_start.checked_add(m_size - 1)?;
+                if *bytes.get(data_end)? != 0 {
+                    return None;
+                }
                 let raw_part = std::str::from_utf8(bytes.get(data_start..data_end)?).ok()?;
                 rev_parts.push(format_lean_name_part(raw_part));
                 ptr = pre_ptr;
@@ -1131,10 +1134,28 @@ pub fn parse_olean_binary_imports(bytes: &[u8]) -> Option<(Vec<ParsedImport>, bo
     let root_ptr_off = olean_root_ptr_offset(bytes)?;
     let base_addr = read_le_u64_at(bytes, 80)?;
     let root_ptr = read_le_u64_at(bytes, root_ptr_off)?;
-    if (root_ptr & 1) != 0 || root_ptr < base_addr {
+    // The framed data starts at 96 and includes its own eight-byte root slot.
+    // Lean writes two empty u32 tables for ordinary modules. Closure-bearing
+    // regions are outside the scope of this reader. The v2 rollback is unframed.
+    let end = if root_ptr_off == 96 {
+        let data_size = usize::try_from(read_le_u64_at(bytes, 88)?).ok()?;
+        let end = root_ptr_off.checked_add(data_size)?;
+        if bytes.get(end..)? != [0; 8] {
+            return None;
+        }
+        end
+    } else {
+        bytes.len()
+    };
+    // Rebase every pointer at the first possible object. Even nested name and
+    // string reads are now bounded by the data, excluding root slot and trailer.
+    let first = root_ptr_off + 8;
+    let bytes = bytes.get(first..end)?;
+    let base_addr = base_addr.checked_add(first as u64)?;
+    let root_off = usize::try_from(root_ptr.checked_sub(base_addr)?).ok()?;
+    if root_off % 8 != 0 {
         return None;
     }
-    let root_off = usize::try_from(root_ptr - base_addr).ok()?;
     let root_num_objs = *bytes.get(root_off.checked_add(6)?)?;
     let root_tag = *bytes.get(root_off.checked_add(7)?)?;
     if root_tag != 0 || root_num_objs < 5 {
@@ -1143,7 +1164,7 @@ pub fn parse_olean_binary_imports(bytes: &[u8]) -> Option<(Vec<ParsedImport>, bo
     let imports_ptr = read_le_u64_at(bytes, root_off.checked_add(8)?)?;
     let is_mod_off = root_off.checked_add(8 + (root_num_objs as usize) * 8)?;
     let is_module = *bytes.get(is_mod_off)? != 0;
-    if (imports_ptr & 1) != 0 || imports_ptr < base_addr {
+    if imports_ptr < base_addr || (imports_ptr - base_addr) % 8 != 0 {
         return None;
     }
     let arr_off = usize::try_from(imports_ptr - base_addr).ok()?;
@@ -1155,10 +1176,11 @@ pub fn parse_olean_binary_imports(bytes: &[u8]) -> Option<(Vec<ParsedImport>, bo
         return None;
     }
     let elems_base = arr_off.checked_add(24)?;
+    bytes.get(elems_base..elems_base.checked_add(arr_sz * 8)?)?;
     let mut out = Vec::with_capacity(arr_sz);
     for idx in 0..arr_sz {
         let elem_ptr = read_le_u64_at(bytes, elems_base.checked_add(idx * 8)?)?;
-        if (elem_ptr & 1) != 0 || elem_ptr < base_addr {
+        if elem_ptr < base_addr || (elem_ptr - base_addr) % 8 != 0 {
             return None;
         }
         let imp_off = usize::try_from(elem_ptr - base_addr).ok()?;
@@ -1522,28 +1544,43 @@ pub(crate) const FLEET_SYSTEM_ELAN_ROOTS: [&str; 7] = [
     "/opt/orb/elan",
 ];
 
-/// Offset of the `.olean` root object pointer for the header layout version in `bytes[5]`:
-/// v2 (Lean <= 4.36) stores it at 88..96; v4 (Lean 4.37+) inserts an 8-byte region-size field
-/// at 88..96 and stores it at 96..104. The magic, version string (7..40), githash (40..80), and
-/// `base_addr` (80..88) are shared. Any other version (including v3 `allowClosures` regions)
-/// fails closed with `None`. Callers bounds-check the pointer read itself.
+/// Layout of an official Lean module, including the compiler's representation flags.
+/// This checks the 80-byte prefix only. The caller still compares the recorded git
+/// hash with the selected compiler. The complete import reader also checks framing.
 pub(crate) fn olean_root_ptr_offset(bytes: &[u8]) -> Option<usize> {
-    match (bytes.get(0..5)?, bytes.get(5)?) {
-        (b"olean", 2) => Some(88),
-        (b"olean", 4) => Some(96),
+    let hdr = bytes.get(..80)?;
+    if !hdr.starts_with(b"olean") || !hdr[40..80].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let field = &hdr[7..40];
+    let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    if !field[len..].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let version = std::str::from_utf8(&field[..len]).ok()?;
+    let (minor, patch) = version.strip_prefix("4.")?.split_once('.')?;
+    let patch = match patch.split_once('-') {
+        Some((patch, suffix)) if !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')) => patch,
+        Some(_) => return None,
+        None => patch,
+    };
+    if [minor, patch].iter().any(|part| {
+        part.is_empty() || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+    }) {
+        return None;
+    }
+    match (hdr[5], hdr[6], minor.parse::<u32>().ok()?) {
+        (2, 1, 0..=36) => Some(88),
+        (4, 1, 37) => Some(96),
         _ => None,
     }
 }
 
 pub(crate) fn parse_olean_header_version_and_githash(bytes: &[u8]) -> Option<(String, String)> {
-    if bytes.len() < 80 {
-        return None;
-    }
     olean_root_ptr_offset(bytes)?;
     let gh_bytes = &bytes[40..80];
-    if !gh_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
     let ver_end = bytes[7..40]
         .iter()
         .position(|&b| b == 0)
@@ -15666,6 +15703,8 @@ mod tests {
             ));
             fs::create_dir_all(&dir)?;
             let res = (|| -> Result<()> {
+                // Resolve the default elan proxy against this project's actual pin.
+                fs::write(dir.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
                 // Resolve an elan proxy once to a concrete compiler so every step below runs
                 // the same `lean` (proxies re-resolve per call from the working directory).
                 let prefix = std::process::Command::new(&lean_cmd)
@@ -15677,8 +15716,7 @@ mod tests {
                     .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
                 let Some(lean) = prefix.map(|p| p.join("bin/lean")).filter(|p| p.is_file())
                 else {
-                    eprintln!("skipping {}: no resolvable toolchain", lean_cmd.display());
-                    return Ok(());
+                    anyhow::bail!("{}: no resolvable toolchain", lean_cmd.display());
                 };
                 let out = std::process::Command::new(&lean).arg("--githash").output()?;
                 anyhow::ensure!(out.status.success(), "{}: --githash failed", lean.display());
@@ -15703,6 +15741,57 @@ mod tests {
                 let (imports, is_module) = parse_olean_binary_imports(&bytes).ok_or_else(|| {
                     anyhow::anyhow!("{}: undecodable .olean v{}", lean.display(), bytes[5])
                 })?;
+                let offset = olean_root_ptr_offset(&bytes).unwrap();
+                let mut corrupt = bytes.clone();
+                corrupt[offset] ^= 2;
+                assert_eq!(parse_olean_binary_imports(&corrupt), None);
+                if offset == 96 {
+                    let mut corrupt = bytes.clone();
+                    corrupt[88] ^= 8;
+                    assert_eq!(parse_olean_binary_imports(&corrupt), None);
+                    let mut trailer = bytes.clone();
+                    *trailer.last_mut().unwrap() = 1;
+                    assert_eq!(parse_olean_binary_imports(&trailer), None);
+                }
+                let mut wrong_flags = bytes.clone();
+                wrong_flags[6] ^= 1;
+                assert_eq!(parse_olean_header_version_and_githash(&wrong_flags[..80]), None);
+                assert_eq!(parse_olean_binary_imports(&wrong_flags), None);
+                let mut wrong_version = bytes.clone();
+                wrong_version[7] = b'9';
+                assert_eq!(parse_olean_binary_imports(&wrong_version), None);
+                let mut wrong_family = bytes.clone();
+                wrong_family[9..11].copy_from_slice(b"99");
+                assert_eq!(parse_olean_header_version_and_githash(&wrong_family[..80]), None);
+                assert_eq!(parse_olean_binary_imports(&wrong_family), None);
+                let mut wrong_padding = bytes.clone();
+                wrong_padding[39] = 1;
+                assert_eq!(parse_olean_binary_imports(&wrong_padding), None);
+                let base = read_le_u64_at(&bytes, 80).unwrap();
+                let mut root_in_slot = bytes.clone();
+                root_in_slot[offset..offset + 8].copy_from_slice(&(base + offset as u64).to_le_bytes());
+                assert_eq!(parse_olean_binary_imports(&root_in_slot), None);
+                if offset == 96 {
+                    let mut truncated = bytes.clone();
+                    truncated.pop();
+                    assert_eq!(parse_olean_binary_imports(&truncated), None);
+                    for invalid_len in [0u64, 8, u64::MAX] {
+                        let mut wrong_len = bytes.clone();
+                        wrong_len[88..96].copy_from_slice(&invalid_len.to_le_bytes());
+                        assert_eq!(parse_olean_binary_imports(&wrong_len), None);
+                    }
+                    // Leave the entire root in the physical file but outside the data section.
+                    let root = read_le_u64_at(&bytes, offset).unwrap() - base;
+                    // With a valid trailer exactly after the root's first word, its
+                    // remaining fields must not be read out of the trailer.
+                    let mut clipped = bytes[..root as usize + 8].to_vec();
+                    clipped[88..96].copy_from_slice(&(root + 8 - 96).to_le_bytes());
+                    clipped.extend_from_slice(&[0; 8]);
+                    assert_eq!(parse_olean_binary_imports(&clipped), None);
+                    let mut outside = bytes.clone();
+                    outside[88..96].copy_from_slice(&(root - 96).to_le_bytes());
+                    assert_eq!(parse_olean_binary_imports(&outside), None);
+                }
                 let oracle = std::process::Command::new(&lean)
                     .current_dir(&dir)
                     .args(["--run", "Read.lean", "B.olean"])

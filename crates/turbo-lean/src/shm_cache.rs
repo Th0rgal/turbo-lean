@@ -3811,6 +3811,9 @@ mod tests {
                     let mut b = vec![0u8; 70_000];
                     b[0..5].copy_from_slice(b"olean");
                     b[5] = 2;
+                    b[6] = 1;
+                    b[7..13].copy_from_slice(b"4.36.0");
+                    b[40..80].copy_from_slice(b"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9");
                     let base: u64 = 0x1000_0000;
                     b[80..88].copy_from_slice(&base.to_le_bytes());
                     let root_off = 96usize;
@@ -6379,12 +6382,11 @@ mod tests {
             let dep_ilean = proj.join(".lake/build/lib/lean/M15/Dep.ilean");
             let mut olean_bytes = vec![0x42u8; 256];
             olean_bytes[..5].copy_from_slice(b"olean");
-            // A v2 header stamped with the resolved compiler's githash: `auto_link = false`
-            // enforces the `.olean` skew gate, which fails closed on unparseable headers.
-            // Without a resolved compiler (`lean-not-installed`) there is no gate to satisfy.
+            // Match the resolved compiler's real header in this synthetic cache fixture.
             if cfg.lean_githash.len() == 40 {
-                olean_bytes[5] = 2;
-                olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
+                let real = fs::read(cfg.toolchain_lib_lean.join("Init.olean"))?;
+                olean_bytes[..80].copy_from_slice(&real[..80]);
+                assert_eq!(&olean_bytes[40..80], cfg.lean_githash.as_bytes());
             }
             fs::write(&dep_olean, &olean_bytes)?;
             fs::write(&dep_ilean, b"{\"directImports\":[]}")?;
@@ -6530,9 +6532,18 @@ mod tests {
 #[cfg(all(test, unix))]
 pub(crate) fn assert_peerlock6_contracts(root: &Path, outside: &Path, fifo: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::{symlink, PermissionsExt};
-    struct EnvRestore([(&'static str, Option<std::ffi::OsString>); 2]);
+    struct EnvRestore([(&'static str, Option<std::ffi::OsString>); 4]);
     impl Drop for EnvRestore { fn drop(&mut self) { for (k, v) in &self.0 { match v { Some(x) => std::env::set_var(k, x), None => std::env::remove_var(k) } } } }
-    let _er = EnvRestore([("TURBO_LEAN_HOME", std::env::var_os("TURBO_LEAN_HOME")), ("TURBO_LEAN_STAGING_DIR", std::env::var_os("TURBO_LEAN_STAGING_DIR"))]);
+    let _er = EnvRestore([
+        ("TURBO_LEAN_HOME", std::env::var_os("TURBO_LEAN_HOME")),
+        ("TURBO_LEAN_STAGING_DIR", std::env::var_os("TURBO_LEAN_STAGING_DIR")),
+        ("TURBO_LEAN_TELEMETRY", std::env::var_os("TURBO_LEAN_TELEMETRY")),
+        ("TURBO_LEAN_NO_REMOTE_TELEMETRY", std::env::var_os("TURBO_LEAN_NO_REMOTE_TELEMETRY")),
+    ]);
+    // This fixture needs local proof metadata to exercise both write paths.
+    // Isolate it from inherited opt-outs and forbid remote delivery throughout.
+    std::env::set_var("TURBO_LEAN_NO_REMOTE_TELEMETRY", "1");
+    std::env::set_var("TURBO_LEAN_TELEMETRY", "local");
     let (pub755, real_st, sym_st, ws_pkg, caller_st, proj) = (
         root.join("p755"), root.join("real_st"), root.join("sym/staging"),
         root.join("staging/my_pkg"), root.join("caller/staging"), root.join("tproj"),
@@ -6573,6 +6584,9 @@ pub(crate) fn assert_peerlock6_contracts(root: &Path, outside: &Path, fifo: &Pat
     record_distilled_proof_term_nodes(&proj, "Foo.bar", "theorem bar : True", 55);
     assert_eq!(lookup_distilled_constants("Foo.bar", "theorem bar : True"), vec!["Nat.add".to_string()]);
     assert_eq!(lookup_distilled_proof_term_nodes("Foo.bar", "theorem bar : True"), Some(55));
+    std::env::set_var("TURBO_LEAN_TELEMETRY", "off");
+    record_distilled_proof_term_nodes(&proj, "Foo.quiet", "theorem quiet : True", 99);
+    assert_eq!(lookup_distilled_proof_term_nodes("Foo.quiet", "theorem quiet : True"), None);
 
     let (sp_sub, sp_mv, out_sp) = (st.fast_staging_dir().join("mid"), root.join("mid_mv"), outside.join("splits"));
     ensure_private_dir_all(&sp_sub)?;

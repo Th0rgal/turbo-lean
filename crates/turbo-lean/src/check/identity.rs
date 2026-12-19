@@ -1436,6 +1436,36 @@ pub(crate) fn read_single_isolated_olean(out_dir: &Path, module: &str) -> Result
 mod memo_tests {
     use super::*;
 
+    // Change only the artifact. Compile the same module name in a separate
+    // directory so the original source and any companion files stay untouched.
+    fn replace_fixture_olean(
+        project: &Path,
+        module: &str,
+        source: &str,
+        artifact: &Path,
+    ) -> Result<()> {
+        let dir = project.join("replacement");
+        let input = format!("{module}.lean");
+        let output = format!("{module}.olean");
+        fs::create_dir_all(dir.join(&input).parent().unwrap())?;
+        fs::write(dir.join(&input), source)?;
+        let result = Command::new("lean")
+            .args(["-o", output.as_str(), input.as_str()])
+            .current_dir(&dir)
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let bytes = fs::read(dir.join(output))?;
+        assert!(bytes != fs::read(artifact)?, "expected a changed {module} artifact");
+        fs::write(artifact, bytes)?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn ambiguous_scope_requires_unique_ranged_evidence() -> Result<()> {
         let split = splitter::split_lean_source("namespace A\ntheorem t : True := trivial\n", &[]);
@@ -1777,9 +1807,12 @@ end Consumer
 
         // 5. Modifying a transitive dependency's `.olean` artifact must invalidate the disk key.
         let leaf_olean = tree.project.join(".lake/build/lib/lean/P/Leaf.olean");
-        let mut bytes = fs::read(&leaf_olean)?;
-        bytes.push(0);
-        fs::write(&leaf_olean, bytes)?;
+        replace_fixture_olean(
+            &tree.project,
+            "P/Leaf",
+            "def leaf : Nat := 2\n",
+            &leaf_olean,
+        )?;
         let dep_olean_lookup = decl_identity_coarse_lookup(
             &tree.project,
             coarse_prefix,
@@ -1795,6 +1828,26 @@ end Consumer
             "modifying an imported dependency .olean must change the coarse disk key"
         );
         assert!(dep_olean_lookup.cached.is_none());
+
+        // Framed artifacts with trailing junk must bypass the cache entirely.
+        let mut bytes = fs::read(&leaf_olean)?;
+        if bytes[5] >= 4 {
+            bytes.push(0);
+            fs::write(&leaf_olean, bytes)?;
+            assert!(
+                decl_identity_coarse_lookup(
+                    &tree.project,
+                    coarse_prefix,
+                    "target",
+                    false,
+                    &[],
+                    &[],
+                    Some(&env),
+                )
+                .is_none(),
+                "invalid transitive artifact must disable coarse lookup"
+            );
+        }
 
         if let Some(p) = base.disk_path {
             let _ = fs::remove_file(p);
@@ -1886,9 +1939,12 @@ end Consumer
             vec![shadow_olean.clone()],
             "shadowed Init must be pinned"
         );
-        let mut bytes = fs::read(&shadow_olean)?;
-        bytes.push(0);
-        fs::write(&shadow_olean, bytes)?;
+        replace_fixture_olean(
+            &shadow,
+            "Init",
+            "prelude\ndef marker : Type 1 := Type\n",
+            &shadow_olean,
+        )?;
         let (_, after) = key_for(&env);
         assert_ne!(
             before, after,
@@ -2039,13 +2095,15 @@ end Consumer
         );
         let pure_key = identity_cache_path(probe, &tree.project, &[], &env, 2, 2).unwrap();
         let artifact = tree.project.join(".lake/build/lib/lean/P/Leaf.olean");
-        let mut bytes = fs::read(&artifact)?;
-        bytes.push(0);
-        fs::write(&artifact, bytes)?;
-        assert_ne!(
-            Some(pure_key),
-            identity_cache_path(probe, &tree.project, &[], &env, 2, 2),
-        );
+        replace_fixture_olean(
+            &tree.project,
+            "P/Leaf",
+            "def leaf : Nat := 2\n",
+            &artifact,
+        )?;
+        let changed_key = identity_cache_path(probe, &tree.project, &[], &env, 2, 2)
+            .expect("valid replacement must still yield an identity key");
+        assert_ne!(pure_key, changed_key);
         fs::remove_file(&leaf)?;
         assert!(identity_cache_path(probe, &tree.project, &[], &env, 2, 2).is_none());
         assert!(identity_cache_path(
@@ -2150,9 +2208,12 @@ end Consumer
         let old_key =
             identity_cache_path(&imported_probe, &dir, &[], &env, 2, 2).expect("import memo key");
         fs::write(&old_key, b"[]")?;
-        let mut bytes = fs::read(&import_path)?;
-        bytes.push(0);
-        fs::write(&import_path, bytes)?;
+        replace_fixture_olean(
+            &dir,
+            "MemoImport",
+            "def memoValue : Nat := 2\n",
+            &import_path,
+        )?;
         let new_key = identity_cache_path(&imported_probe, &dir, &[], &env, 2, 2)
             .expect("changed import memo key");
         assert_ne!(old_key, new_key);

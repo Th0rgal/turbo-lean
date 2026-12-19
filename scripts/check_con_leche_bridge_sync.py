@@ -2,13 +2,13 @@
 """Upstream Pin, Rust Constant Sync & Zero-Nonstandard-Axiom Gate for `verification/con-leche-bridge/`.
 
 Verifies:
-1. `verification/con-leche-bridge/lean-toolchain` pins `leanprover/lean4:v4.36.0`, and both
+1. `verification/con-leche-bridge/lean-toolchain` pins `leanprover/lean4:v4.37.1`, and both
    `lakefile.toml` and `lake-manifest.json` pin `leanprover/con-leche` at commit
-   `525bff7f8fc2eb65e0a5ea909cba43bdebb540a0` with zero unexpected transitive packages.
+   `4b413316a972b63468800e19d9180c1b6c64bcad` with zero unexpected transitive packages.
 2. `crates/turbo-lean/src/kernel.rs` pins the exact same `PINNED_CON_LECHE_REV` and
    `PINNED_CON_LECHE_TOOLCHAIN` constants so Rust binary invocation and Lean formal bridge
    pins cannot drift apart.
-3. `ConLecheBridge` proof modules contain `#verify_con_leche_bridge_axioms` (>= 31 unique audited
+3. `ConLecheBridge` proof modules contain `#verify_con_leche_bridge_axioms` (>= 39 unique audited
    theorems via `Lean.collectAxioms` and `bridgedTheorems.Nodup`) and zero `sorry`, `sorryAx`,
    `admit`, `axiom`, `native_decide`, `bv_decide`, `trustCompiler`, or `ofReduceBool` tokens
    outside Lean comments/strings.
@@ -28,11 +28,11 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 BRIDGE_DIR = ROOT_DIR / "verification" / "con-leche-bridge"
 
-PINNED_TOOLCHAIN = "leanprover/lean4:v4.36.0"
+PINNED_TOOLCHAIN = "leanprover/lean4:v4.37.1"
 PINNED_CON_LECHE_URL = "https://github.com/leanprover/con-leche.git"
-PINNED_CON_LECHE_REV = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0"
+PINNED_CON_LECHE_REV = "4b413316a972b63468800e19d9180c1b6c64bcad"
 KERNEL_RS_REL = "crates/turbo-lean/src/kernel.rs"
-MIN_AUDITED_THEOREMS = 31
+MIN_AUDITED_THEOREMS = 39
 
 FORBIDDEN_PROOF_TOKENS = re.compile(
     r"\b(?:sorry|sorryAx|admit|axiom|native_decide|bv_decide|trustCompiler|ofReduceBool)\b",
@@ -129,6 +129,8 @@ def check_bridge_tree(root_dir: Path) -> dict[str, object]:
                 errors.append(
                     f"lake-manifest.json con-leche rev mismatch: {cl_pkg.get('rev') if cl_pkg else None} != {PINNED_CON_LECHE_REV}"
                 )
+            if cl_pkg and cl_pkg.get("configFile") != "lakefile.toml":
+                errors.append("lake-manifest.json con-leche configFile must be lakefile.toml")
             if cl_pkg and cl_pkg.get("url") != PINNED_CON_LECHE_URL:
                 errors.append(
                     f"lake-manifest.json con-leche url mismatch: {cl_pkg.get('url')} != {PINNED_CON_LECHE_URL}"
@@ -248,6 +250,17 @@ class SelfTests(unittest.TestCase):
             self.assertIn("rev mismatch", errs)
             self.assertIn("Forbidden token `sorry`", errs)
 
+    def test_detects_stale_package_config(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="con-leche-sync-config-") as tmp:
+            root = Path(tmp)
+            manifest = self._copy_minimal_tree(root) / "lake-manifest.json"
+            mf = json.loads(manifest.read_text(encoding="utf-8"))
+            mf["packages"][0]["configFile"] = "lakefile.lean"
+            manifest.write_text(json.dumps(mf), encoding="utf-8")
+            rep = check_bridge_tree(root)
+            self.assertFalse(rep["ok"])
+            self.assertIn("configFile", str(rep["errors"]))
+
     def test_detects_duplicate_and_undercounted_bridged_theorems(self) -> None:
         with tempfile.TemporaryDirectory(prefix="con-leche-sync-dup-") as tmp:
             root = Path(tmp)
@@ -257,7 +270,7 @@ class SelfTests(unittest.TestCase):
                 "  ``ConLecheBridge.checkDecls_verified_model_exists,\n"
                 "  ``ConLecheBridge.checkDecls_verified_model_exists\n"
                 "]\n"
-                "def minAuditedTheorems : Nat := 31\n"
+                "def minAuditedTheorems : Nat := 39\n"
                 "theorem bridgedTheorems_nodup : bridgedTheorems.Nodup := by decide\n"
                 "-- Lean.collectAxioms inside comment should not count\n"
                 "def audit := Lean.collectAxioms\n"

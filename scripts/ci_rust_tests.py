@@ -200,43 +200,33 @@ def verify_shard_partition(
         )
 
 
-def self_and_ancestor_pids() -> set[int]:
-    """Return this process's PID and its Linux `/proc` ancestor chain (never reapable)."""
-    protected: set[int] = set()
-    pid = os.getpid()
-    while pid > 1 and pid not in protected:
-        protected.add(pid)
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-            rparen = stat.rfind(")")
-            if rparen < 0:
-                break
-            fields = stat[rparen + 2 :].split()
-            ppid = int(fields[1])
-            if ppid <= 1 or ppid == pid:
-                break
-            pid = ppid
-        except OSError:
-            break
-    return protected
+def adopt_test_orphans() -> None:
+    """On Linux, ask the kernel to reparent this harness's orphan descendants here."""
+    if sys.platform != "linux":
+        return
+    import ctypes
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("Linux CI requires pidfd support for scoped cleanup")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot adopt test orphans")
+    # Check kernel and sandbox support before running test binaries.
+    fd = os.pidfd_open(os.getpid())
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    finally:
+        os.close(fd)
 
 
-def snapshot_user_pids() -> set[int]:
-    """Return all PIDs currently owned by `os.getuid()` on Linux (`/proc`)."""
-    proc_root = Path("/proc")
-    if not proc_root.is_dir():
-        return set()
-    uid = os.getuid()
-    out: set[int] = set()
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
-            continue
+def child_pids() -> set[int]:
+    """Collect just the children owned by this process, including adopted orphans."""
+    result: set[int] = set()
+    for entry in Path("/proc/self/task").glob("*/children"):
         try:
-            if entry.stat().st_uid == uid:
-                out.add(int(entry.name))
-        except OSError:
-            continue
-    return out
+            result.update(map(int, entry.read_text().split()))
+        except FileNotFoundError:
+            continue  # Worker thread exited.
+    return result
 
 
 def is_reapable_test_orphan_process(comm: str, cmdline: str, workspace_root: str) -> bool:
@@ -254,47 +244,48 @@ def is_reapable_test_orphan_process(comm: str, cmdline: str, workspace_root: str
 
 
 def reap_new_test_orphans(pre_pids: set[int], workspace_root: str = str(ROOT)) -> int:
-    """Terminate newly-spawned test orphan daemons/zygotes created since `pre_pids`.
-
-    Only inspects PIDs absent from `pre_pids`, owned by `os.getuid()`, outside this
-    process's ancestor chain, and matching `is_reapable_test_orphan_process`, so
-    unrelated host processes are never touched.
-    """
-    if not Path("/proc").is_dir():
-        return 0
-    protected = self_and_ancestor_pids()
-    candidates = snapshot_user_pids() - pre_pids - protected
-    targets: list[int] = []
-    for pid in sorted(candidates):
-        try:
-            comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
-            raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
-            cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace")
-        except OSError:
-            continue
-        if is_reapable_test_orphan_process(comm, cmdline, workspace_root):
-            targets.append(pid)
-    if not targets:
-        return 0
-    for pid in targets:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    deadline = time.monotonic() + 0.5
-    alive = set(targets)
-    while alive and time.monotonic() < deadline:
-        for pid in list(alive):
-            if not Path(f"/proc/{pid}").exists():
-                alive.discard(pid)
-        if alive:
-            time.sleep(0.05)
-    for pid in list(alive):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    return len(targets)
+    """Run after all cargo invocations in this batch have returned."""
+    targets: dict[int, int] = {}
+    try:
+        for pid in child_pids() - pre_pids:
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            try:
+                # A child which exits remains waitable until collected. A recycled
+                # PID cannot redirect the signal, even across the grace period.
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    continue
+                proc = Path(f"/proc/{pid}")
+                comm = (proc / "comm").read_text(errors="replace").strip()
+                cmd = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                if is_reapable_test_orphan_process(comm, cmd, workspace_root):
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    targets[pid] = fd
+            except (ChildProcessError, ProcessLookupError, FileNotFoundError):
+                continue
+            finally:
+                if pid not in targets:
+                    os.close(fd)
+        deadline = time.monotonic() + 0.5
+        pending = set(targets)
+        while pending and time.monotonic() < deadline:
+            for pid in list(pending):
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    pending.remove(pid)
+            if pending:
+                time.sleep(0.05)
+        for pid in pending:
+            try:
+                signal.pidfd_send_signal(targets[pid], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+        return len(targets)
+    finally:
+        for fd in targets.values():
+            os.close(fd)
 
 
 def partition_bin_test_names(
@@ -370,6 +361,7 @@ def run_suite(
 ) -> int:
     if unit_only and shard is not None:
         raise ValueError("--unit-only cannot be combined with --shard")
+    adopt_test_orphans()
     env = clean_env()
     overall_t0 = time.monotonic()
     shard_tag = "unit-only" if unit_only else (f"shard {shard[0]}/{shard[1]}" if shard else "full")
@@ -488,7 +480,7 @@ def run_suite(
     bs_p = bs_ig = 0
     bin_ser_dt = 0.0
     for idx, batch in enumerate(serial_batches, 1):
-        pre_pids = snapshot_user_pids()
+        pre_pids = child_pids()
         try:
             out, dt = run_cmd(
                 [
@@ -559,7 +551,7 @@ def run_suite(
             return target, p, ig, dt
 
         int_passed = int_ignored = 0
-        pre_pids = snapshot_user_pids()
+        pre_pids = child_pids()
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = [pool.submit(_run_int, t) for t in sel_par_int]
@@ -574,7 +566,7 @@ def run_suite(
 
         # 7. Run this shard's env-mutating integration test binaries serially with --test-threads=1.
         for target in sel_ser_int:
-            pre_pids = snapshot_user_pids()
+            pre_pids = child_pids()
             try:
                 out, dt = run_cmd(
                     ["cargo", "test", "--release", "--locked", "--test", target, "--", "--test-threads=1"],
