@@ -2232,8 +2232,7 @@ impl BuildCoverage {
 /// can follow the persist (the serve half fails after the fresh arm's write,
 /// or on a pre-existing SQLite hit), so the warning claims only what it
 /// knows, and its warm clause appears only when a warm was actually owed
-/// (the daemon enabled). Pinned by
-/// `build_warm_resolve_writes_the_cache_with_the_daemon_disabled`.
+/// (the daemon enabled).
 pub(crate) fn resolve_and_warm_after_build(store: &mut TurboStore, project_dir: &Path) {
     // The resolver's derivation rule (`absolute_project_dir`) runs HERE, not at the
     // build's entry: this dir feeds the cache key, where a raw relative spelling kept on

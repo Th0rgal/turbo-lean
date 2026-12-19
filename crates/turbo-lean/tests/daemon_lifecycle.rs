@@ -330,10 +330,10 @@ impl Drop for Fixture {
 /// revalidation rejects and heals the seeded row — falling back would run Lean on the caller's
 /// path alone and resolve `import App` against whatever it holds, a planted `App.olean` here),
 /// then the no-caller FRESH-SPAWN floor on the healed-away cache. The no-caller cache-HIT
-/// family is deliberately NOT re-run here: it is pinned at unit level by
-/// `cached_lake_env_heals_a_symlinked_non_utf8_lib_entry`, where re-planting the row is cheap,
-/// and an e2e re-seed would buy duplicate coverage for one more toolchain run. `--timeout-ms`
-/// is non-zero so the stateless eval cache cannot answer before the env is resolved.
+/// family is deliberately NOT re-run here: it is pinned at unit level, where re-planting the
+/// row is cheap, and an e2e re-seed would buy duplicate coverage for one more toolchain run.
+/// `--timeout-ms` is non-zero so the stateless eval cache cannot answer before the env is
+/// resolved.
 #[test]
 fn eval_fails_closed_when_the_project_lake_env_does_not_resolve() {
     let _serial = LIFECYCLE_TEST_LOCK
@@ -754,9 +754,8 @@ fn eval_gate_error_names_the_lean_path_escape() {
 /// `:`-carrying project path with an explicit target fails with the lake-entry rule's
 /// NAMED error. WHICH layer refuses a separator path may move (an up-front derivation is
 /// a legitimate future), so this pin asserts the module entry rule's text without
-/// forbidding any other layer's — the entry-never-refuses property lives in
-/// `colon_path_no_config_build_reaches_its_own_refusal`, the test that is red when
-/// `run_build` derives its own dir fatally at the entry.
+/// forbidding any other layer's; the entry-never-refuses property is pinned by the
+/// no-config test below, red when `run_build` derives its own dir fatally at the entry.
 #[test]
 fn colon_path_build_fails_on_the_module_entry_rule() {
     let _serial = LIFECYCLE_TEST_LOCK

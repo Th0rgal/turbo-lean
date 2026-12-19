@@ -683,7 +683,6 @@ fn compile_overlay_module(
 /// the moment it exists. The LD side keeps the builders' best-effort
 /// disposition (`checked_declared_ld_entry` / `checked_ld_dir_entry`, the once-per-path
 /// drop warning): a dropped library dir degrades the search path, never the build.
-/// `posture_overlay_env_refuses_an_ungateable_dir` pins the routing.
 pub(crate) fn posture_overlay_env(
     lib: &Path,
     toolchain_lib_lean: &Path,

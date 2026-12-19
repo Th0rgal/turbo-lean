@@ -2143,7 +2143,7 @@ pub(crate) fn open_store_with_retry(cache_dir: Option<&Path>) -> Result<TurboSto
 /// (`forward_mcp_request`) and serde-flattened into the server handler's request shape,
 /// so the wire names live in exactly one place: the forwarder is compiled out of tests
 /// and the server deserializes with serde defaults, so a name renamed on one side would
-/// drop the carry with no error. `mcp_caller_carry_round_trips_its_wire_names` pins them.
+/// drop the carry with no error. A round-trip test pins them.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct McpCallerCarry {
     /// REQUIRED on the wire (an absent cwd answers 400): every consumer anchors on this
@@ -2162,8 +2162,6 @@ pub(crate) struct McpCallerCarry {
 /// The WHOLE wire body of a forwarded `/mcp` request: the carry plus the request's other
 /// five fields, ONE struct the client serializes and the server handler deserializes, so
 /// every wire name lives in exactly one place (`McpCallerCarry`'s doc).
-/// `mcp_caller_carry_round_trips_its_wire_names` round-trips a helper-built body through
-/// this type, the server's own.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct McpForwardBody {
     #[serde(flatten)]
