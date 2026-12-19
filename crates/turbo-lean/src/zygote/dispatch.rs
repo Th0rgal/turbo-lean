@@ -418,8 +418,10 @@ pub(crate) fn try_resolve_zygote_context(
                 dir,
                 caller_cwd_opt.as_deref(),
             )?;
-            let norm_pb = fs::canonicalize(&anchored).unwrap_or(anchored);
-            let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+            // The anchor checked the SPELLED entry; canonicalize follows symlinks, so
+            // the resolved text joins `path_parts.join(":")` below and must pass the
+            // entry rule itself — the shared helper owns that resolve+check pair.
+            let norm = crate::module_builder::canonicalized_checked_lean_path_entry(anchored)?;
             if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref()) && !path_parts.contains(&norm) {
                 path_parts.push(norm);
             }
@@ -442,16 +444,16 @@ pub(crate) fn try_resolve_zygote_context(
             .map(|r| r.join("lean"))
             .filter(|p| p.join(".lake/build/lib/lean").exists())
         {
-            for d in crate::lake_build::collect_project_lean_lib_dirs(&repo_lean_dir) {
+            for (d, s) in crate::lake_build::collect_project_lean_lib_dirs(&repo_lean_dir)? {
                 if d.exists() {
-                    add_part(&crate::module_builder::path_to_utf8_lean_path_entry(&d)?)?;
+                    add_part(&s)?;
                 }
             }
         }
     }
     if let Some(ref tc_lib_lean) = tc_lib {
-        let norm_pb = fs::canonicalize(tc_lib_lean).unwrap_or_else(|_| tc_lib_lean.clone());
-        let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+        let norm =
+            crate::module_builder::canonicalized_checked_lean_path_entry(tc_lib_lean.clone())?;
         if !path_parts.contains(&norm) {
             path_parts.push(norm);
         }
@@ -3972,7 +3974,10 @@ fn cow_pool_effective_lean_path(
                     "`lean_path` entry must be a directory: `{}`",
                     canon.display()
                 );
-                let norm = crate::module_builder::path_to_utf8_lean_path_entry(&canon)?;
+                // `canon` is already canonical (the re-resolve inside is a no-op);
+                // the helper adds the entry-rule check on the RESOLVED text, which a
+                // symlink target can fail even when the spelled path passed above.
+                let norm = crate::module_builder::canonicalized_checked_lean_path_entry(canon)?;
                 if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
                     && !parts.iter().any(|x| x == &norm)
                 {
@@ -3980,8 +3985,9 @@ fn cow_pool_effective_lean_path(
                 }
             } else {
                 let anchored = crate::module_builder::anchor_lean_path_entry(p)?;
-                let norm_pb = fs::canonicalize(&anchored).unwrap_or(anchored);
-                let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+                // Resolve-then-recheck through the shared helper: the symlink target's
+                // text joins the final LEAN_PATH, not the spelled entry the anchor saw.
+                let norm = crate::module_builder::canonicalized_checked_lean_path_entry(anchored)?;
                 if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
                     && !parts.iter().any(|x| x == &norm)
                 {

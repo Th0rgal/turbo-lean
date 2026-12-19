@@ -4493,23 +4493,23 @@ pub fn evaluate_agent_step_value(
                 );
                 let sp = crate::splitter::split_lean_source(&src_text, &dep_hashes);
                 if let Some(ref st_path) = st_path_opt {
-                    let entry = crate::lake_build::ShmCachedFileSplit {
-                        split_key: crate::db::TurboStore::compute_file_split_key_from_src_hash(
-                            &src_b3,
-                        ),
-                        src_blake3: src_b3,
-                        split: crate::lake_build::compact_split_for_shm_cache(&sp),
-                        prefix_src: if src_text.len() <= 64 * 1024 {
+                    // Through the ONE shm-split persist gate: a direct write here would
+                    // persist a degraded dep list whose belt entry no later read can
+                    // re-derive (the validating re-read above compares `dep_hashes`), and
+                    // overwrite a healthy `st_` row with that dead entry.
+                    crate::check::write_shm_cached_split(
+                        st_path,
+                        crate::db::TurboStore::compute_file_split_key_from_src_hash(&src_b3),
+                        src_b3,
+                        &sp,
+                        if src_text.len() <= 64 * 1024 {
                             src_text.clone()
                         } else {
                             String::new()
                         },
-                        known_modified: false,
+                        false,
                         dep_hashes,
-                    };
-                    if let Ok(bytes) = serde_json::to_vec(&entry) {
-                        let _ = crate::shm_cache::atomic_write_shm(st_path, &bytes);
-                    }
+                    );
                 }
                 sp
             }

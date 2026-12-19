@@ -305,13 +305,14 @@ mod check_ownership {
         fs::write(dir.join("lake-manifest.json"), r#"{"packages":[
             {"name":"dep","type":"path","dir":"vendor/dep","configFile":"lakefile.lean"}
         ]}"#)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         let root = dir.canonicalize()?;
         let fallback = root.join(".lake/build/lib/lean");
         let extra = root.join(".lake/packages/extra/.lake/build/lib/lean");
         fs::create_dir_all(&fallback)?;
         fs::create_dir_all(&extra)?;
         fs::create_dir_all(root.join(".lake/packages/missing"))?;
-        assert!(collect_project_lean_lib_dirs(Path::new("")).is_empty());
+        assert!(collect_project_lean_lib_dirs(Path::new(""))?.is_empty());
         for (raw, prefix) in [("", ""), (".", ""), ("././", ""), ("./out/.", "out")] {
             fs::write(root.join("lakefile.toml"), format!("name = \"app\"\nbuildDir = \"{raw}\"\n"))?;
             fs::write(dep.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n  buildDir := \"{raw}\"\n"))?;
@@ -320,11 +321,20 @@ mod check_ownership {
             let dependency = dep.canonicalize()?.join(&rel);
             fs::create_dir_all(&local)?;
             fs::create_dir_all(&dependency)?;
-            // Preserve a dot supplied by the caller, but never add one from buildDir.
+            // The collector re-anchors the caller's base through the shared absolutizer,
+            // so a dot-spelled base canonicalizes to the root and every served dir is the
+            // CANONICAL spelling — a dot supplied by the caller does not survive into the
+            // search set (one spelling for the cache key, the hashes and Lean alike), and
+            // buildDir never adds one.
             let base = root.join(".");
-            let dirs = collect_project_lean_lib_dirs(&base);
-            let expected = [base.join(&rel), base.join(".lake/build/lib/lean"), dependency.clone(), base.join(".lake/packages/extra/.lake/build/lib/lean")];
-            assert_eq!(dirs.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(), expected.each_ref().map(|p| p.as_os_str()));
+            let dirs = collect_project_lean_lib_dirs(&base)?;
+            let expected = [
+                local.clone(),
+                fallback.clone(),
+                dependency.clone(),
+                extra.clone(),
+            ];
+            assert_eq!(dirs.iter().map(|(p, _)| p.as_os_str()).collect::<Vec<_>>(), expected.each_ref().map(|p| p.as_os_str()));
             let paths = [&local, &fallback, &dependency, &extra].map(|p| p.to_str().unwrap());
             let env = spawn_lake_env(&root)?;
             let remote = resolve_remote_lean_path(&root, None);
@@ -332,141 +342,751 @@ mod check_ownership {
                 assert_eq!(rendered.split(':').take(paths.len()).collect::<Vec<_>>(), paths);
             }
         }
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
-    /// A cache hit re-validates the env's own `LEAN_PATH` entries whether or not the caller
-    /// has a `LEAN_PATH` set: a cached entry that has since become a symlink to a non-UTF-8
-    /// dir is rejected with context naming that entry, so whether a project env is served
-    /// depends on the env's validity, never on the caller's environment. The re-check anchors
-    /// with no caller-cwd base, so a RELATIVE cached entry is rejected outright (checking it
-    /// against whichever caller hits a shared cache would validate a different dir than the
-    /// raw string Lean later resolves) and a hit under a DELETED process cwd succeeds the way
-    /// a miss does. The user-visible half lives in `tests/daemon_lifecycle.rs`
-    /// (`eval_fails_closed_when_the_project_lake_env_does_not_resolve`).
+    /// A cached row that no longer DESERIALIZES heals like one that no longer validates: the
+    /// read warns, DELETES the row, and answers a miss, so the resolve falls through to a
+    /// fresh spawn instead of failing on the same row forever (eval fails closed on a failed
+    /// resolve now, so a corrupt row must not be a permanent break). Real SQLite errors stay
+    /// fatal; this covers only the row's own JSON.
+    #[test]
+    fn an_unreadable_cached_lake_env_row_heals_to_a_miss() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("lakeenv-corrupt-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        store.put_lake_env_raw_for_tests("k", "{not json")?;
+        assert!(
+            store.get_lake_env("k", &dir)?.is_none(),
+            "an unreadable row must read as a miss, not an error"
+        );
+        assert!(
+            store.lake_env_row_bytes_for_tests("k")?.is_none(),
+            "the unreadable row must be DELETED by the read, not skipped"
+        );
+        // A row whose VALUE is not UTF-8 text (a BLOB writer, an encoding fault) heals the
+        // same way: the byte-tolerant read warns, DELETES by byte compare, and answers a
+        // miss — the plain String column read made exactly this row a PERMANENT error, and
+        // a string-compare delete never matches a BLOB, so the row re-warned forever.
+        store.put_lake_env_bytes_for_tests("kb", b"\xff\xfe-not-utf8")?;
+        assert!(
+            store.get_lake_env("kb", &dir)?.is_none(),
+            "a non-UTF-8 BLOB row must read as a miss, not an error"
+        );
+        assert!(
+            store.lake_env_row_bytes_for_tests("kb")?.is_none(),
+            "the non-UTF-8 row must be DELETED by the read (the byte-compare delete must stick)"
+        );
+        // Control: a readable row still reads, and stays. All three spawn keys: the read
+        // below goes through the gated accessor, whose form check requires them.
+        store.put_lake_env_raw_for_tests(
+            "ctl",
+            "{\"LEAN_PATH\":\"/abs\",\"LEAN_SRC_PATH\":\"/src\",\"LD_LIBRARY_PATH\":\"/ld\"}",
+        )?;
+        assert_eq!(
+            store
+                .get_lake_env("ctl", &dir)?
+                .and_then(|row| row.cache_form_lean_path().map(str::to_owned))
+                .as_deref(),
+            Some("/abs"),
+            "control: a readable row must survive its read"
+        );
+        assert!(store.lake_env_row_bytes_for_tests("ctl")?.is_some());
+        Ok(())
+    }
+
+    /// Create symlink `<base>/<link>` pointing at a fresh CHILD of `base` whose name is
+    /// `prefix` plus one non-UTF-8 byte, returning that target path (dangling until the
+    /// test creates it). The one fixture shape every non-representable-path test shares:
+    /// the link's own name stays valid, so only the TARGET's spelling can trip a
+    /// conversion.
+    /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name at
+    /// `create_dir_all`, so the plant itself cannot exist there (every caller is gated
+    /// the same way).
+    #[cfg(target_os = "linux")]
+    fn symlink_to_non_utf8_dir(base: &Path, prefix: &[u8], link: &str) -> Result<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut raw = base.as_os_str().as_bytes().to_vec();
+        raw.push(b'/');
+        raw.extend_from_slice(prefix);
+        raw.push(0xff);
+        let target = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+        std::os::unix::fs::symlink(&target, base.join(link))?;
+        Ok(target)
+    }
+
+    /// One heal-family fixture: a real minimal project (toolchain required), its own store,
+    /// the project key and staging-copy path, with the env lock HELD and `LEAN_PATH` /
+    /// `TURBO_LEAN_DAEMON` cleared for the holding test's duration. Each heal family runs as
+    /// its own test over a fresh fixture, so no family inherits a sibling's leftover row,
+    /// staging copy or disk damage, and a red names its family in the test name. Field order
+    /// is drop order: the env restores drop before the lock releases.
+    #[cfg(unix)]
+    struct HealFixture {
+        dir: PathBuf,
+        store: TurboStore,
+        key: String,
+        shm_env_path: PathBuf,
+        seeded: HashMap<String, String>,
+        lib: PathBuf,
+        // Env guards drop in EXACT REVERSE CREATION order — `_extra_unsets` (created
+        // last) is declared first and stored reversed, since a `Vec` drops its elements
+        // front to back. Stack discipline makes a repeated variable harmless at any
+        // position: each drop restores the value the previous guard captured, ending at
+        // the original, so no duplicate assert is needed (and none would survive
+        // `--release` anyway).
+        _extra_unsets: Vec<crate::pack::tests::ScopedEnvVar>,
+        _restore_dm: crate::pack::tests::ScopedEnvVar,
+        _restore_lp: crate::pack::tests::ScopedEnvVar,
+        _shm_cleanup: crate::pack::tests::RemoveFileOnDrop,
+        _cleanup: crate::pack::tests::RemoveOnDrop,
+        _env_guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl HealFixture {
+        /// None = the toolchain is not installed (the SKIP already printed).
+        fn new(slug: &str) -> Result<Option<Self>> {
+            Self::with_extra_unsets(slug, &[])
+        }
+
+        /// `extra_unsets`: variables the test will set or read beyond the fixture's own two,
+        /// unset here UNDER THE SAME ENV LOCK (so the seeding spawn below cannot read a
+        /// leftover value either) and restored when the fixture drops.
+        fn with_extra_unsets(slug: &str, extra_unsets: &[&'static str]) -> Result<Option<Self>> {
+            Self::build(slug, extra_unsets, true)
+        }
+
+        /// The FRESH-CLONE shape: no `.lake` exists when the seeding spawn runs, so the
+        /// project lib dir is collected UNBUILT — the collector must still push it, since
+        /// the cached row's key does not change when the project later builds.
+        fn fresh_clone(slug: &str) -> Result<Option<Self>> {
+            Self::build(slug, &[], false)
+        }
+
+        fn build(
+            slug: &str,
+            extra_unsets: &[&'static str],
+            create_built_lib: bool,
+        ) -> Result<Option<Self>> {
+            // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+            let fixture_root = crate::pack::tests::session_fixture_root();
+            let dir = fixture_root.join(format!("lakeenv-{slug}-{}", crate::pack::next_tmp_id()));
+            if create_built_lib {
+                fs::create_dir_all(dir.join(".lake/build/lib/lean"))?;
+                fs::create_dir_all(dir.join(".lake/packages"))?;
+            }
+            fs::create_dir_all(dir.join("caller/ext"))?;
+            let cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(
+                dir.join("lakefile.toml"),
+                "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
+            )?;
+            fs::write(dir.join("App.lean"), "def appValue : Nat := 1\n")?;
+            let dir = dir.canonicalize()?;
+            let env_guard = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+            let restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+            // Stored REVERSED so the struct's declaration order (see the field comment)
+            // drops every env guard in exact reverse creation order — a repeated
+            // variable, here or against the fixture's own two, then restores through
+            // its intermediate captures to the original, no assert needed.
+            let mut extra: Vec<crate::pack::tests::ScopedEnvVar> = extra_unsets
+                .iter()
+                .map(|v| crate::pack::tests::ScopedEnvVar::unset(v))
+                .collect();
+            extra.reverse();
+            if !crate::pack::tests::skip_unless_toolchain(&dir) {
+                return Ok(None);
+            }
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let lib = dir.join(".lake/build/lib/lean");
+            let seeded = spawn_lake_env(&dir)?;
+            // A PRODUCT assert, although it fires during fixture setup: this is the real
+            // spawn's output. Only the `fresh_clone` fixture (no pre-created `.lake`)
+            // can trip an absent-dir early return in the collector here; in the built
+            // fixtures the dir exists, so a failure points at the collector's dir
+            // derivation (buildDir/lean_lib_dir resolution), not the fresh-clone rule.
+            assert!(
+                std::env::split_paths(&seeded["LEAN_PATH"]).any(|p| p == lib),
+                "the spawn did not put the project lib dir on LEAN_PATH (an absent-dir \
+                 early return if this fixture is fresh-clone, a dir-derivation change \
+                 otherwise): {}",
+                seeded["LEAN_PATH"]
+            );
+            let key = TurboStore::compute_lake_env_key(&dir);
+            let shm_env_path = lake_env_shm_path(&store, &key);
+            let shm_cleanup = crate::pack::tests::RemoveFileOnDrop(shm_env_path.clone());
+            Ok(Some(Self {
+                dir,
+                store,
+                key,
+                shm_env_path,
+                seeded,
+                lib,
+                _restore_lp: restore_lp,
+                _restore_dm: restore_dm,
+                _extra_unsets: extra,
+                _shm_cleanup: shm_cleanup,
+                _cleanup: cleanup,
+                _env_guard: env_guard,
+            }))
+        }
+
+        /// Plant a raw SQLite row and remove any staging copy an earlier fresh spawn wrote
+        /// (production deliberately ignores that write's outcome): a valid copy there would
+        /// serve after the SQLite discard and re-seed the row from the shm promote, while
+        /// the heal asserts mean to pin the FRESH-SPAWN floor. No exists assert on the
+        /// copy, which would tie the tests to a best-effort write.
+        fn plant(&self, map: HashMap<String, String>) -> Result<()> {
+            let _ = fs::remove_file(&self.shm_env_path);
+            self.store
+                .put_lake_env(&self.key, &CacheFormLakeEnv::from_raw_for_tests(map))
+        }
+
+        /// Re-derive the cache key and staging path from the project AS IT NOW IS: the
+        /// key hashes the config files (`lake-manifest.json` included), so a test that
+        /// writes one after the fixture's build must assert against THESE — the fixture's
+        /// snapshot (`self.key`, `self.shm_env_path`) names a row and a staging copy no
+        /// post-write resolve touches, and a never-persisted assert over the snapshot can
+        /// never fail. Linux-gated with its only callers (the non-UTF-8 manifest tests):
+        /// the fixture itself is `cfg(unix)`, so on macOS an unix-gated method with no
+        /// caller is a dead-code warning, a build failure under `-D warnings`.
+        #[cfg(target_os = "linux")]
+        fn current_key(&self) -> (String, PathBuf) {
+            let key = TurboStore::compute_lake_env_key(&self.dir);
+            let shm = lake_env_shm_path(&self.store, &key);
+            (key, shm)
+        }
+    }
+
+    /// A FRESH CLONE's resolve caches the project lib dir even though nothing is built
+    /// yet: the cache key (build epoch + project dir + config bytes) does not change when
+    /// the project builds, and `resolve_or_share_lake_env` serves the SQLite row first, so
+    /// a toolchain-only row from a pre-build spawn — whose every entry keeps validating —
+    /// would freeze until the lakefile changed. The fixture's own seeding assert covers
+    /// the spawn half (the unbuilt lib dir is on the spawned `LEAN_PATH`); this pin covers
+    /// the CACHED half. Red when the collector regrows an absent-dir early return, under
+    /// which the spawn omits the dir and the row freezes without it — that regression
+    /// surfaces FIRST as THIS fixture's seeding assert (a product failure, as its message
+    /// says). Only here: the built fixtures (`HealFixture::new`) pre-create the lib dir,
+    /// so their seeding spawns never meet an absent dir.
     #[cfg(unix)]
     #[test]
-    fn cached_lake_env_revalidates_project_lib_entries_on_every_hit() -> Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
-        let fixture_root = crate::pack::tests::session_fixture_root();
-        let dir = fixture_root.join(format!("lakeenv-reval-{}", crate::pack::next_tmp_id()));
-        fs::create_dir_all(dir.join(".lake/build/lib/lean"))?;
-        fs::create_dir_all(dir.join(".lake/packages"))?;
-        fs::create_dir_all(dir.join("caller/ext"))?;
-        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        fs::write(
-            dir.join("lakefile.toml"),
-            "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
-        )?;
-        fs::write(dir.join("App.lean"), "def appValue : Nat := 1\n")?;
-        let dir = dir.canonicalize()?;
-        let _env_guard = crate::pack::tests::env_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
-        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
-        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+    fn fresh_clone_spawn_caches_the_unbuilt_project_lib_dir() -> Result<()> {
+        let Some(fx) = HealFixture::fresh_clone("freshclone")? else {
             return Ok(());
-        }
-        let store = TurboStore::open(Some(&dir.join("store")))?;
-        let lib = dir.join(".lake/build/lib/lean");
-        let seeded = spawn_lake_env(&dir)?;
+        };
         assert!(
-            std::env::split_paths(&seeded["LEAN_PATH"]).any(|p| p == lib),
-            "fixture: the project lib dir is not on the seeded LEAN_PATH: {}",
-            seeded["LEAN_PATH"]
+            !fx.lib.is_dir(),
+            "fixture: the project lib dir must not exist yet (the fresh-clone shape)"
         );
-        for p in std::env::split_paths(&seeded["LEAN_PATH"]) {
+        let _ = fs::remove_file(&fx.shm_env_path);
+        let served = resolve_or_share_lake_env(&fx.store, &fx.dir, &fx.key)?;
+        assert!(
+            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == fx.lib),
+            "the served env must carry the unbuilt project lib dir: {}",
+            served["LEAN_PATH"]
+        );
+        let row = fx
+            .store
+            .get_lake_env(&fx.key, &fx.dir)?
+            .expect("the resolve cached a row");
+        assert!(
+            row.cache_form_map()["LEAN_PATH"]
+                .split(':')
+                .any(|e| Path::new(e) == fx.lib),
+            "the CACHED row must carry the unbuilt project lib dir: {:?}",
+            row.cache_form_map().get("LEAN_PATH")
+        );
+        Ok(())
+    }
+
+    /// The SHARED-MEMORY heal arm, pinned at its own tier: `HealFixture::plant` removes
+    /// the staging copy before poisoning the SQLite row, so every plant-family pin
+    /// exercises the DURABLE arm and an invalid staging copy had no direct pin. The plant
+    /// PARSES but fails the cache form (a relative `LEAN_PATH` entry): an UNPARSABLE copy
+    /// never reaches the shm validation arm at all (the parse `if let` skips it silently
+    /// and the fresh spawn's re-seed overwrites it), so this is the shape that drives the
+    /// shm DISCARD. It must be discarded (never served, never a permanent error) with the
+    /// resolve falling through to the fresh spawn, and the fresh arm re-seeds the staging
+    /// copy from the CHECKED map — best-effort by design (the fixture's own plant doc), so
+    /// the post-state accepts replaced OR removed, and only the planted invalid map
+    /// surviving would fail. The discard warning's text is covered end to end by the
+    /// lifecycle gate test, whose non-warning filter exists because that warning prints;
+    /// in-process the state transitions and the SERVED CONTENT are the pin.
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_shared_memory_copy_heals_to_a_miss() -> Result<()> {
+        let Some(fx) = HealFixture::new("shmheal")? else {
+            return Ok(());
+        };
+        let mut bad = fx.seeded.clone();
+        bad.insert("LEAN_PATH".to_string(), "relative/dir".to_string());
+        fs::write(&fx.shm_env_path, serde_json::to_vec(&bad)?)?;
+        let (env, hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        // `hit` is true only when the SQLITE tier answered (the shm and fresh arms both
+        // report false), so this rules out a durable row materializing — it cannot catch
+        // the shm copy being served. The SERVED-CONTENT asserts below carry that pin.
+        assert!(!hit, "no SQLite row exists, so no tier may answer as a durable hit");
+        // SERVED CONTENT, not only the flag: the fresh spawn's absolute lib dir is on
+        // the served path, and the planted relative entry is not.
+        assert!(
+            std::env::split_paths(&env["LEAN_PATH"]).any(|p| p == fx.lib),
+            "the resolve must fall through to a fresh spawn serving the project lib dir: {}",
+            env["LEAN_PATH"]
+        );
+        assert!(
+            !std::env::split_paths(&env["LEAN_PATH"]).any(|p| p == Path::new("relative/dir")),
+            "the planted relative entry must not be served: {}",
+            env["LEAN_PATH"]
+        );
+        match fs::read(&fx.shm_env_path) {
+            Ok(bytes) => {
+                let reseeded: HashMap<String, String> = serde_json::from_slice(&bytes)
+                    .expect("the re-seeded staging copy parses as the checked map");
+                assert_ne!(
+                    reseeded.get("LEAN_PATH").map(String::as_str),
+                    Some("relative/dir"),
+                    "the invalid staging copy must not survive the heal"
+                );
+            }
+            Err(_) => {
+                // Discarded, and the best-effort re-seed did not land: healed either way.
+            }
+        }
+        Ok(())
+    }
+
+    /// Control for the heal families: a clean seeded row is served as a hit, and the spawn
+    /// it came from emitted absolute entries only.
+    #[cfg(unix)]
+    #[test]
+    fn cached_lake_env_control_hit_serves_the_seeded_row() -> Result<()> {
+        let Some(fx) = HealFixture::new("heal-ctl")? else { return Ok(()) };
+        for p in std::env::split_paths(&fx.seeded["LEAN_PATH"]) {
             assert!(
                 p.is_absolute(),
                 "spawn_lake_env must emit absolute entries: {}",
                 p.display()
             );
         }
-        // Seed the SQLite cache directly, so no shared staging dir is written.
-        let key = TurboStore::compute_lake_env_key(&dir);
-        store.put_lake_env(&key, &seeded)?;
-        // Control: a clean cache hit is served.
-        let (served, hit) = resolve_lake_env(&store, &dir)?;
+        fx.plant(fx.seeded.clone())?;
+        let (served, hit) = resolve_lake_env(&fx.store, &fx.dir)?;
         assert!(hit, "the seeded env must be served from the SQLite cache");
         assert!(
-            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == lib),
+            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == fx.lib),
             "the clean cached entry must be served: {}",
             served["LEAN_PATH"]
         );
-        let mut raw = dir.as_os_str().as_bytes().to_vec();
-        raw.extend_from_slice(b"/lib_\xff");
-        let non_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+        Ok(())
+    }
+
+    /// A cached entry that has since become a symlink to a non-UTF-8 dir ends in a FAILING
+    /// resolve — the hit re-validates, the bad row is discarded, and the fresh spawn rejects
+    /// the project, which really is bad on disk — with the row read back absent, whether or
+    /// not the caller has a `LEAN_PATH` set. The user-visible half lives in
+    /// `tests/daemon_lifecycle.rs` (`eval_fails_closed_when_the_project_lake_env_does_not_resolve`).
+    /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name at
+    /// `create_dir_all`, so the plant itself cannot exist there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cached_lake_env_heals_a_symlinked_non_utf8_lib_entry() -> Result<()> {
+        let Some(fx) = HealFixture::new("heal-utf8")? else { return Ok(()) };
+        fx.plant(fx.seeded.clone())?;
+        fs::remove_dir(&fx.lib)?;
+        let non_utf8 =
+            symlink_to_non_utf8_dir(&fx.dir, b"lib_", ".lake/build/lib/lean")?;
         fs::create_dir_all(&non_utf8)?;
-        fs::remove_dir(&lib)?;
-        std::os::unix::fs::symlink(&non_utf8, &lib)?;
-        // With no caller LEAN_PATH: the cache hit itself re-validates and fails, naming the
-        // entry that stopped being usable.
-        let err = resolve_lake_env(&store, &dir)
-            .expect_err("the cached non-UTF-8 entry must be rejected with no caller LEAN_PATH");
+        // With no caller LEAN_PATH: fail-closed held, with the row healed away.
+        let err = resolve_lake_env(&fx.store, &fx.dir)
+            .expect_err("the project with a non-UTF-8 lib target must be rejected");
         let msg = format!("{err:#}");
-        assert!(msg.contains("project Lake env LEAN_PATH entry"), "{msg}");
         assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
-        // With a caller LEAN_PATH: same rejection.
-        std::env::set_var("LEAN_PATH", dir.join("caller/ext"));
-        let err = resolve_lake_env(&store, &dir)
-            .expect_err("with a caller LEAN_PATH the cached non-UTF-8 entry must be rejected");
+        assert!(
+            fx.store.get_lake_env(&fx.key, &fx.dir)?.is_none(),
+            "the invalid cached row must be discarded by the failed resolve"
+        );
+        // With a caller LEAN_PATH: the same rejection on a bad HIT. The bad row is
+        // re-planted first (the no-caller phase deleted it), so this exercises
+        // hit-validate-heal with a caller set, not only the fresh-spawn floor.
+        fx.plant(fx.seeded.clone())?;
+        std::env::set_var("LEAN_PATH", fx.dir.join("caller/ext"));
+        let err = resolve_lake_env(&fx.store, &fx.dir)
+            .expect_err("with a caller LEAN_PATH the bad project must still be rejected");
+        std::env::remove_var("LEAN_PATH");
         assert!(
             format!("{err:#}").contains("non-UTF8 LEAN_PATH is unsupported"),
             "{err:#}"
         );
-        std::env::remove_var("LEAN_PATH");
-        // A RELATIVE cached entry is rejected naming the entry and the real rule: the served
-        // env keeps the raw string, so no cwd could make the check honest.
-        let mut rel_env = seeded.clone();
+        assert!(
+            fx.store.get_lake_env(&fx.key, &fx.dir)?.is_none(),
+            "the caller-set heal must also discard the invalid row"
+        );
+        Ok(())
+    }
+
+    /// A RELATIVE cached `LEAN_PATH` entry — bad row, healthy disk — self-heals: the row is
+    /// discarded (a served env keeps its raw strings, so no cwd could make the check honest)
+    /// and a fresh spawn re-seeds the cache, so the resolve SUCCEEDS and the stored row is
+    /// absolute again. (Which check rejects the row first — the form check or the validator,
+    /// whose relative-entry messages share their wording — is an internal order this test
+    /// deliberately does not observe; the VALIDATOR's own message is pinned by
+    /// `serving_a_lake_env_validates_without_a_toolchain`.)
+    #[cfg(unix)]
+    #[test]
+    fn cached_lake_env_heals_a_relative_lean_path_entry() -> Result<()> {
+        let Some(fx) = HealFixture::new("heal-rel")? else { return Ok(()) };
+        let mut rel_env = fx.seeded.clone();
         rel_env.insert("LEAN_PATH".to_string(), "rel/lib".to_string());
-        store.put_lake_env(&key, &rel_env)?;
-        let err = resolve_lake_env(&store, &dir)
-            .expect_err("a relative cached entry must be rejected on the cache hit");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("project Lake env LEAN_PATH entry `rel/lib`"), "{msg}");
-        assert!(msg.contains("Lake env LEAN_PATH entry must be absolute"), "{msg}");
-        // A hit under a DELETED process cwd behaves like a miss: the project half reads no
-        // cwd, and an all-absolute caller LEAN_PATH merges without one too.
-        fs::remove_file(&lib)?;
-        fs::create_dir_all(&lib)?;
-        store.put_lake_env(&key, &seeded)?;
+        fx.plant(rel_env)?;
+        let (healed, healed_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            !healed_hit,
+            "the healed resolve must come from a fresh spawn, not the bad row"
+        );
+        assert!(
+            std::env::split_paths(&healed["LEAN_PATH"]).any(|p| p == fx.lib),
+            "the healed resolve must serve the project lib dir: {}",
+            healed["LEAN_PATH"]
+        );
+        let row = fx
+            .store
+            .get_lake_env(&fx.key, &fx.dir)?
+            .expect("the heal must re-seed the cache from the fresh spawn");
+        assert!(
+            std::env::split_paths(&row.cache_form_map()["LEAN_PATH"]).all(|p| p.is_absolute()),
+            "the re-seeded row must be absolute: {}",
+            row.cache_form_map()["LEAN_PATH"]
+        );
+        Ok(())
+    }
+
+    /// A hit under a DELETED process cwd survives it the way a miss does: the hit still
+    /// serves, because the project half reads no cwd, and an all-absolute caller
+    /// `LEAN_PATH` merges without one too.
+    #[cfg(unix)]
+    #[test]
+    fn cached_lake_env_hit_survives_a_deleted_cwd() -> Result<()> {
+        let Some(fx) = HealFixture::new("heal-cwd")? else { return Ok(()) };
+        fx.plant(fx.seeded.clone())?;
         let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
-        let doomed = dir.join("doomed-cwd");
+        let doomed = fx.dir.join("doomed-cwd");
         fs::create_dir_all(&doomed)?;
         std::env::set_current_dir(&doomed)?;
         fs::remove_dir(&doomed)?;
-        let served_res = resolve_lake_env(&store, &dir);
-        std::env::set_var("LEAN_PATH", dir.join("caller/ext"));
-        let served_caller_res = resolve_lake_env(&store, &dir);
+        let served_res = resolve_lake_env(&fx.store, &fx.dir);
+        std::env::set_var("LEAN_PATH", fx.dir.join("caller/ext"));
+        let served_caller_res = resolve_lake_env(&fx.store, &fx.dir);
         std::env::remove_var("LEAN_PATH");
+        // The remote read under the same deleted cwd: its anchor base is read once and
+        // tolerantly, so an all-absolute cached row still builds a real path — and its hit
+        // flag derives from the resolve SUCCEEDING, so a flag of true with a sentinel path
+        // cannot happen (the per-entry base read used to fail the whole build here while the
+        // flag still reported the row).
+        let remote_res = remote_lean_path_from_store(&fx.store, &fx.dir, true);
         drop(cwd_guard);
-        let (served, hit) = served_res?;
-        assert!(hit, "the restored env must be served from the cache under a deleted cwd");
+        let (remote_hit, remote_path) = remote_res?;
         assert!(
-            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == lib),
+            remote_hit,
+            "the checked row must count as a hit under a deleted cwd"
+        );
+        // Assert an entry ONLY the row carries: the remote builder's collector adds the
+        // project lib on its own, so `fx.lib` would pass even with the cached row ignored;
+        // the toolchain entry reaches the remote path only through the seeded row.
+        let row_only_entry = std::env::split_paths(&fx.seeded["LEAN_PATH"])
+            .find(|p| *p != fx.lib)
+            .expect("the seeded row carries a toolchain entry beside the project lib");
+        assert!(
+            remote_path.contains(row_only_entry.to_str().expect("fixture path is UTF-8")),
+            "the remote path must carry an entry only the cached ROW holds (the toolchain lib) under a deleted cwd: {remote_path}"
+        );
+        let (served, hit) = served_res?;
+        assert!(hit, "the seeded env must be served from the cache under a deleted cwd");
+        assert!(
+            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == fx.lib),
             "the absolute cached entry must survive a deleted cwd: {}",
             served["LEAN_PATH"]
         );
         let (served_caller, hit_caller) = served_caller_res?;
         assert!(hit_caller, "the caller-merge hit must also survive a deleted cwd");
         assert!(
-            std::env::split_paths(&served_caller["LEAN_PATH"]).any(|p| p == dir.join("caller/ext")),
+            std::env::split_paths(&served_caller["LEAN_PATH"])
+                .any(|p| p == fx.dir.join("caller/ext")),
             "an absolute caller entry must merge under a deleted cwd: {}",
             served_caller["LEAN_PATH"]
         );
         Ok(())
     }
 
+    /// The remote resolvers run the WHOLE project-dir rule (`absolute_project_dir`), not
+    /// only its `:` check: a RELATIVE spelling derives to the same absolute dir — and so
+    /// the same store KEY and the same path — the resolver side uses. A store read keyed
+    /// from the raw spelling would miss its own row while the impl walks the raw dir:
+    /// two spellings of one project inside one read.
+    #[cfg(unix)]
+    #[test]
+    fn remote_path_derives_a_relative_project_dir() -> Result<()> {
+        let Some(fx) = HealFixture::new("remote-rel")? else { return Ok(()) };
+        fx.plant(fx.seeded.clone())?;
+        let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
+        std::env::set_current_dir(fx.dir.parent().expect("the fixture dir has a parent"))?;
+        let rel = PathBuf::from(fx.dir.file_name().expect("the fixture dir has a name"));
+        let rel_res = remote_lean_path_from_store(&fx.store, &rel, true);
+        let abs_res = remote_lean_path_from_store(&fx.store, &fx.dir, true);
+        drop(cwd_guard);
+        let (rel_hit, rel_path) = rel_res?;
+        let (abs_hit, abs_path) = abs_res?;
+        assert!(abs_hit, "control: the absolute spelling must hit the seeded row");
+        assert!(
+            rel_hit,
+            "the RELATIVE spelling must hit the same row (one derivation rule for the key and the path)"
+        );
+        assert_eq!(
+            rel_path, abs_path,
+            "one project, one remote path, whatever the spelling"
+        );
+        Ok(())
+    }
+
+    /// A DECLARED dependency that is ABSENT on disk cannot poison the remote path,
+    /// whatever its name: the collector VALIDATES every entry and consults existence only
+    /// to pick a FAILING entry's disposition, so a `:`-carrying declared dir that does not
+    /// exist is skipped with the once warning — and once that dir EXISTS, the SAME entry
+    /// takes the hard arm, the declared rule being about dirs that would actually serve.
+    #[cfg(unix)]
+    #[test]
+    fn absent_declared_dir_with_a_bad_name_never_degrades_the_remote_path() -> Result<()> {
+        let Some(fx) = HealFixture::new("remote-absent")? else { return Ok(()) };
+        fs::write(
+            fx.dir.join("lake-manifest.json"),
+            r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"git","name":"bad:name","inherited":false,"scope":""}]}"#,
+        )?;
+        let lp = try_resolve_remote_lean_path(&fx.dir, None)?;
+        assert!(
+            lp.contains(fx.lib.to_str().expect("fixture path is UTF-8")),
+            "the remote path must keep serving the project lib beside an absent bad-name declared dir: {lp}"
+        );
+        // The EXISTING half: the remote path re-collects per call (nothing is persisted
+        // for it), so once the declared dir is really on disk the same entry runs the
+        // HARD arm — and the refusal names the dir, proving the manifest was parsed and
+        // the failure is the declared entry's, not a scan stray's.
+        fs::create_dir_all(fx.dir.join(".lake/packages/bad:name/.lake/build/lib/lean"))?;
+        let err = try_resolve_remote_lean_path(&fx.dir, None)
+            .expect_err("an EXISTING bad-name declared dir must fail the remote path hard");
+        assert!(
+            format!("{err:#}").contains("bad:name"),
+            "the hard refusal must name the declared dir: {err:#}"
+        );
+        Ok(())
+    }
+
+    /// A cached row whose `LD_LIBRARY_PATH` entry is RELATIVE heals the same way the
+    /// LEAN_PATH one does: the cache-form check runs on every path-list variable at the hit,
+    /// so SQLite cannot keep serving what the shared-memory promote would reject (the churn
+    /// case).
+    #[cfg(unix)]
+    #[test]
+    fn cached_lake_env_heals_a_relative_ld_entry() -> Result<()> {
+        let Some(fx) = HealFixture::new("heal-ld")? else { return Ok(()) };
+        let mut rel_ld = fx.seeded.clone();
+        rel_ld.insert("LD_LIBRARY_PATH".to_string(), "rel/lib".to_string());
+        fx.plant(rel_ld)?;
+        let (_, ld_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            !ld_hit,
+            "a relative cached LD_LIBRARY_PATH entry must heal to a fresh spawn, not serve as a hit"
+        );
+        let row = fx
+            .store
+            .get_lake_env(&fx.key, &fx.dir)?
+            .expect("the LD heal must re-seed the cache from the fresh spawn");
+        assert!(
+            std::env::split_paths(&row.cache_form_map()["LD_LIBRARY_PATH"])
+                .all(|p| p.is_absolute()),
+            "the re-seeded row's LD_LIBRARY_PATH must be absolute: {}",
+            row.cache_form_map()["LD_LIBRARY_PATH"]
+        );
+        Ok(())
+    }
+
+    /// An LD entry the LOADER would re-split on `;` heals too: ld.so treats `;` as a
+    /// separator like `:`, so `/abs;rel` is two loader entries (one relative) and the
+    /// cache-form check splits the way the consumer does (`path_list_separators`).
+    #[cfg(unix)]
+    #[test]
+    fn cached_lake_env_heals_a_semicolon_ld_entry() -> Result<()> {
+        let Some(fx) = HealFixture::new("heal-semi")? else { return Ok(()) };
+        let mut semi_ld = fx.seeded.clone();
+        semi_ld.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            format!("{};rel", fx.dir.display()),
+        );
+        fx.plant(semi_ld)?;
+        let (_, semi_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            !semi_hit,
+            "a cached LD entry the loader would split on ';' must heal, not serve as a hit"
+        );
+        Ok(())
+    }
+
+    /// Rows no spawn produces must not serve as permanent hits: `{}` (a foreign or truncated
+    /// row) deserializes fine, `validate_project_lean_path_entries` returns Ok on a missing
+    /// LEAN_PATH, and the shm tier skips empty maps — so without the form check's presence
+    /// rule the SQLite tier would serve such a row forever, the heal never firing. The same
+    /// presence-and-shape rule catches a keyless row, the fully empty row, and a row whose
+    /// value carries an EMPTY ELEMENT (`/a::/b`): Lean's own search-path parse keeps an
+    /// empty element, turning a module lookup through it into a relative path against the
+    /// cwd, and no spawn joins one.
+    #[cfg(unix)]
+    #[test]
+    fn cached_lake_env_heals_keyless_empty_and_empty_element_rows() -> Result<()> {
+        let Some(fx) = HealFixture::new("heal-keys")? else { return Ok(()) };
+        let mut keyless = fx.seeded.clone();
+        keyless.remove("LEAN_PATH");
+        fx.plant(keyless)?;
+        let (_, keyless_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            !keyless_hit,
+            "a cached row missing LEAN_PATH must heal to a fresh spawn, not serve as a hit"
+        );
+        let row = fx
+            .store
+            .get_lake_env(&fx.key, &fx.dir)?
+            .expect("the keyless heal must re-seed the cache from the fresh spawn");
+        for var in ["LEAN_PATH", "LEAN_SRC_PATH", "LD_LIBRARY_PATH"] {
+            assert!(
+                row.cache_form_map().get(var).is_some_and(|v| !v.is_empty()),
+                "the re-seeded row must carry a non-empty `{var}`"
+            );
+        }
+        // The fully EMPTY row, the exact shape a foreign writer's `{}` takes.
+        fx.plant(HashMap::new())?;
+        let (_, empty_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            !empty_hit,
+            "an empty cached row must heal to a fresh spawn, not serve as a hit"
+        );
+        // The EMPTY-ELEMENT row: present, non-empty value, every named entry absolute — only
+        // the empty element between the separators is wrong, and it must not serve.
+        let mut empty_element = fx.seeded.clone();
+        let lib_entry = fx.lib.display().to_string();
+        empty_element.insert("LEAN_PATH".to_string(), format!("{lib_entry}::{lib_entry}"));
+        fx.plant(empty_element)?;
+        let (_, element_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            !element_hit,
+            "a cached row with an empty LEAN_PATH element must heal, not serve as a hit"
+        );
+        // The FOREIGN-KEY row: well-formed path variables plus a key no spawn produces
+        // (`LD_PRELOAD` here — an injected loader, the hostile shape; a stale serve-time
+        // `LEAN_STACK_SIZE_KB` from an older version heals the same way).
+        // `check_cache_form` is the one gate between a planted row and the env that runs
+        // Lean, and the serve-side sanitize/apply overwrite only their OWN keys, so a
+        // tolerated foreign key would ride the served env untouched. The staging
+        // namespace is verified-private (0700, euid-owned), so this is the belt behind
+        // that wall.
+        let mut foreign = fx.seeded.clone();
+        foreign.insert("LD_PRELOAD".to_string(), "/x.so".to_string());
+        fx.plant(foreign)?;
+        let (_, foreign_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            !foreign_hit,
+            "a cached row carrying a key no spawn produces must heal, not serve as a hit"
+        );
+        // The one legitimate EMPTY: a present-but-empty LD_LIBRARY_PATH VALUE is a real
+        // spawn product (a checkout whose every candidate LD dir the gate drops joins an
+        // empty part list), so such a row SERVES as a hit instead of healing — the heal is
+        // for what no spawn produces, and this is not that.
+        let mut empty_ld = fx.seeded.clone();
+        empty_ld.insert("LD_LIBRARY_PATH".to_string(), String::new());
+        fx.plant(empty_ld)?;
+        let (_, empty_ld_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            empty_ld_hit,
+            "a present-but-empty LD_LIBRARY_PATH is a spawn product and must serve as a hit"
+        );
+        Ok(())
+    }
+
+    /// A project dir carrying `;` spawns: Lean splits only on `:`, so its LEAN_PATH entries
+    /// serve whole, while every `LD_LIBRARY_PATH` push derived from it is DROPPED one by one
+    /// (ld.so splits on `;` too, so such an entry would fragment into a relative tail) —
+    /// instead of the whole resolve failing, which is what `:` still does at the front door
+    /// (`absolute_project_dir_never_returns_relative` pins that half).
+    #[cfg(unix)]
+    #[test]
+    fn spawn_keeps_lean_path_and_drops_ld_entries_under_a_semicolon_project() -> Result<()> {
+        let Some(fx) = HealFixture::new("semi;proj")? else { return Ok(()) };
+        assert!(
+            fx.dir.display().to_string().contains(';'),
+            "fixture: the project path must carry a `;`"
+        );
+        assert!(
+            std::env::split_paths(&fx.seeded["LEAN_PATH"]).any(|p| p == fx.lib),
+            "the `;` project's own lib entry must stay on LEAN_PATH: {}",
+            fx.seeded["LEAN_PATH"]
+        );
+        assert!(
+            !fx.seeded["LD_LIBRARY_PATH"].contains(';'),
+            "every `;`-carrying LD entry must be dropped, not served to the loader: {}",
+            fx.seeded["LD_LIBRARY_PATH"]
+        );
+        // The toolchain's own LD entries survive the drop: only the unforwardable ones go.
+        assert!(
+            !fx.seeded["LD_LIBRARY_PATH"].is_empty(),
+            "the drop must not empty the toolchain LD entries"
+        );
+        // The resolve-level pin: the `;` project's spawn product must RESOLVE end to end —
+        // its cache form is valid even where the drop empties a variable — and the row that
+        // resolve persisted must serve the next resolve as a SQLite hit. (No resolve has run
+        // yet, so no staging copy exists — the seeding spawn writes none; only a resolve's
+        // fresh arm does — and the remove is a belt that makes the fresh-spawn arm provable.)
+        let _ = fs::remove_file(&fx.shm_env_path);
+        let (served, first_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            !first_hit,
+            "the `;` project's first resolve is a fresh spawn, not a hit"
+        );
+        assert!(
+            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == fx.lib),
+            "the `;` project's fresh resolve must serve its lib entry: {}",
+            served["LEAN_PATH"]
+        );
+        let (_, second_hit) = resolve_lake_env(&fx.store, &fx.dir)?;
+        assert!(
+            second_hit,
+            "the `;` project's persisted row must serve the second resolve as a hit"
+        );
+        Ok(())
+    }
+
+    /// The real serve half, for toolchain-free pinning: the project-entry validation, then
+    /// the serve body (`finish_serve_untied`, the SHARED body `into_served` runs), not a
+    /// hand-built copy that could drift from it. A real hit ALSO runs `check_cache_form`
+    /// before and the toolchain sanitize between — the form check is pinned by the heal
+    /// tests and the sanitize (which needs a toolchain) by the cached-tools test, so this
+    /// helper deliberately carries neither.
+    fn serve(env_map: &mut HashMap<String, String>) -> Result<()> {
+        let caller = crate::module_builder::caller_lean_path_utf8()?;
+        let pairs = validate_project_lean_path_entries(env_map)?;
+        finish_serve_untied(env_map, &pairs, caller.as_deref())
+    }
+
     /// The serve validation is pure filesystem logic, so it is pinned with no toolchain: the
     /// absolute rule, the symlink-to-non-UTF-8 rejection, the nearest-existing-ancestor walk
     /// for an unbuilt leaf, and the deleted-cwd tolerance of both halves.
-    #[cfg(unix)]
+    /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name at
+    /// `create_dir_all`, so the plant itself cannot exist there.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn serve_lake_env_validates_without_a_toolchain() -> Result<()> {
+    fn serving_a_lake_env_validates_without_a_toolchain() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
         // Bound before the env lock: `session_fixture_root` takes that lock on first use,
         // and a fixture under the SHARED temp dir races the audit_spec tests, which point
@@ -488,25 +1108,30 @@ mod check_ownership {
             "LEAN_PATH".to_string(),
             good.to_string_lossy().into_owned(),
         )]);
-        serve_lake_env(&mut env)?;
+        serve(&mut env)?;
         assert_eq!(env["LEAN_PATH"], good.to_string_lossy());
         // A relative entry is rejected naming the rule, caller LEAN_PATH or not.
         let mut env = HashMap::from([("LEAN_PATH".to_string(), "rel/lib".to_string())]);
-        let msg = format!("{:#}", serve_lake_env(&mut env).expect_err("relative must fail"));
+        let msg = format!("{:#}", serve(&mut env).expect_err("relative must fail"));
         assert!(msg.contains("Lake env LEAN_PATH entry must be absolute"), "{msg}");
         assert!(msg.contains("`rel/lib`"), "{msg}");
+        // ... and WITH a caller LEAN_PATH set: the project half validates before the caller
+        // merge, so an absolute caller entry cannot paper over a relative project entry.
+        std::env::set_var("LEAN_PATH", dir.join("caller"));
+        let mut env = HashMap::from([("LEAN_PATH".to_string(), "rel/lib".to_string())]);
+        let res = serve(&mut env);
+        std::env::remove_var("LEAN_PATH");
+        let msg = format!("{:#}", res.expect_err("relative must fail with a caller set"));
+        assert!(msg.contains("Lake env LEAN_PATH entry must be absolute"), "{msg}");
         // A symlink to a non-UTF-8 dir is rejected.
-        let mut raw = dir.as_os_str().as_bytes().to_vec();
-        raw.extend_from_slice(b"/bad_\xff");
-        let non_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+        let non_utf8 = symlink_to_non_utf8_dir(&dir, b"bad_", "link")?;
         fs::create_dir_all(&non_utf8)?;
         let link = dir.join("link");
-        std::os::unix::fs::symlink(&non_utf8, &link)?;
         let mut env = HashMap::from([(
             "LEAN_PATH".to_string(),
             link.to_string_lossy().into_owned(),
         )]);
-        let msg = format!("{:#}", serve_lake_env(&mut env).expect_err("bad symlink must fail"));
+        let msg = format!("{:#}", serve(&mut env).expect_err("bad symlink must fail"));
         assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
         // An entry whose leaf is NOT built yet, behind the same symlink, is rejected through
         // its nearest existing ancestor instead of passing on the canonicalize failure.
@@ -515,7 +1140,7 @@ mod check_ownership {
             "LEAN_PATH".to_string(),
             unbuilt.to_string_lossy().into_owned(),
         )]);
-        let msg = format!("{:#}", serve_lake_env(&mut env).expect_err("unbuilt leaf must fail"));
+        let msg = format!("{:#}", serve(&mut env).expect_err("unbuilt leaf must fail"));
         assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
         // A DANGLING symlink to a non-UTF-8 target is rejected too: nothing on the entry's
         // path exists to canonicalize, so each missing component's own symlink target is
@@ -533,7 +1158,7 @@ mod check_ownership {
         )]);
         let msg = format!(
             "{:#}",
-            serve_lake_env(&mut env).expect_err("a dangling non-UTF-8 symlink must fail")
+            serve(&mut env).expect_err("a dangling non-UTF-8 symlink must fail")
         );
         assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
         // A MULTI-HOP dangling chain: the entry's first missing component is a symlink whose
@@ -553,7 +1178,7 @@ mod check_ownership {
         )]);
         let msg = format!(
             "{:#}",
-            serve_lake_env(&mut env).expect_err("a multi-hop dangling chain must fail")
+            serve(&mut env).expect_err("a multi-hop dangling chain must fail")
         );
         assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
         // Both halves tolerate a deleted cwd when every entry is absolute: the project half
@@ -568,7 +1193,7 @@ mod check_ownership {
             "LEAN_PATH".to_string(),
             good.to_string_lossy().into_owned(),
         )]);
-        let res = serve_lake_env(&mut env);
+        let res = serve(&mut env);
         std::env::remove_var("LEAN_PATH");
         drop(cwd_guard);
         res?;
@@ -580,29 +1205,1126 @@ mod check_ownership {
         Ok(())
     }
 
-    /// `merge_caller_lean_path` is a no-op without caller LEAN_PATH entries, as it was before
-    /// this change: envs outside the resolvers were validated when they were built, and a
-    /// caller that never merges must not start paying the walk or get the sentinel for it.
-    /// With caller entries set, the serve validation runs and a failure is the sentinel.
+    /// A failed serve leaves the map untouched. Phase 1 drives the `serve` helper's
+    /// sequence (the resolver tiers' — caller read, validation, the serve body — minus the
+    /// form check and the sanitize the helper's doc names) over
+    /// a map with a bad entry: it errors in VALIDATION, naming the rejected entry, before
+    /// the serve body is ever reached — the validator takes the map by shared reference,
+    /// so "untouched" holds there by construction and the pin is the error and its naming,
+    /// not an untouched assert that cannot fail. Phase 2 drives the serve body itself
+    /// (`finish_serve_untied`; the consuming `into_served` leaves no map to inspect after
+    /// a failure) into a failing merge and pins ITS whole-or-nothing contract, with a
+    /// stack sentinel making the empty-map assert discriminating.
     #[test]
-    fn merge_caller_lean_path_is_a_noop_without_caller_entries() -> Result<()> {
+    fn a_failed_serve_leaves_the_map_untouched() -> Result<()> {
         let _env_guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
         let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
-        // Even a bogus relative entry is left alone when the caller has no LEAN_PATH: the
-        // no-op must not validate.
         let mut env = HashMap::from([("LEAN_PATH".to_string(), "rel/bogus".to_string())]);
-        merge_caller_lean_path(&mut env);
-        assert_eq!(env["LEAN_PATH"], "rel/bogus");
-        // With a caller LEAN_PATH set, the same env fails validation and becomes the sentinel.
+        // With a caller LEAN_PATH set, this env fails validation, naming the rejected
+        // entry (the VALIDATOR's message; its exact wording is pinned by
+        // `serving_a_lake_env_validates_without_a_toolchain` — the lake-entry rule's
+        // relative text shares the "must be absolute" phrase, so this assert deliberately
+        // checks the entry and the phrase, not which of the two produced it).
         std::env::set_var("LEAN_PATH", std::env::temp_dir());
-        merge_caller_lean_path(&mut env);
+        let err = serve(&mut env).expect_err("a relative cached entry was served");
         std::env::remove_var("LEAN_PATH");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("must be absolute") && msg.contains("`rel/bogus`"),
+            "{msg}"
+        );
+        // The untouched contract covers the KEY itself: a map with NO `LEAN_PATH` must not
+        // gain an empty one from a failing serve. The merge's old `entry().or_default()`
+        // ran BEFORE its fallible caller loop, and exactly this phase minted the key. The
+        // merge is driven DIRECTLY (the serve body with a hand-made caller value), because
+        // in the full serve sequence the caller read itself
+        // (`caller_lean_path_utf8`) fails first under the deleted cwd and the merge — the
+        // code this phase pins — is never reached. The deleted cwd is what makes the
+        // relative entry's ANCHOR fail, inside the caller loop, after where the early
+        // insert used to sit.
+        //
+        // The empty-map assert covers the per-process halves by the KEY's absence:
+        // `apply_lean_stack_size` inserts unconditionally, so a serve that applied those
+        // halves despite the failing merge would mint `LEAN_STACK_SIZE_KB` whatever its
+        // value. The scoped override only pins WHICH value this process would read.
+        let _restore_stack = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "777777");
+        let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
+        let doomed = std::env::temp_dir().join(format!(
+            "turbo_keyless_serve_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&doomed)?;
+        std::env::set_current_dir(&doomed)?;
+        fs::remove_dir(&doomed)?;
+        let mut keyless: HashMap<String, String> = HashMap::new();
+        let keyless_res = finish_serve_untied(&mut keyless, &[], Some("rel/keyless-bogus"));
+        drop(cwd_guard);
+        keyless_res.expect_err("a relative caller entry under a deleted cwd was served");
+        assert!(
+            keyless.is_empty(),
+            "a failing merge must leave the keyless map empty — no LEAN_PATH key, no per-process halves: {keyless:?}"
+        );
+        Ok(())
+    }
+
+    /// The cache stores the RAW resolved env, never the caller-merged one: a cold-cache run
+    /// with a caller `LEAN_PATH` must not make a later no-caller run serve the caller's dir
+    /// as if the project owned it. The fresh arm persists before the merge, so the SQLite row
+    /// read back carries no caller entry, and the next (no-caller) resolve is a hit that
+    /// serves without it.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_or_share_caches_the_raw_env_not_the_caller_merged_one() -> Result<()> {
+        let Some(fx) = HealFixture::with_extra_unsets("rawput", &["LEAN_STACK_SIZE_KB"])? else {
+            return Ok(());
+        };
+        let (store, key, dir) = (&fx.store, &fx.key, &fx.dir);
+        let caller_dir = dir.join("caller/ext");
+        // No resolve has run yet, so neither store holds anything: the seeding spawn writes
+        // no SQLite row and no staging copy (only a resolve's fresh arm writes the copy).
+        // The remove is a belt that makes the fresh-spawn arm this test pins provable.
+        let _ = fs::remove_file(&fx.shm_env_path);
+        assert!(
+            store.get_lake_env(key, dir)?.is_none(),
+            "fixture: the first resolve must start from an empty cache"
+        );
+        std::env::set_var("LEAN_PATH", &caller_dir);
+        let served = resolve_or_share_lake_env(store, dir, key)?;
+        std::env::remove_var("LEAN_PATH");
+        assert!(
+            std::env::split_paths(&served["LEAN_PATH"]).any(|p| p == caller_dir),
+            "fixture: the caller entry must be merged into the served env: {}",
+            served["LEAN_PATH"]
+        );
+        let row = store
+            .get_lake_env(key, dir)?
+            .expect("the fresh resolve must store the raw env");
+        assert!(
+            !std::env::split_paths(&row.cache_form_map()["LEAN_PATH"]).any(|p| p == caller_dir),
+            "the stored env must not carry the caller entry: {}",
+            row.cache_form_map()["LEAN_PATH"]
+        );
+        let served2 = resolve_or_share_lake_env(store, dir, key)?;
+        assert!(
+            !std::env::split_paths(&served2["LEAN_PATH"]).any(|p| p == caller_dir),
+            "a no-caller hit must not serve the earlier caller's entry: {}",
+            served2["LEAN_PATH"]
+        );
+        // LEAN_STACK_SIZE_KB is per process, the same contract: the stored row carries none,
+        // and a hit serves THIS process's override (or the default), never a value frozen by
+        // whichever process spawned first.
+        assert!(
+            !row.cache_form_map().contains_key("LEAN_STACK_SIZE_KB"),
+            "the stored env must not carry the per-process stack size"
+        );
         assert_eq!(
-            env["LEAN_PATH"],
-            crate::module_builder::INVALID_LEAN_PATH_SENTINEL
+            served2.get("LEAN_STACK_SIZE_KB").map(String::as_str),
+            Some(crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB),
+            "with no override the serve must apply the default stack size"
+        );
+        let _restore_stack2 = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "999999");
+        let served3 = resolve_or_share_lake_env(store, dir, key)?;
+        assert_eq!(
+            served3.get("LEAN_STACK_SIZE_KB").map(String::as_str),
+            Some("999999"),
+            "a hit must serve this process's stack-size override, not a cached value"
+        );
+        // The two-tier resolver's hit flag agrees with the row the asserts above proved: the
+        // same stored row served again reads as a hit.
+        let (served4, hit4) = resolve_lake_env(store, dir)?;
+        assert!(hit4, "a stored row must read as a SQLite hit");
+        assert_eq!(
+            served4.get("LEAN_STACK_SIZE_KB").map(String::as_str),
+            Some("999999"),
+            "the flagged hit serves this process's override too"
+        );
+        // A row that CARRIES a stack value is outside the cache form's key set, so it
+        // HEALS to a fresh spawn like any foreign-key row (CACHE_FORM_KEYS: the
+        // serve-time override would mask the stale VALUE, but a tolerated foreign key
+        // is exactly what the allowlist exists to end, and healing once beats carrying
+        // an unvalidated value forever). The served map still carries THIS process's
+        // override — from the serve-time insert, never from the planted row — and the
+        // re-seeded row carries no stack key at all. The staging COPY from the serves
+        // above goes first: it is healthy (no stack key), the resolver would serve it
+        // once the planted SQLite row heals, and its promotion re-seeds the row — every
+        // assert below would pass with no fresh spawn, pinning nothing about the
+        // spawn-heal this phase exists for.
+        let _ = fs::remove_file(&fx.shm_env_path);
+        let mut stale = row.cache_form_map().clone();
+        stale.insert("LEAN_STACK_SIZE_KB".to_string(), "1".to_string());
+        store.put_lake_env_raw_for_tests(key, &serde_json::to_string(&stale)?)?;
+        let (served5, hit5) = resolve_lake_env(store, dir)?;
+        assert!(
+            !hit5,
+            "a row carrying a key outside the cache form must heal, not serve as a hit"
+        );
+        assert_eq!(
+            served5.get("LEAN_STACK_SIZE_KB").map(String::as_str),
+            Some("999999"),
+            "the healed serve carries this process's override, never the planted value"
+        );
+        let reseeded = store
+            .get_lake_env(key, dir)?
+            .expect("the heal must re-seed the cache from the fresh spawn");
+        assert!(
+            !reseeded.cache_form_map().contains_key("LEAN_STACK_SIZE_KB"),
+            "the re-seeded row must not carry the per-process stack size"
+        );
+        Ok(())
+    }
+
+    /// A build with the daemon DISABLED still writes the project's env row: the post-build
+    /// resolve (`resolve_and_warm_after_build`) is the cache's WRITE path, not merely the
+    /// warm's input, so gating the whole step on the daemon — the shape the warm site first
+    /// shipped with — silently starves every store-backed read that expects the row (the
+    /// remote checkers, the next build's hit). Only the warm itself is daemon-gated.
+    #[cfg(unix)]
+    #[test]
+    fn build_warm_resolve_writes_the_cache_with_the_daemon_disabled() -> Result<()> {
+        let Some(mut fx) = HealFixture::new("warmres")? else {
+            return Ok(());
+        };
+        let _no_daemon = crate::pack::tests::ScopedEnvVar::set("TURBO_LEAN_NO_DAEMON", "1");
+        assert!(
+            crate::zygote::daemon_disabled(),
+            "fixture: the daemon must read disabled"
+        );
+        // No resolve has run yet, so neither store holds anything (the seeding spawn writes
+        // neither; only a resolve's fresh arm writes the staging copy — the remove is a
+        // belt): prove the empty start, run the post-build step, read the row back.
+        let _ = fs::remove_file(&fx.shm_env_path);
+        assert!(
+            fx.store.get_lake_env(&fx.key, &fx.dir)?.is_none(),
+            "fixture: the cache must start empty"
+        );
+        resolve_and_warm_after_build(&mut fx.store, &fx.dir);
+        assert!(
+            fx.store.get_lake_env(&fx.key, &fx.dir)?.is_some(),
+            "a daemon-disabled build must still leave the env row for the store-backed readers"
+        );
+        Ok(())
+    }
+
+    /// The import-hash belt for a DEGRADED search key: a resolve that produced no usable
+    /// search dirs mints a prefixed key, and the hash consumer adds a per-CALL entry to
+    /// every list it returns under one, so two import-blind computations — even two sharing
+    /// ONE memoized degraded key — never produce the same hash list and can never hit a
+    /// stored one. A healthy key over the same inputs stays stable (the control).
+    #[test]
+    fn degraded_search_key_results_never_collide() {
+        // The hash family can read the process env on some paths; the same preamble as the
+        // other env-touching tests keeps a sibling's planted caller LEAN_PATH (one phase
+        // plants a non-UTF-8 one) from reaching the control computations.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let mut stat_memo = HashMap::new();
+        let mut valid = HashSet::new();
+        let degraded = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason");
+        let dir = Path::new("/nonexistent-degraded-project");
+        let compute = |src: &str,
+                       key: &str,
+                       sm: &mut HashMap<PathBuf, Option<crate::zygote::OleanFileStatSig>>,
+                       vc: &mut std::collections::HashSet<(PathBuf, String, String)>| {
+            compute_imported_olean_interface_hashes_with_precomputed_env(
+                src, dir, &[], key, &None, None, sm, vc,
+            )
+        };
+        let one = compute("import App\n", &degraded, &mut stat_memo, &mut valid);
+        let two = compute("import App\n", &degraded, &mut stat_memo, &mut valid);
+        assert!(
+            one.iter().any(|e| e.contains(INVALID_SEARCH_DIRS_PREFIX)),
+            "a degraded key's list must carry the belt entry: {one:?}"
+        );
+        assert_ne!(
+            one, two,
+            "two import-blind computations under one degraded key must never collide"
+        );
+        // Control: a healthy (prefix-free) key over the same inputs is stable call to call.
+        let ctl1 = compute("import App\n", "", &mut stat_memo, &mut valid);
+        let ctl2 = compute("import App\n", "", &mut stat_memo, &mut valid);
+        assert_eq!(ctl1, ctl2, "control: a healthy key must stay deterministic");
+        // The import-free exception: a source with no imports AT ALL consults no search
+        // dir, so under the SAME degraded key its list is STABLE and carries no belt
+        // entry. Only a `prelude` source qualifies: an ordinary module-less source
+        // carries Lean's implicit `Init` import (parse_header_info injects it), consults
+        // the search dirs for it, and stays belted by design.
+        let free1 = compute("prelude\ndef x : Nat := 1\n", &degraded, &mut stat_memo, &mut valid);
+        let free2 = compute("prelude\ndef x : Nat := 1\n", &degraded, &mut stat_memo, &mut valid);
+        assert_eq!(
+            free1, free2,
+            "an import-free source must stay reusable under a degraded key"
+        );
+        assert!(
+            !free1.iter().any(|e| e.contains(INVALID_SEARCH_DIRS_PREFIX)),
+            "an import-free list must carry no belt entry: {free1:?}"
+        );
+        // The MODULE arm belts too: a `module` source with imports folds through its own
+        // arm, whose result rides the same `finish` wrap, so a degraded key belts it like
+        // the non-module walk — and two such computations never collide.
+        let mod1 = compute("module\nimport App\n", &degraded, &mut stat_memo, &mut valid);
+        let mod2 = compute("module\nimport App\n", &degraded, &mut stat_memo, &mut valid);
+        assert!(
+            mod1.iter().any(|e| e.contains(INVALID_SEARCH_DIRS_PREFIX)),
+            "a degraded key must belt the module arm's list too: {mod1:?}"
+        );
+        assert_ne!(
+            mod1, mod2,
+            "two module-arm computations under one degraded key must never collide"
+        );
+        // The import-free exception covers a MODULE as well — the reason the exception
+        // sits ABOVE the module arm: an import-free (prelude) module consults no search
+        // dir either, so its list stays stable and unbelted under the same degraded key.
+        let pm1 = compute("module\nprelude\ndef x : Nat := 1\n", &degraded, &mut stat_memo, &mut valid);
+        let pm2 = compute("module\nprelude\ndef x : Nat := 1\n", &degraded, &mut stat_memo, &mut valid);
+        assert_eq!(
+            pm1, pm2,
+            "an import-free module must stay reusable under a degraded key"
+        );
+        assert!(
+            !pm1.iter().any(|e| e.contains(INVALID_SEARCH_DIRS_PREFIX)),
+            "an import-free module's list must carry no belt entry: {pm1:?}"
+        );
+    }
+
+    /// A caller entry the FILTER drops (not a dir on disk) must not degrade the
+    /// computation even when its conversion would fail: the entry is anchored by a PLAIN
+    /// cwd join with no validation, the accept test runs on the joined path BEFORE any
+    /// fallible conversion, and only an ACCEPTED entry pays the conversion. A stale
+    /// caller `LEAN_PATH` entry (a symlink into a non-UTF-8 dir with a missing leaf,
+    /// absolute or relative) therefore costs nothing instead of flipping the whole
+    /// resolve to its fail-closed key, while the last phase pins the fail-closed side:
+    /// an EXISTING dir whose conversion fails would have served, and degrades the key.
+    /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name at
+    /// `create_dir_all`, so the plant itself cannot exist there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropped_caller_entry_never_degrades_the_search_key() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let base = fixture_root.join(format!("dropped-entry-{}", crate::pack::next_tmp_id()));
+        let bad_dir = base.join(std::ffi::OsStr::from_bytes(b"bad-\xff-dir"));
+        fs::create_dir_all(&bad_dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&bad_dir, &link)?;
+        let entry = link.join("missing-leaf");
+        // Control first: the planted entry's conversion really does fail (otherwise this
+        // pin would pass under either order). The entry is ABSOLUTE and not a dir on disk,
+        // so the accepts-first order is what admits it: the plain cwd join anchors it with
+        // no validation, the accept filter drops it as not-a-dir, and the fallible
+        // conversion never runs for a dropped entry at all.
+        assert!(
+            crate::module_builder::path_to_utf8_lean_path_entry(&entry).is_err(),
+            "control: the planted entry's conversion must fail (its symlink chain ends in a non-UTF-8 dir)"
+        );
+        assert!(
+            entry.is_absolute() && !entry.is_dir(),
+            "control: the planted entry must be the dropped-anyway shape (absolute, not a dir)"
+        );
+        let entry_str = entry.to_str().expect("the entry SPELLING itself is UTF-8");
+        let (dirs, key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(entry_str));
+        assert!(
+            degraded_search_reason(&key).is_none(),
+            "an entry the filter drops must not degrade the key: {key}"
+        );
+        assert!(
+            !dirs.iter().any(|d| d == &entry),
+            "the dropped entry must not be served either: {dirs:?}"
+        );
+        // A RELATIVE dropped entry pins the order from its other flank: the plain cwd
+        // join anchors it with no validation, the joined path is not a dir, and the
+        // accept filter drops it before the conversion could reject its relative
+        // spelling — the key stays healthy. (Under the old convert-first order the
+        // `Relative` rejection fired before the drop filter and degraded the key.)
+        let rel_entry = format!("turbo-dropped-rel-{}", crate::pack::next_tmp_id());
+        let (rel_dirs, rel_key, _) = resolve_olean_search_dirs_and_tc(Path::new(""), Some(&rel_entry));
+        assert!(
+            degraded_search_reason(&rel_key).is_none(),
+            "a relative entry the filter drops must not degrade the key: {rel_key}"
+        );
+        assert!(
+            !rel_dirs.iter().any(|d| d.ends_with(&rel_entry)),
+            "the dropped relative entry must not be served either: {rel_dirs:?}"
+        );
+        // The order's LIMIT, pinned from the fail-closed side: an EXISTING dir passes the
+        // accept filter, so it DOES pay the conversion, and that failure must degrade the
+        // key — a live dir would have served, and an order that dropped it silently would
+        // lose a real caller dir from the search set while the key stayed healthy.
+        let existing = link.join("existing");
+        fs::create_dir_all(bad_dir.join("existing"))?;
+        assert!(
+            existing.is_dir()
+                && crate::module_builder::path_to_utf8_lean_path_entry(&existing).is_err(),
+            "control: the existing entry must be a dir whose conversion fails"
+        );
+        let existing_str = existing.to_str().expect("the entry SPELLING itself is UTF-8");
+        let (_, degraded_key, _) =
+            resolve_olean_search_dirs_and_tc(Path::new(""), Some(existing_str));
+        assert!(
+            degraded_search_reason(&degraded_key).is_some(),
+            "an existing dir whose conversion fails must degrade the key, never silently drop: {degraded_key}"
+        );
+        Ok(())
+    }
+
+    /// The degrade reason parse's contract, pinned against the mint shapes: DETECTION is
+    /// the marker alone (an invented reason still detects, named as the explicit
+    /// unknown — the fail-closed direction, since a detector that only knew the
+    /// allowlist would read an unknown-reason degrade as healthy and persist it under
+    /// an unreadable key), the known tags round-trip as themselves off both the bare
+    /// key and the belt-entry shape, and an unmarked string is the only None.
+    #[test]
+    fn degrade_reason_names_known_tags_and_detects_unknown_ones() {
+        for tag in KNOWN_DEGRADE_REASONS {
+            let key = format!("{INVALID_SEARCH_DIRS_PREFIX}:{tag}");
+            assert_eq!(degraded_search_reason(&key), Some(tag), "bare key: {key}");
+            let belt = format!("{key}:feed-1:call0");
+            assert_eq!(degraded_search_reason(&belt), Some(tag), "belt entry: {belt}");
+        }
+        let foreign = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
+        assert_eq!(
+            degraded_search_reason(&foreign),
+            Some(UNKNOWN_DEGRADE_REASON),
+            "an unknown reason must detect, never read healthy"
+        );
+        assert!(hashes_carry_degraded_entry(std::slice::from_ref(&foreign)));
+        assert_eq!(
+            hashes_degrade_reason(std::slice::from_ref(&foreign)),
+            Some(UNKNOWN_DEGRADE_REASON)
+        );
+        let bare_marker = INVALID_SEARCH_DIRS_PREFIX.to_string();
+        assert_eq!(
+            degraded_search_reason(&bare_marker),
+            Some(UNKNOWN_DEGRADE_REASON),
+            "a reasonless marker is still a detection"
+        );
+        assert_eq!(degraded_search_reason("abc123"), None);
+        assert!(!hashes_carry_degraded_entry(&["abc123".to_string()]));
+        assert_eq!(hashes_degrade_reason(&["abc123".to_string()]), None);
+    }
+
+    /// The trusted stock-lake guard's fallback is TYPED, pinned on the error typing both
+    /// ways: the static model's refusal of a config it READ fine carries
+    /// `UnmodeledLakeConfig` (the only class the guard lets fall back to stock lake with
+    /// a warning), while an I/O failure reading the same file carries its `io::Error`
+    /// and NOT the marker — the fatal class, since classing a read failure as
+    /// "unmodelable" would hand lake the workspace exactly when nothing could check it.
+    #[cfg(unix)]
+    #[test]
+    fn unmodeled_config_marker_types_the_stock_lake_fallback() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        // Serialized with the env-touching tests: the resolver reads
+        // TURBO_LEAN_STRICT_TOOLCHAIN, which other tests set under this lock.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo-unmodeled-{}-{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&tmp)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(tmp.clone());
+        fs::write(tmp.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            tmp.join("lakefile.toml"),
+            "name = \"app\"\nzzz_unknown_key = 1\n",
+        )?;
+        let root = tmp.canonicalize()?;
+        // The marker IS the error and its Display is the refusal message, so `{}` and
+        // `{:#}` both read the specific text with no generic trailer, while
+        // `anyhow::Error::downcast_ref` — which walks context AND root — finds the
+        // type. The read stays the downcast either way: a context-attached value is
+        // NEVER a `chain()` item, so a `chain()`-based reader compiles, looks right,
+        // and silently depends on which end the marker sits at. That is the
+        // anyhow-context lesson this test pins alongside the guard's own match arm.
+        let marker_in = |e: &anyhow::Error| {
+            e.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>()
+                .is_some()
+        };
+        let err = crate::module_builder::resolve_project_config(&root)
+            .expect_err("an unknown top-level lakefile key must refuse");
+        assert!(
+            marker_in(&err),
+            "the model's refusal must carry the typed marker: {err:#}"
+        );
+        // The plain-display pin: the marker carries the message, so `{}` names the
+        // SPECIFIC refusal — a context-attached marker would make the generic marker
+        // line the whole plain display, and the guard's once-warning (and any consumer
+        // doing .contains on the message) would lose the cause.
+        assert!(
+            err.to_string().contains("zzz_unknown_key")
+                && err.to_string().contains("fail-closed static Lake config gate"),
+            "plain display must keep the specific refusal text: {err}"
+        );
+        // The lakefile.lean flank: a `.lean` config the model cannot represent (a
+        // dynamic construct on the root package — `macro` is on the forbidden-token
+        // list, and the root fails closed on it) is the SAME fallback class as the
+        // unknown TOML key. The marker must reach the `.lean` parse path too, or a
+        // trusted project on a rich lakefile.lean loses its one build path.
+        let lean_proj = tmp.join("leanproj");
+        fs::create_dir_all(&lean_proj)?;
+        fs::write(lean_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            lean_proj.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app\nmacro \"mk\" : command => cmd\n",
+        )?;
+        let lean_err = crate::module_builder::resolve_project_config(&lean_proj.canonicalize()?)
+            .expect_err("a dynamic lakefile.lean construct must refuse on the root package");
+        assert!(
+            marker_in(&lean_err),
+            "a lakefile.lean the model cannot represent must carry the typed marker: {lean_err:#}"
+        );
+        // The REFUSAL flank: a config the model read and REFUSED (a non-allowlisted
+        // `moreLeanArgs` entry) must NOT carry the marker. The marker is OPT-IN at the
+        // can't-model sites, so a refusal is fatal BY DEFAULT — under the earlier
+        // default-marking wrap this exact shape fell through to the warn-and-run
+        // fallback, which would have run real lake with the refused argument.
+        let refused_proj = tmp.join("refusedproj");
+        fs::create_dir_all(&refused_proj)?;
+        fs::write(refused_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            refused_proj.join("lakefile.toml"),
+            "name = \"app\"\nmoreLeanArgs = [\"--plugin=evil.so\"]\n",
+        )?;
+        let refused_err =
+            crate::module_builder::resolve_project_config(&refused_proj.canonicalize()?)
+                .expect_err("a refused lean arg must fail the resolve");
+        assert!(
+            format!("{refused_err:#}").contains("fail-closed static Lake config gate"),
+            "the refusal must name the gate: {refused_err:#}"
+        );
+        assert!(
+            !marker_in(&refused_err),
+            "a refusal must never class as unmodelable (the fallback would run the refused argument): {refused_err:#}"
+        );
+        // The SOUNDNESS-through-the-funnel flank: a TOML `needs` naming a target rides
+        // the SAME funnel as the can't-model fields (`unsupported_lake_field`, forced
+        // fail-closed for every package) and must come out UNMARKED — the model read
+        // the config fine and refuses to vouch for it, since this parser hashes no
+        // TOML `input_file`/`input_dir`, so a resolve-only caller would vouch for a
+        // stale `.olean`. This is exactly where the marker leaked before the funnel
+        // took a RefusalClass: its fail-closed arm marked everything that rode it.
+        let needs_proj = tmp.join("needsproj");
+        fs::create_dir_all(&needs_proj)?;
+        fs::write(needs_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            needs_proj.join("lakefile.toml"),
+            "name = \"app\"\n[[lean_lib]]\nname = \"App\"\nneeds = [\"SomeTarget\"]\n",
+        )?;
+        let needs_err =
+            crate::module_builder::resolve_project_config(&needs_proj.canonicalize()?)
+                .expect_err("a TOML `needs` naming a target must fail the resolve");
+        assert!(
+            format!("{needs_err:#}").contains("fail-closed static Lake config gate")
+                && format!("{needs_err:#}").contains("needs"),
+            "the needs refusal must name the gate: {needs_err:#}"
+        );
+        assert!(
+            !marker_in(&needs_err),
+            "a soundness refusal through the shared funnel must never class as unmodelable: {needs_err:#}"
+        );
+        // The KNOWN-KEY REFUSED-VALUE flank: `precompileImports = true` is a field the
+        // model KNOWS at a value it refuses (`LakeField::Unsupported`), so it must come
+        // out UNMARKED — Soundness by `classify_lake_field`'s own verdict — or the trusted
+        // stock-lake fallback would re-enact exactly the refused value (precompiled
+        // modules load native code). This is where the class leaked under the
+        // three-named-keys cut: every known-key refusal outside `extraDepTargets`/
+        // `plugins`/`dynlibs` defaulted to CantModel and fell to the fallback.
+        let value_proj = tmp.join("valueproj");
+        fs::create_dir_all(&value_proj)?;
+        fs::write(value_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            value_proj.join("lakefile.toml"),
+            "name = \"app\"\nprecompileImports = true\n",
+        )?;
+        let value_err =
+            crate::module_builder::resolve_project_config(&value_proj.canonicalize()?)
+                .expect_err("a refused known-key value must fail the resolve");
+        assert!(
+            format!("{value_err:#}").contains("fail-closed static Lake config gate")
+                && format!("{value_err:#}").contains("precompileImports"),
+            "the refused-value refusal must name the gate and the key: {value_err:#}"
+        );
+        assert!(
+            !marker_in(&value_err),
+            "a KNOWN key at a refused value must never class as unmodelable (the fallback would re-enact the value): {value_err:#}"
+        );
+        // The defaultFacets twin of the flank above (the same class at a lib-scoped
+        // field): TOML cannot declare custom facets, so `defaultFacets = ["extraDep"]`
+        // is a KNOWN field at a parsed value the model refuses — Soundness, unmarked —
+        // where the lakefile.lean arm keeps CantModel on purpose, since a .lean config
+        // can declare the facet its name references.
+        let facet_proj = tmp.join("facetproj");
+        fs::create_dir_all(&facet_proj)?;
+        fs::write(facet_proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            facet_proj.join("lakefile.toml"),
+            "name = \"app\"\n[[lean_lib]]\nname = \"App\"\ndefaultFacets = [\"extraDep\"]\n",
+        )?;
+        let facet_err =
+            crate::module_builder::resolve_project_config(&facet_proj.canonicalize()?)
+                .expect_err("a refused TOML defaultFacet must fail the resolve");
+        assert!(
+            format!("{facet_err:#}").contains("fail-closed static Lake config gate")
+                && format!("{facet_err:#}").contains("defaultFacet"),
+            "the facet refusal must name the gate and the facet: {facet_err:#}"
+        );
+        assert!(
+            !marker_in(&facet_err),
+            "a TOML defaultFacet refusal must never class as unmodelable (TOML cannot declare custom facets): {facet_err:#}"
+        );
+        // The I/O flank: the SAME project with an unreadable lakefile fails WITHOUT the
+        // marker and WITH an io cause — the fatal class the guard must not fall back on.
+        let lf = root.join("lakefile.toml");
+        fs::set_permissions(&lf, fs::Permissions::from_mode(0o000))?;
+        // Root reads straight through `0o000` (permission bits do not bind uid 0), so
+        // under a root-run CI container the second resolve would fail exactly like the
+        // first — marker attached, no io cause — and both flank asserts would fail on
+        // a fixture limitation, not a defect. Probe and skip, the
+        // `skip_unless_toolchain` shape.
+        if fs::read(&lf).is_ok() {
+            eprintln!(
+                "SKIP unmodeled_config_marker_types_the_stock_lake_fallback: chmod 0o000 does not make the lakefile unreadable here (running as root?)"
+            );
+            return Ok(());
+        }
+        let io_err = crate::module_builder::resolve_project_config(&root)
+            .expect_err("an unreadable lakefile must refuse");
+        fs::set_permissions(&lf, fs::Permissions::from_mode(0o644))?;
+        assert!(
+            io_err
+                .chain()
+                .any(|c| c.downcast_ref::<std::io::Error>().is_some()),
+            "a read failure must keep its io cause in the chain: {io_err:#}"
+        );
+        assert!(
+            !marker_in(&io_err),
+            "a read failure must never class as unmodelable: {io_err:#}"
+        );
+        Ok(())
+    }
+
+    /// The BATCH splitter persists NOTHING for a degraded computation, end to end: with a
+    /// caller `LEAN_PATH` entry that is an existing dir whose conversion fails (the shape
+    /// the test above pins as degrading), `split_and_audit_with_hashes_cached` still
+    /// answers — the split rides the call, marked — but writes no `fk_` shm file, no
+    /// split row, no stat row and no project slice, and its re-call recomputes. Every
+    /// writer it skips would be dead weight a clean later run cannot read back (the key
+    /// embeds a per-call belt entry), which is also why the DB asserts count ROWS: no
+    /// recomputed key could address the row a broken gate would have left. The clean
+    /// control first proves each absence assert could have fired: the same call shape
+    /// with a healthy env writes the `fk_` file, both DB rows and the slices, and its
+    /// re-call is served from them. Linux-only like the test above: the non-UTF-8
+    /// fixture name cannot be created on macOS.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn degraded_env_batch_split_persists_nothing() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let base = fixture_root.join(format!("degraded-batch-{}", crate::pack::next_tmp_id()));
+        let bad_dir = base.join(std::ffi::OsStr::from_bytes(b"bad-\xff-dir"));
+        fs::create_dir_all(bad_dir.join("existing"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        // A private staging root: `fast_staging_dir` is per-user SHARED under `/dev/shm`,
+        // and this test counts files there, so a parallel suite's own writes would race
+        // the counts without the override.
+        let staging_override = base.join("staging");
+        let _restore_staging = crate::pack::tests::ScopedEnvVar::set(
+            "TURBO_LEAN_STAGING_DIR",
+            staging_override.to_str().expect("the fixture root is UTF-8"),
+        );
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&bad_dir, &link)?;
+        let entry = link.join("existing");
+        assert!(
+            entry.is_dir() && crate::module_builder::path_to_utf8_lean_path_entry(&entry).is_err(),
+            "control: the entry must be an existing dir whose conversion fails"
+        );
+        let store = TurboStore::open(Some(&base.join("store")))?;
+        let splits_dir = shm_file_splits_dir(&store);
+        let staging = store.fast_staging_dir();
+        let count = |dir: &Path, prefix: &str| -> usize {
+            fs::read_dir(dir)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        // CONTROL: a clean env persists through every writer, so each "unchanged" count
+        // below is an assert that could have failed.
+        let clean_src = "import App\ndef c : Nat := 1\n";
+        let clean_file = base.join("Clean.lean");
+        fs::write(&clean_file, clean_src)?;
+        let clean = vec![(clean_file, clean_src.to_string())];
+        let _restore_lp_clean = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let (_, first_hits) = split_and_audit_with_hashes_cached(&store, &clean)?;
+        assert_eq!(first_hits, 0, "the control's first call must compute");
+        let (_, second_hits) = split_and_audit_with_hashes_cached(&store, &clean)?;
+        assert_eq!(
+            second_hits, 1,
+            "the control's re-call must be served from a persisted artifact"
+        );
+        let fk_before = count(&splits_dir, "fk_");
+        let st_before = count(&splits_dir, "st_");
+        let v11_before = count(&staging, "project_stat_splits_v11_");
+        let v12_before = count(&staging, "project_splits_v12_");
+        let rows_before = store.file_split_and_stat_row_counts()?;
+        assert!(
+            fk_before >= 1 && st_before >= 1 && v11_before >= 1 && v12_before >= 1,
+            "the control must have written every artifact family this test counts: \
+             fk={fk_before} st={st_before} v11={v11_before} v12={v12_before}"
+        );
+        assert!(
+            rows_before.0 >= 1 && rows_before.1 >= 1,
+            "the control must have written a split row and a stat row: {rows_before:?}"
+        );
+        // DEGRADED: the ambient `LEAN_PATH` carries the existing-but-unconvertible entry.
+        // The batch path reads that env itself (`compute_hashes(.., None)`), so the set
+        // var is the whole plant.
+        let _restore_lp_deg = crate::pack::tests::ScopedEnvVar::set(
+            "LEAN_PATH",
+            entry.to_str().expect("the entry SPELLING itself is UTF-8"),
+        );
+        let deg_src = "import App\ndef d : Nat := 2\n";
+        let deg_file = base.join("Deg.lean");
+        fs::write(&deg_file, deg_src)?;
+        let deg = vec![(deg_file, deg_src.to_string())];
+        let (parsed, deg_hits) = split_and_audit_with_hashes_cached(&store, &deg)?;
+        assert_eq!(deg_hits, 0);
+        assert!(
+            parsed[0].3.deps_degraded,
+            "control on the mechanism: the planted env must degrade this computation, or \
+             every absence assert below is vacuous"
+        );
+        assert_eq!(
+            count(&splits_dir, "fk_"),
+            fk_before,
+            "no fk_ shm file for a degraded split"
+        );
+        assert_eq!(
+            count(&splits_dir, "st_"),
+            st_before,
+            "no st_ shm file for a degraded split"
+        );
+        assert_eq!(
+            count(&staging, "project_stat_splits_v11_"),
+            v11_before,
+            "no v11 stat slice for a degraded batch"
+        );
+        assert_eq!(
+            count(&staging, "project_splits_v12_"),
+            v12_before,
+            "no v12 project slice for a degraded batch"
+        );
+        assert_eq!(
+            store.file_split_and_stat_row_counts()?,
+            rows_before,
+            "no split row and no stat row for a degraded batch"
+        );
+        let (_, deg_rehits) = split_and_audit_with_hashes_cached(&store, &deg)?;
+        assert_eq!(
+            deg_rehits, 0,
+            "a degraded batch recomputes on every call — nothing was persisted to hit"
+        );
+        Ok(())
+    }
+
+    /// Degraded hash lists never persist: the belt entry is unique to its one call, so a
+    /// row keyed or stamped with it can never be matched again. The split records the
+    /// degrade AT FOLD TIME (the hashes are one-way after that), and the one shm-split
+    /// writer skips both shapes — a degraded dep list and a degraded split — while a clean
+    /// pair still persists (the control).
+    #[test]
+    fn degraded_hashes_never_persist_a_shm_split() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("degraded-persist-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let degraded = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
+        assert!(hashes_carry_degraded_entry(std::slice::from_ref(&degraded)));
+        assert!(!hashes_carry_degraded_entry(&["abc123".to_string()]));
+        let src = "import App\ndef x : Nat := 1\n";
+        let degraded_split =
+            crate::splitter::split_lean_source(src, std::slice::from_ref(&degraded));
+        assert!(
+            degraded_split.deps_degraded,
+            "the split must record the degrade at fold time"
+        );
+        let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
+        assert!(!clean_split.deps_degraded);
+        let st_list = dir.join("st_list.json");
+        crate::check::write_shm_cached_split(
+            &st_list,
+            "k".into(),
+            "b3".into(),
+            &clean_split,
+            String::new(),
+            false,
+            vec![degraded.clone()],
+        );
+        assert!(
+            !st_list.exists(),
+            "a degraded dep list must not persist a shm split"
+        );
+        let st_flag = dir.join("st_flag.json");
+        crate::check::write_shm_cached_split(
+            &st_flag,
+            "k".into(),
+            "b3".into(),
+            &degraded_split,
+            String::new(),
+            false,
+            vec!["abc123".to_string()],
+        );
+        assert!(
+            !st_flag.exists(),
+            "a degraded split must not persist a shm split"
+        );
+        let st_clean = dir.join("st_clean.json");
+        crate::check::write_shm_cached_split(
+            &st_clean,
+            "k".into(),
+            "b3".into(),
+            &clean_split,
+            String::new(),
+            false,
+            vec!["abc123".to_string()],
+        );
+        assert!(
+            st_clean.exists(),
+            "control: a clean list and split still persist"
+        );
+        Ok(())
+    }
+
+    /// Degraded shard identities never reach the store, whatever the writer: the split
+    /// mints the marker into every shard's `prefix_env_hash`, the key derivations carry
+    /// it outward (the theorem-shard key re-applies it on its hash output; the fission
+    /// key concatenates the marked hash verbatim), and BOTH store surfaces refuse marked
+    /// keys — the batch publish entrance (`begin_inflight_publish_theorem_shards`) and
+    /// the singleflight lease (`acquire_singleflight`, ahead of every action-blob
+    /// write). Every route (a direct put, a fission batch put, a mixed batch publish, an
+    /// explicit begin+commit pair, a lease-then-publish, a worktree-action publish)
+    /// leaves ZERO rows, blobs, lock files or `.done` for them, while a clean control
+    /// per route stores and reads back through the same calls.
+    #[test]
+    fn degraded_keys_never_reach_the_shard_store() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("degraded-choke-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
+        let degraded = format!("{INVALID_SEARCH_DIRS_PREFIX}:test_reason:feed-1:call0");
+        let src = "theorem same : True := True.intro\n";
+        let marked_split =
+            crate::splitter::split_lean_source(src, std::slice::from_ref(&degraded));
+        assert!(marked_split.deps_degraded);
+        let marked_shard = marked_split
+            .shards
+            .first()
+            .expect("one theorem must shard (the identity under test)");
+        assert!(
+            marked_shard
+                .prefix_env_hash
+                .starts_with(INVALID_SEARCH_DIRS_PREFIX),
+            "the split must mint the marker into the shard identity: {}",
+            marked_shard.prefix_env_hash
+        );
+        let clean_split = crate::splitter::split_lean_source(src, &["abc123".to_string()]);
+        let clean_shard = clean_split.shards.first().expect("the control shards too");
+        // Both key derivations carry the marker outward.
+        let marked_key = compute_shard_key("tc", marked_shard);
+        assert!(
+            marked_key.starts_with(INVALID_SEARCH_DIRS_PREFIX),
+            "the theorem-shard key must re-apply the marker on its hash output: {marked_key}"
+        );
+        let clean_key = compute_shard_key("tc", clean_shard);
+        assert!(!clean_key.contains(INVALID_SEARCH_DIRS_PREFIX));
+        let marked_fission = crate::check::compute_fission_store_key(
+            "tc",
+            &marked_shard.prefix_env_hash,
+            &clean_key,
+        );
+        assert!(
+            marked_fission.contains(INVALID_SEARCH_DIRS_PREFIX),
+            "the fission key must carry the marked hash verbatim: {marked_fission}"
+        );
+        // The CLIENT-ATTESTED derivation too: the remote offload's local publish
+        // builds `client-attested-v1:<shard_key>` and rides the gated batch
+        // entrance, so a marked shard key must keep its marker through the
+        // concatenation and be refused there — this is what makes the remote arm's
+        // receipts_persisted flag (keyed on the split) true for the LOCAL half.
+        let marked_attested = crate::pack::client_attested_receipt_key(&marked_key);
+        assert!(
+            marked_attested.contains(INVALID_SEARCH_DIRS_PREFIX),
+            "the client-attested key must carry the marked shard key verbatim: {marked_attested}"
+        );
+        // The one entrance refuses every marked key on every route; the clean control
+        // proves each route is live rather than dead.
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        store.put_theorem_shard("tc", &marked_key, "same", b"receipt", 1)?;
+        assert!(
+            !store.has_theorem_shard(&marked_key),
+            "a direct put of a marked key must leave no row"
+        );
+        store.put_theorem_shard("tc", &marked_attested, "same", b"receipt", 1)?;
+        assert!(
+            !store.has_theorem_shard(&marked_attested),
+            "a marked client-attested key must leave no row (the remote offload's local publish)"
+        );
+        let clean_attested = crate::pack::client_attested_receipt_key(&clean_key);
+        store.put_theorem_shard("tc", &clean_attested, "same", b"receipt", 1)?;
+        assert!(
+            store.has_theorem_shard(&clean_attested),
+            "control: a clean client-attested key must store"
+        );
+        store.batch_put_theorem_shards(
+            "tc",
+            &[(
+                marked_fission.clone(),
+                "same".to_string(),
+                b"receipt".to_vec(),
+                1,
+            )],
+        )?;
+        assert!(
+            !store.has_theorem_shard(&marked_fission),
+            "a fission batch put of a marked key must leave no row"
+        );
+        // A mixed batch is FILTERED, never aborted: its clean member still lands.
+        store.batch_publish_theorem_shards(
+            "tc",
+            "trusted",
+            &[
+                (
+                    marked_key.clone(),
+                    "same".to_string(),
+                    b"receipt".to_vec(),
+                    1,
+                ),
+                (clean_key.clone(), "same".to_string(), b"receipt".to_vec(), 1),
+            ],
+        )?;
+        assert!(
+            !store.has_theorem_shard(&marked_key),
+            "the mixed batch must drop its marked member"
+        );
+        assert!(
+            store.has_theorem_shard(&clean_key),
+            "control: the mixed batch must keep its clean member"
+        );
+        // The explicit begin+commit pair (the zygote callback's shape) funnels through
+        // the same entrance: an all-marked begin stages nothing — and SAYS so through
+        // the `#[must_use]` answer a transaction-tracking caller reads — and the commit
+        // is a clean no-op.
+        let begin = store.begin_inflight_publish_theorem_shards(
+            "tc",
+            "trusted",
+            &[(
+                marked_key.clone(),
+                "same".to_string(),
+                b"receipt".to_vec(),
+                1,
+            )],
+        )?;
+        assert_eq!(
+            begin,
+            crate::db::InflightBegin::NothingStaged,
+            "an all-marked begin must stage nothing"
+        );
+        store.commit_inflight_publish()?;
+        assert!(
+            !store.has_theorem_shard(&marked_key),
+            "an explicit begin+commit of a marked key must leave no row"
+        );
+        // The LEASE surface, ahead of every action-blob write: a marked key gets a STUB
+        // leader — no `locks/<key>.lock` (lock files are never unlinked, so creating one
+        // would be a permanent trace), no row, and the publisher skips writes for its
+        // lease — while the clean control takes a real lease, really publishes, and hits
+        // its `.done` on the next acquire.
+        let locks_dir = dir.join("store").join("locks");
+        let lock_count =
+            |d: &std::path::Path| fs::read_dir(d).map(|it| it.count()).unwrap_or(0);
+        let locks_before = lock_count(&locks_dir);
+        let crate::db::SingleflightOutcome::Leader(marked_lease) =
+            store.acquire_singleflight(&marked_key, "tc", "zygote", "trusted")?
+        else {
+            panic!("a marked key must get a leader (verification proceeds), never a hit");
+        };
+        assert_eq!(
+            lock_count(&locks_dir),
+            locks_before,
+            "a marked acquire must create no lock file"
+        );
+        let marked_manifest = store.publish_action_with_blob(
+            &marked_lease,
+            b"degraded-bytes",
+            "zygote",
+            "out.json",
+            1,
+            "trusted",
+        )?;
+        // Persisted-ness is in the TYPE: a marked lease persists nothing and answers
+        // None (`publish_action` shares the convention), so no caller can read a
+        // degraded publish as published — and the blob probe below must use the BYTES'
+        // hash, the only name a stored blob can have. The clean control's Some carries
+        // the OUTPUT-MANIFEST hash (`rel_path:blob_hash\n` digested), recomputed here so
+        // the formula is pinned independently of the implementation's helper.
+        assert_eq!(
+            marked_manifest, None,
+            "a marked publish answers None: nothing was persisted"
+        );
+        let manifest_of = |rel: &str, blob: &str| {
+            let mut h = blake3::Hasher::new();
+            h.update(rel.as_bytes());
+            h.update(b":");
+            h.update(blob.as_bytes());
+            h.update(b"\n");
+            h.finalize().to_hex().to_string()
+        };
+        let marked_bytes_hash = blake3::hash(b"degraded-bytes").to_hex().to_string();
+        assert!(
+            store.read_verified_blob(&marked_bytes_hash).is_none(),
+            "a marked lease's publish must store no blob"
+        );
+        drop(marked_lease);
+        assert!(
+            matches!(
+                store.acquire_singleflight(&marked_key, "tc", "zygote", "trusted")?,
+                crate::db::SingleflightOutcome::Leader(_)
+            ),
+            "no `.done` may exist for a marked key: the re-acquire must lead again"
+        );
+        assert_eq!(
+            lock_count(&locks_dir),
+            locks_before,
+            "the marked re-acquire must create no lock file either"
+        );
+        // Clean control through the SAME route: a real lease (a lock file appears), a
+        // publish that stores its blob, and a `.done` the next acquire serves as a hit.
+        let clean_action_key = format!("act-{clean_key}");
+        let crate::db::SingleflightOutcome::Leader(clean_lease) =
+            store.acquire_singleflight(&clean_action_key, "tc", "zygote", "trusted")?
+        else {
+            panic!("control: a fresh clean key must lead");
+        };
+        assert!(
+            lock_count(&locks_dir) > locks_before,
+            "control: a clean acquire must create its lock file"
+        );
+        let clean_manifest = store.publish_action_with_blob(
+            &clean_lease,
+            b"clean-bytes",
+            "zygote",
+            "out.json",
+            1,
+            "trusted",
+        )?;
+        let clean_bytes_hash = blake3::hash(b"clean-bytes").to_hex().to_string();
+        assert_eq!(
+            clean_manifest,
+            Some(manifest_of("out.json", &clean_bytes_hash)),
+            "control: the clean publish answers Some(the manifest hash)"
+        );
+        assert!(
+            store.read_verified_blob(&clean_bytes_hash).is_some(),
+            "control: a clean lease's publish must store its blob"
+        );
+        drop(clean_lease);
+        assert!(
+            matches!(
+                store.acquire_singleflight(&clean_action_key, "tc", "zygote", "trusted")?,
+                crate::db::SingleflightOutcome::CacheHit { .. }
+            ),
+            "control: the clean key's `.done` must serve the next acquire as a hit"
+        );
+        // The WORKTREE-ACTION publisher (`publish_ingested_worktree_action`) is its own
+        // route into the store — build.rs reaches it after staging CAS blobs, so its
+        // gate must return BEFORE any probe or row write. Handing the marked call a
+        // blob that is PROVEN absent (the marked bytes above never stored) pins the
+        // ordering: past the gate, that very blob makes the publisher bail "missing or
+        // torn", which is exactly what the clean control shows. The empty-manifest
+        // `("", 0)` answer is the publisher's "nothing persisted" shape.
+        let unstaged = crate::db::BlobEntry {
+            blob_hash: marked_bytes_hash.clone(),
+            kind: "file".to_string(),
+            size_bytes: b"degraded-bytes".len() as u64,
+            rel_path: "out/wt.olean".to_string(),
+        };
+        let wt_marked_key = format!("wt-{marked_key}");
+        let locks_before_wt = lock_count(&locks_dir);
+        let (wt_manifest, wt_stored) = store.publish_ingested_worktree_action(
+            None,
+            &wt_marked_key,
+            "tc",
+            "worktree",
+            &dir,
+            "proj",
+            &[],
+            std::slice::from_ref(&unstaged),
+            1,
+            "trusted",
+            0,
+            None,
+        )?;
+        assert_eq!(
+            (wt_manifest.as_str(), wt_stored),
+            ("", 0),
+            "a marked worktree publish answers the empty manifest and zero artifacts"
+        );
+        assert!(
+            matches!(
+                store.acquire_singleflight(&wt_marked_key, "tc", "zygote", "trusted")?,
+                crate::db::SingleflightOutcome::Leader(_)
+            ),
+            "a marked worktree publish must write no `.done`"
+        );
+        assert_eq!(
+            lock_count(&locks_dir),
+            locks_before_wt,
+            "a marked worktree publish must create no lock file"
+        );
+        // Clean control: the SAME call walks past the gate and dies on the absent
+        // blob, proving the route live rather than refused at the entrance.
+        let wt_clean_err = store
+            .publish_ingested_worktree_action(
+                None,
+                &format!("wt-act-{clean_key}"),
+                "tc",
+                "worktree",
+                &dir,
+                "proj",
+                &[],
+                std::slice::from_ref(&unstaged),
+                1,
+                "trusted",
+                0,
+                None,
+            )
+            .expect_err("control: a clean worktree publish must reach the blob probe");
+        assert!(
+            format!("{wt_clean_err:#}").contains("missing or torn"),
+            "control: the clean worktree publish must die at the blob probe, not the gate: {wt_clean_err:#}"
         );
         Ok(())
     }
@@ -610,13 +2332,20 @@ mod check_ownership {
     #[cfg(unix)]
     #[test]
     fn cached_lake_environments_cannot_supply_verifier_executables() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!(
-            "turbo-cached-tools-{}-{}",
-            std::process::id(),
-            crate::pack::next_tmp_id()
-        ));
+        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let dir = fixture_root.join(format!("cached-tools-{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
         fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        // Canonicalized BEFORE the key is computed: the resolves below canonicalize too, and
+        // a key cut from the un-canonicalized spelling would never be the one they read.
+        let dir = dir.canonicalize()?;
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
         let store = TurboStore::open(Some(&dir.join("store")))?;
         let key = TurboStore::compute_lake_env_key(&dir);
         let poisoned = HashMap::from([
@@ -630,13 +2359,25 @@ mod check_ownership {
             ),
             ("LEAN".into(), "lean".into()),
             ("LEANC".into(), "leanc".into()),
+            // The three spawn keys, absolute: the form check requires them present and
+            // non-empty, and this row must HIT (the point is that its TOOL entries cannot
+            // survive the hit's sanitize), not heal away as a malformed row.
+            (
+                "LEAN_PATH".into(),
+                dir.join(".lake/build/lib/lean").to_string_lossy().into_owned(),
+            ),
+            ("LEAN_SRC_PATH".into(), dir.to_string_lossy().into_owned()),
+            (
+                "LD_LIBRARY_PATH".into(),
+                dir.join(".lake/build/lib").to_string_lossy().into_owned(),
+            ),
         ]);
-        store.put_lake_env(&key, &poisoned)?;
+        store.put_lake_env(&key, &CacheFormLakeEnv::from_raw_for_tests(poisoned))?;
         let tools =
             crate::module_builder::ToolchainExecutables::resolve(&dir, &detect_toolchain(&dir))?;
         let (cached, hit) = resolve_lake_env(&store, &dir)?;
         assert!(hit);
-        let shared = resolve_or_share_lake_env(&store, &dir, &key)?.unwrap().0;
+        let shared = resolve_or_share_lake_env(&store, &dir, &key)?;
         for env in [cached, shared] {
             assert_eq!(env["PATH"], tools.path());
             for (name, path) in [
@@ -647,57 +2388,26 @@ mod check_ownership {
                 assert_eq!(env[name], path.to_string_lossy());
             }
         }
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     /// `spawn_lake_env` builds `LD_LIBRARY_PATH` from tool-derived dirs only; the inherited
-    /// value is appended at serve time (the spawn and serve phases below pin each half). The
-    /// env map is `String -> String`, so a non-UTF-8 path cannot be represented, and the two
-    /// package sources split by trust: a MANIFEST-LISTED package fails the spawn hard (the
-    /// manifest phase), a scan-only `.lake/packages` dir with an unrepresentable NAME is
-    /// skipped with a warning on both variables — never converted with `to_string_lossy`
-    /// into a U+FFFD entry that names no directory — as is one whose name carries `:` (the
-    /// list separator cannot be an ENTRY; joined, it would fragment and fail the whole
-    /// resolve), while a `;` name splits the variables on the separator rule (KEPT on
-    /// `LEAN_PATH`, which Lean splits on `:` only; skipped on `LD_LIBRARY_PATH`, which
-    /// ld.so splits on `;` too), and the symlinked stray SPLITS the two
-    /// variables: dropped on `LEAN_PATH` (the full symlink-chasing rule) and KEPT on
-    /// `LD_LIBRARY_PATH` (the string rule; the loader resolves symlinks itself). A non-UTF-8
-    /// INHERITED entry is dropped at serve time with a warning, keeping the valid entries
-    /// beside it (the old `env::var(..).unwrap_or_default()` silently emptied them all). The
-    /// scan fixtures give their packages `.lake/build/lib/lean` so both variables' scan arms
-    /// see them; the manifest fixture pins the declared-dependency hard failure, whose
-    /// first-firing arm is the `LEAN_PATH` side's (collect validates every manifest
-    /// package's lib dir, existing or not, before the LD loops run) — the LD manifest arm is
-    /// the same rule's backstop on its own variable.
+    /// value is appended at serve time, split and filtered: the spawn and serve halves below
+    /// pin each side. This and the five tests after it were one ~250-line umbrella, one
+    /// stretch per phase; each phase now runs on its OWN fixture, so a red names its phase
+    /// and no phase inherits another's planted strays or leftover env.
     #[cfg(unix)]
     #[test]
-    fn ld_library_path_sources_split_between_spawn_and_serve() -> Result<()> {
+    fn serve_appends_the_split_inherited_ld_value() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
-        // Bound before the env lock: `session_fixture_root` takes that lock on first use.
-        let fixture_root = crate::pack::tests::session_fixture_root();
-        let dir = fixture_root.join(format!("ld-utf8-{}", crate::pack::next_tmp_id()));
-        fs::create_dir_all(dir.join(".lake/packages"))?;
-        let _cleanup = crate::pack::tests::RemoveOnDrop(dir.clone());
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
-        fs::write(
-            dir.join("lakefile.toml"),
-            "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
-        )?;
-        fs::write(dir.join("App.lean"), "def appValue : Nat := 1\n")?;
-        let dir = dir.canonicalize()?;
-        let _env_guard = crate::pack::tests::env_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
-        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
-        let _restore_ld = crate::pack::tests::ScopedEnvVar::unset("LD_LIBRARY_PATH");
-        if !crate::pack::tests::skip_unless_toolchain(&dir) {
+        let Some(fx) = HealFixture::with_extra_unsets("ld-inherit", &["LD_LIBRARY_PATH"])? else {
             return Ok(());
-        }
-        // Control: no package dir, no inherited value, no lossy entry.
-        let control = spawn_lake_env(&dir)?;
+        };
+        let dir = fx.dir.clone();
+        // Control: no package dir, no inherited value, no lossy entry. The fixture's own
+        // seeding spawn ran under the same env lock with the same unsets, so it IS this
+        // control — a second spawn here measured the same thing twice.
+        let control = &fx.seeded;
         assert!(
             !control["LD_LIBRARY_PATH"].contains(char::REPLACEMENT_CHARACTER),
             "control: {}",
@@ -726,7 +2436,7 @@ mod check_ownership {
             "spawn's tool-derived value must carry no lossy entry: {}",
             mixed["LD_LIBRARY_PATH"]
         );
-        serve_lake_env(&mut mixed)?;
+        serve(&mut mixed)?;
         assert!(
             std::env::split_paths(&mixed["LD_LIBRARY_PATH"]).any(|p| p == keep_dir),
             "serving must append the valid inherited entry: {}",
@@ -743,26 +2453,125 @@ mod check_ownership {
             mixed["LD_LIBRARY_PATH"]
         );
         std::env::remove_var("LD_LIBRARY_PATH");
-        // Inside the daemon the process's own inherited value belongs to whichever client
-        // started it, not the client being served (no LD_LIBRARY_PATH travels with a
-        // request), so the serve appends nothing there rather than freeze a stranger's
-        // library path into every answer.
+        Ok(())
+    }
+
+    /// Inside the daemon OUTSIDE any request scope, the process's own inherited value
+    /// belongs to whichever client started it, not the client being served, so the serve
+    /// appends nothing rather than freeze a stranger's library path into every answer;
+    /// UNDER a request scope the serve honors the SERVED client's carried values (library
+    /// path and stack override); and a scope that carried NOTHING serves nothing. One
+    /// decision (`inherited_ld_library_path`), three readings.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_and_scoped_serves_read_the_one_ld_decision() -> Result<()> {
+        let Some(fx) =
+            HealFixture::with_extra_unsets("ld-scoped", &["LD_LIBRARY_PATH", "LEAN_STACK_SIZE_KB"])?
+        else {
+            return Ok(());
+        };
+        let dir = fx.dir.clone();
+        let keep_dir = dir.join("keepme");
+        fs::create_dir_all(&keep_dir)?;
         let mut daemon_served = spawn_lake_env(&dir)?;
         std::env::set_var("LD_LIBRARY_PATH", &keep_dir);
+        // A process-env SENTINEL stack value: without one, "the daemon/scope must not fall
+        // through to the process env" is undetectable on this variable, because the
+        // fall-through would read nothing and serve the default either way.
+        let _stack_sentinel = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "999111");
         std::env::set_var("TURBO_LEAN_DAEMON", "1");
-        let serve_res = serve_lake_env(&mut daemon_served);
-        std::env::remove_var("TURBO_LEAN_DAEMON");
-        std::env::remove_var("LD_LIBRARY_PATH");
-        serve_res?;
+        serve(&mut daemon_served)?;
         assert!(
             !std::env::split_paths(&daemon_served["LD_LIBRARY_PATH"]).any(|p| p == keep_dir),
             "the daemon must not append its own process's inherited value: {}",
             daemon_served["LD_LIBRARY_PATH"]
         );
-        // A non-UTF-8 folder under .lake/packages that no manifest lists is scan-only: BOTH
-        // sides skip it with a warning instead of failing every resolve — the LD scan when it
-        // holds a built .lake/build/lib, and the LEAN_PATH scan when it holds a built
-        // lib/lean. (A manifest-listed package keeps the hard failure on both sides.)
+        assert_eq!(
+            daemon_served["LEAN_STACK_SIZE_KB"],
+            crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB,
+            "the daemon must not read its own process's stack override (the sentinel would show)"
+        );
+        // UNDER a request scope the serve honors the SERVED client's carried values — the
+        // library path its request traveled with, and its stack override — and still never
+        // the daemon's own process env (keep_dir stays set and no override is set here).
+        let carried_dir = dir.join("carried-libs");
+        fs::create_dir_all(&carried_dir)?;
+        let mut scoped_served = spawn_lake_env(&dir)?;
+        {
+            let _scope = crate::module_builder::ScopedCallerEnvGuard::new(
+                crate::module_builder::ScopedCallerEnv {
+                    lean_path: None,
+                    ld_library_path: Some(carried_dir.display().to_string()),
+                    lean_stack_size_kb: Some("424242".to_string()),
+                    caller_cwd: Some(dir.clone()),
+                },
+            );
+            serve(&mut scoped_served)?;
+        }
+        assert!(
+            std::env::split_paths(&scoped_served["LD_LIBRARY_PATH"]).any(|p| p == carried_dir),
+            "a scoped serve must append the SERVED caller's carried library path: {}",
+            scoped_served["LD_LIBRARY_PATH"]
+        );
+        assert!(
+            !std::env::split_paths(&scoped_served["LD_LIBRARY_PATH"]).any(|p| p == keep_dir),
+            "a scoped serve must not read the daemon's own process value: {}",
+            scoped_served["LD_LIBRARY_PATH"]
+        );
+        assert_eq!(
+            scoped_served["LEAN_STACK_SIZE_KB"], "424242",
+            "a scoped serve must apply the SERVED caller's carried stack override"
+        );
+        // A scope that carried NOTHING serves nothing, however the daemon's own env reads:
+        // None means "the client had no value", never "fall through to this process".
+        let mut scoped_none = spawn_lake_env(&dir)?;
+        {
+            let _scope = crate::module_builder::ScopedCallerEnvGuard::new(
+                crate::module_builder::ScopedCallerEnv {
+                    lean_path: None,
+                    ld_library_path: None,
+                    lean_stack_size_kb: None,
+                    caller_cwd: Some(dir.clone()),
+                },
+            );
+            serve(&mut scoped_none)?;
+        }
+        assert!(
+            !std::env::split_paths(&scoped_none["LD_LIBRARY_PATH"]).any(|p| p == keep_dir),
+            "a scope with no carried library path must serve none: {}",
+            scoped_none["LD_LIBRARY_PATH"]
+        );
+        assert_eq!(
+            scoped_none["LEAN_STACK_SIZE_KB"],
+            crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB,
+            "a scope with no carried override must serve the default"
+        );
+        std::env::remove_var("TURBO_LEAN_DAEMON");
+        std::env::remove_var("LD_LIBRARY_PATH");
+        Ok(())
+    }
+
+    /// A non-UTF-8 folder under .lake/packages that no manifest lists is scan-only: BOTH
+    /// sides skip it with a warning instead of failing every resolve — the LD scan when it
+    /// holds a built .lake/build/lib, and the LEAN_PATH scan when it holds a built
+    /// lib/lean. The claim is EQUALITY with a pre-stray control env: the old
+    /// replacement-character assert could never fail, because the conversion REJECTS a
+    /// non-UTF-8 path instead of lossy-converting it, so no code path mints U+FFFD.
+    /// (A manifest-listed package keeps the hard failure on both sides:
+    /// `manifest_listed_package_fails_the_spawn_hard`.)
+    /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name at
+    /// `create_dir_all`, so the plant itself cannot exist there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_only_package_dirs_skip_both_variables() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let Some(fx) = HealFixture::with_extra_unsets("ld-scan", &["LD_LIBRARY_PATH"])? else {
+            return Ok(());
+        };
+        let dir = fx.dir.clone();
+        // The control: the same fixture's env BEFORE the stray exists — the fixture's own
+        // seeding spawn, taken under the same env lock and unsets.
+        let control = &fx.seeded;
         let mut raw = dir.as_os_str().as_bytes().to_vec();
         raw.extend_from_slice(b"/.lake/packages/d\xff");
         let pkg = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
@@ -773,10 +2582,9 @@ mod check_ownership {
         );
         let scanned = spawn_lake_env(&dir)?;
         for var in ["LD_LIBRARY_PATH", "LEAN_PATH"] {
-            assert!(
-                !scanned[var].contains(char::REPLACEMENT_CHARACTER),
-                "a scan-only non-UTF-8 package dir must be skipped, not pushed lossily on {var}: {}",
-                scanned[var]
+            assert_eq!(
+                scanned[var], control[var],
+                "a scan-only non-UTF-8 package dir must be skipped, leaving {var} exactly as the pre-stray control"
             );
         }
         assert!(
@@ -784,26 +2592,36 @@ mod check_ownership {
             "the skipped package dir must not be on LD_LIBRARY_PATH: {}",
             scanned["LD_LIBRARY_PATH"]
         );
-        // A stray dir whose NAME is valid but which is symlinked INTO a non-UTF-8 dir must
-        // be skipped by the same rule — the skip and the hard check after it share
-        // path_to_utf8_lean_path_entry. A string-only skip passes this one, the spawn's own
-        // check then fails, and with self-healing rows that would refuse the project
-        // permanently: the exact outcome the skip exists to prevent.
-        let mut rawt = dir.as_os_str().as_bytes().to_vec();
-        rawt.extend_from_slice(b"/stray_target_\xff");
-        let stray_target = PathBuf::from(std::ffi::OsStr::from_bytes(&rawt));
+        Ok(())
+    }
+
+    /// A stray dir whose NAME is valid but which is symlinked INTO a non-UTF-8 dir SPLITS
+    /// the two variables. On LEAN_PATH it must be skipped by the same rule as the hard check
+    /// after it — the skip and that check share path_to_utf8_lean_path_entry; a string-only
+    /// skip passes this one, the spawn's own check then fails, and with self-healing rows
+    /// that would refuse the project permanently: the exact outcome the skip exists to
+    /// prevent. The LD side KEEPS it: its rule is string-only (valid UTF-8 bytes), and the
+    /// loader resolves symlinks itself. This pins the deliberate difference.
+    /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name at
+    /// `create_dir_all`, so the plant itself cannot exist there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlinked_stray_scan_dir_splits_the_two_variables() -> Result<()> {
+        let Some(fx) = HealFixture::with_extra_unsets("ld-stray", &["LD_LIBRARY_PATH"])? else {
+            return Ok(());
+        };
+        let dir = fx.dir.clone();
+        // The control: the same fixture's env BEFORE the stray exists (the fixture's own
+        // seeding spawn, under the same env lock and unsets), so the skip assert below is
+        // EXACT equality — the old replacement-character read could never fire, because
+        // the conversion REJECTS a non-UTF-8 path and no code path mints U+FFFD.
+        let control = &fx.seeded;
+        let stray_target = symlink_to_non_utf8_dir(&dir, b"stray_target_", ".lake/packages/straylink")?;
         fs::create_dir_all(stray_target.join(".lake/build/lib/lean"))?;
-        std::os::unix::fs::symlink(&stray_target, dir.join(".lake/packages/straylink"))?;
         let linked = spawn_lake_env(&dir)?;
-        assert!(
-            !linked["LEAN_PATH"].contains("straylink"),
-            "a valid-name stray symlinked into a non-UTF-8 dir must be skipped on LEAN_PATH: {}",
-            linked["LEAN_PATH"]
-        );
-        assert!(
-            !linked["LEAN_PATH"].contains(char::REPLACEMENT_CHARACTER),
-            "{}",
-            linked["LEAN_PATH"]
+        assert_eq!(
+            linked["LEAN_PATH"], control["LEAN_PATH"],
+            "a valid-name stray symlinked into a non-UTF-8 dir must be skipped on LEAN_PATH, leaving it exactly as the pre-stray control"
         );
         // The LD side KEEPS the stray: its rule is string-only (valid UTF-8 bytes), and the
         // loader resolves symlinks itself, so the validly named link is usable there while
@@ -814,11 +2632,23 @@ mod check_ownership {
             "the validly named stray must STAY on LD_LIBRARY_PATH (the string rule): {}",
             linked["LD_LIBRARY_PATH"]
         );
-        // A stray dir whose NAME contains ':' — legal on Linux, but the path-list SEPARATOR —
-        // is skipped on BOTH variables: it is perfectly valid UTF-8, so the UTF-8 checks pass
-        // it, but joined into either variable it splits back out as fragments (one relative),
-        // and the spawn's absolute backstop would then fail the WHOLE resolve over a folder
-        // no manifest lists. The resolve must instead succeed without it.
+        Ok(())
+    }
+
+    /// A stray NAME with ':' — legal on Linux, but the path-list SEPARATOR — is skipped on
+    /// BOTH variables: it is perfectly valid UTF-8, so the UTF-8 checks pass it, but joined
+    /// into either variable it splits back out as fragments (one relative), and the spawn's
+    /// absolute backstop would then fail the WHOLE resolve over a folder no manifest lists.
+    /// A ';' NAME instead SPLITS the two variables on the separator rule: Lean splits
+    /// LEAN_PATH on ':' only, so the entry is usable there and KEPT, while ld.so splits
+    /// LD_LIBRARY_PATH on ';' too, so the LD scan skips it.
+    #[cfg(unix)]
+    #[test]
+    fn separator_carrying_scan_dirs_split_by_variable() -> Result<()> {
+        let Some(fx) = HealFixture::with_extra_unsets("ld-sep", &["LD_LIBRARY_PATH"])? else {
+            return Ok(());
+        };
+        let dir = fx.dir.clone();
         fs::create_dir_all(dir.join(".lake/packages/we:ird/.lake/build/lib/lean"))?;
         let coloned = spawn_lake_env(&dir)?;
         assert!(
@@ -832,10 +2662,7 @@ mod check_ownership {
             coloned["LD_LIBRARY_PATH"]
         );
         fs::remove_dir_all(dir.join(".lake/packages/we:ird"))?;
-        // A stray NAME with ';' SPLITS the two variables the way the symlinked stray does,
-        // on the separator rule instead of the symlink rule: Lean splits LEAN_PATH on ':'
-        // only, so the entry is usable there and KEPT, while ld.so splits LD_LIBRARY_PATH
-        // on ';' too, so the LD scan skips it.
+        // The ';' half, on the same fixture once the ':' stray is gone.
         fs::create_dir_all(dir.join(".lake/packages/we;ird/.lake/build/lib/lean"))?;
         let semi = spawn_lake_env(&dir)?;
         assert!(
@@ -850,18 +2677,32 @@ mod check_ownership {
             semi["LD_LIBRARY_PATH"]
         );
         fs::remove_dir_all(dir.join(".lake/packages/we;ird"))?;
-        // A MANIFEST-LISTED package resolving into a non-UTF-8 dir fails the spawn hard: a
-        // declared dependency is not skippable. The LEAN_PATH arm fires first by
-        // construction — collect_project_lean_lib_dirs validates every manifest package's
-        // lib dir, existing or not, before the LD loops run — and the LD manifest arm is
-        // the same trust rule's backstop on its own variable, unreachable for a whole-dir
-        // non-UTF-8 package exactly because this arm runs first.
-        // Last phase: the manifest changes every later spawn in this fixture.
-        let mut rawm = dir.as_os_str().as_bytes().to_vec();
-        rawm.extend_from_slice(b"/mani_target_\xff");
-        let mani_target = PathBuf::from(std::ffi::OsStr::from_bytes(&rawm));
-        fs::create_dir_all(mani_target.join(".lake/build/lib"))?;
-        std::os::unix::fs::symlink(&mani_target, dir.join(".lake/packages/manidep"))?;
+        Ok(())
+    }
+
+    /// A MANIFEST-LISTED package resolving into a non-UTF-8 dir fails the spawn hard: a
+    /// declared dependency is not skippable. The collect VALIDATES first and consults
+    /// `is_dir` only to pick the disposition of a FAILING entry: an EXISTING declared dir
+    /// whose entry fails is the hard arm (this test — its `lib/lean` really exists, so the
+    /// spawn refuses with the LEAN_PATH cause), while an ABSENT one is skipped with the
+    /// once warning and makes the spawn uncacheable (the companion test below). The LD
+    /// manifest arm never hard-fails — on its best-effort variable the same package DROPS
+    /// with the once warning — but that drop is UNOBSERVABLE here, since this spawn
+    /// refuses on the LEAN arm before any env exists to read; the drop is pinned by exact
+    /// equality in `existing_non_utf8_manifest_package_drops_from_ld_not_the_spawn`, the
+    /// shape where an env survives to read.
+    /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name at
+    /// `create_dir_all`, so the plant itself cannot exist there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manifest_listed_package_fails_the_spawn_hard() -> Result<()> {
+        let Some(fx) = HealFixture::with_extra_unsets("ld-mani", &["LD_LIBRARY_PATH"])? else {
+            return Ok(());
+        };
+        let dir = fx.dir.clone();
+        let mani_target = symlink_to_non_utf8_dir(&dir, b"mani_target_", ".lake/packages/manidep")?;
+        // The lean lib dir EXISTS, so the entry's failing conversion takes the HARD arm.
+        fs::create_dir_all(mani_target.join(".lake/build/lib/lean"))?;
         fs::write(
             dir.join("lake-manifest.json"),
             r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"git","name":"manidep","inherited":false,"scope":""}]}"#,
@@ -871,6 +2712,203 @@ mod check_ownership {
         assert!(
             format!("{err:#}").contains("non-UTF8 LEAN_PATH is unsupported"),
             "the declared-dependency failure fires on the LEAN_PATH arm first: {err:#}"
+        );
+        Ok(())
+    }
+
+    /// The ABSENT half of the declared-dependency rule, the bad-name-fetched-later shape:
+    /// a manifest package whose dir is a DANGLING symlink into a non-UTF-8 target is
+    /// SKIPPED on the LEAN side (the collect's walk reads the link's own target bytes and
+    /// refuses them), while the LD side — which validates an entry's OWN bytes at its
+    /// manifest spelling and leaves symlink resolution to ld.so — carries the unbuilt dir
+    /// like any other declared dependency: the loader ignores a nonexistent entry, and
+    /// nothing lossy is minted (the conversion REJECTS; nothing mints U+FFFD). The
+    /// resolve is SERVED but NEVER PERSISTED (neither SQLite nor shm: the skip warning
+    /// promises the hard arm "once it exists", and a cached row's key does not change
+    /// when the package is fetched), and once the dir EXISTS the next resolve really
+    /// reaches the hard arm with the LEAN_PATH cause. The LD side of an EXISTING
+    /// non-UTF-8 package — the drop — is pinned where an env survives to read it, in
+    /// `existing_non_utf8_manifest_package_drops_from_ld_not_the_spawn`.
+    /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name at
+    /// `create_dir_all`, so the plant itself cannot exist there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn skipped_declared_dir_is_served_but_never_cached_until_it_exists() -> Result<()> {
+        let Some(fx) = HealFixture::with_extra_unsets("ld-manis", &["LD_LIBRARY_PATH"])? else {
+            return Ok(());
+        };
+        let dir = fx.dir.clone();
+        // The control: the fixture's env BEFORE the stray link and manifest exist — the
+        // fixture's own seeding spawn, under the same env lock and unsets. The asserts
+        // below are EXACT: LEAN_PATH must come back byte-equal (the stray is skipped),
+        // and LD_LIBRARY_PATH must be the control plus exactly the declared dir's
+        // manifest spelling, in the declared slot.
+        let control = &fx.seeded;
+        // NOTHING created at the target: the declared package is wholly absent (the
+        // link dangles, so even the package dir's own canonicalize fails and the LD
+        // push keeps the manifest spelling, whose bytes are clean).
+        let mani_target = symlink_to_non_utf8_dir(&dir, b"manis_target_", ".lake/packages/manidep")?;
+        fs::write(
+            dir.join("lake-manifest.json"),
+            r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"git","name":"manidep","inherited":false,"scope":""}]}"#,
+        )?;
+        // The manifest write MOVES the cache key (`compute_lake_env_key` hashes the config
+        // files), so the never-persisted asserts re-derive key and staging path: over the
+        // fixture's pre-write snapshot they would name a row and a copy no resolve
+        // touches, and could never fail.
+        let (key, shm_env_path) = fx.current_key();
+        assert_ne!(
+            key, fx.key,
+            "fixture: the manifest write must move the cache key"
+        );
+        let _post_write_shm_cleanup = crate::pack::tests::RemoveFileOnDrop(shm_env_path.clone());
+        // Served twice (each resolve re-spawns), never persisted, nothing lossy on LD.
+        for _ in 0..2 {
+            let (env, hit) = resolve_lake_env(&fx.store, &dir)?;
+            assert!(!hit, "an uncacheable spawn can never be a hit");
+            assert_eq!(
+                env["LEAN_PATH"], control["LEAN_PATH"],
+                "the skipped declared dir must leave LEAN_PATH exactly as the control"
+            );
+            let mut expected_ld: Vec<PathBuf> =
+                std::env::split_paths(&control["LD_LIBRARY_PATH"]).collect();
+            expected_ld.insert(1, dir.join(".lake/packages/manidep/.lake/build/lib"));
+            assert_eq!(
+                std::env::split_paths(&env["LD_LIBRARY_PATH"]).collect::<Vec<_>>(),
+                expected_ld,
+                "the dangling declared dir rides LD_LIBRARY_PATH at its manifest spelling, right after the project's own lib: {}",
+                env["LD_LIBRARY_PATH"]
+            );
+            assert!(
+                !env["LD_LIBRARY_PATH"].contains('\u{FFFD}'),
+                "nothing lossy may be minted onto LD_LIBRARY_PATH: {}",
+                env["LD_LIBRARY_PATH"]
+            );
+            assert!(
+                fx.store.get_lake_env(&key, &dir)?.is_none(),
+                "a spawn that skipped a declared dir must not leave a SQLite row"
+            );
+            assert!(
+                !shm_env_path.exists(),
+                "a spawn that skipped a declared dir must not leave a shared-memory copy"
+            );
+        }
+        // The dir is fetched later: the un-persisted skip means this resolve re-spawns
+        // and the hard arm now runs, keeping the warning's promise.
+        fs::create_dir_all(mani_target.join(".lake/build/lib/lean"))?;
+        let err = resolve_lake_env(&fx.store, &dir)
+            .expect_err("once the declared dir exists, its failing entry must refuse the resolve");
+        assert!(
+            format!("{err:#}").contains("non-UTF8 LEAN_PATH is unsupported"),
+            "the fetched-later failure names the LEAN_PATH cause: {err:#}"
+        );
+        Ok(())
+    }
+
+    /// The EXISTING half of the manifest LD rule, the shape where the DROP is observable:
+    /// a manifest package symlinked to an EXISTING non-UTF-8 dir that holds no
+    /// `lib/lean`. The package root canonicalizes INTO the non-UTF-8 target, so the LEAN
+    /// side takes the absent-skip (its `lib/lean` entry fails conversion while the dir is
+    /// absent — the skip arm, and the spawn stays uncacheable), and the LD side's
+    /// canonical `.lake/build/lib` dir cannot become a UTF-8 entry and is DROPPED with
+    /// the once warning: `LD_LIBRARY_PATH` comes back byte-equal to the control, with
+    /// nothing lossy minted. A hard failure on the manifest LD push turns this resolve
+    /// into an error, and a carried or U+FFFD-spelled entry breaks the equality.
+    /// Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name at
+    /// `create_dir_all`, so the plant itself cannot exist there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn existing_non_utf8_manifest_package_drops_from_ld_not_the_spawn() -> Result<()> {
+        let Some(fx) = HealFixture::with_extra_unsets("ld-manix", &["LD_LIBRARY_PATH"])? else {
+            return Ok(());
+        };
+        let dir = fx.dir.clone();
+        let control = &fx.seeded;
+        let mani_target = symlink_to_non_utf8_dir(&dir, b"manix_target_", ".lake/packages/manidep")?;
+        // The target EXISTS (the link resolves, so the package root canonicalizes into
+        // the non-UTF-8 spelling) but holds nothing: no `lib/lean` for the LEAN side's
+        // hard arm, so only the LD disposition is left to observe.
+        fs::create_dir_all(&mani_target)?;
+        fs::write(
+            dir.join("lake-manifest.json"),
+            r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"git","name":"manidep","inherited":false,"scope":""}]}"#,
+        )?;
+        // The manifest write moves the cache key; assert the never-persisted pair under
+        // the key this resolve really uses.
+        let (key, shm_env_path) = fx.current_key();
+        assert_ne!(
+            key, fx.key,
+            "fixture: the manifest write must move the cache key"
+        );
+        let _post_write_shm_cleanup = crate::pack::tests::RemoveFileOnDrop(shm_env_path.clone());
+        let (env, hit) = resolve_lake_env(&fx.store, &dir)?;
+        assert!(!hit, "an uncacheable skip spawn can never be a hit");
+        assert_eq!(
+            env["LEAN_PATH"], control["LEAN_PATH"],
+            "the absent-skipped package must leave LEAN_PATH exactly as the control"
+        );
+        assert_eq!(
+            env["LD_LIBRARY_PATH"], control["LD_LIBRARY_PATH"],
+            "an existing non-UTF-8 manifest package is DROPPED from LD_LIBRARY_PATH — neither carried at some spelling nor lossy-converted"
+        );
+        assert!(
+            !env["LD_LIBRARY_PATH"].contains('\u{FFFD}'),
+            "nothing lossy may be minted onto LD_LIBRARY_PATH: {}",
+            env["LD_LIBRARY_PATH"]
+        );
+        assert!(
+            fx.store.get_lake_env(&key, &dir)?.is_none(),
+            "a spawn that skipped a declared dir must not leave a SQLite row"
+        );
+        assert!(
+            !shm_env_path.exists(),
+            "a spawn that skipped a declared dir must not leave a shared-memory copy"
+        );
+        Ok(())
+    }
+
+    /// The loader takes the FIRST directory holding a name, so a DECLARED dependency's lib
+    /// must precede any unlisted stray's on LD_LIBRARY_PATH: a stale `lake update`
+    /// leftover with a same-named library would otherwise shadow the declared package's —
+    /// the precompiled-module crash shape, one resolve taking its `.olean`s from the
+    /// declared package and the native library from the stray. Red against the
+    /// scan-before-declared push order; the stray sorts BEFORE the declared name here
+    /// (`astray` < `zdep`), so a lexicographically ordered scan cannot pass it by accident
+    /// and ONLY the loop order decides. The second declared package (`wdep`) is ABSENT and
+    /// must land on the variable anyway — the fresh-clone LD shape: the loader ignores a
+    /// nonexistent entry, the cached row's key does not change when the package builds,
+    /// and an existence gate here would freeze a dependency-less LD_LIBRARY_PATH.
+    #[cfg(unix)]
+    #[test]
+    fn declared_dependency_lib_precedes_scanned_stray_on_ld() -> Result<()> {
+        let Some(fx) = HealFixture::with_extra_unsets("ld-order", &["LD_LIBRARY_PATH"])? else {
+            return Ok(());
+        };
+        let dir = fx.dir.clone();
+        let declared_lib = dir.join(".lake/packages/zdep/.lake/build/lib");
+        let stray_lib = dir.join(".lake/packages/astray/.lake/build/lib");
+        fs::create_dir_all(&declared_lib)?;
+        fs::create_dir_all(&stray_lib)?;
+        fs::write(
+            dir.join("lake-manifest.json"),
+            r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"git","name":"zdep","inherited":false,"scope":""},{"type":"git","name":"wdep","inherited":false,"scope":""}]}"#,
+        )?;
+        let env = spawn_lake_env(&dir)?;
+        let ld = env["LD_LIBRARY_PATH"].clone();
+        let unbuilt_lib = dir.join(".lake/packages/wdep/.lake/build/lib");
+        assert!(
+            std::env::split_paths(&ld).any(|p| p == unbuilt_lib),
+            "an ABSENT declared dependency's lib must be on LD_LIBRARY_PATH (no existence gate): {ld}"
+        );
+        let di = ld
+            .find(declared_lib.to_str().expect("fixture path is UTF-8"))
+            .expect("the declared dependency's lib must be on LD_LIBRARY_PATH");
+        let si = ld
+            .find(stray_lib.to_str().expect("fixture path is UTF-8"))
+            .expect("the scanned stray's lib must be on LD_LIBRARY_PATH");
+        assert!(
+            di < si,
+            "the DECLARED dependency's lib must precede the scanned stray's on LD_LIBRARY_PATH (the loader takes the first match): {ld}"
         );
         Ok(())
     }
@@ -897,9 +2935,7 @@ mod check_ownership {
         } else {
             let (env, cached) = resolve_lake_env(&store, &project)?;
             assert!(!cached, "fixture must miss both environment caches");
-            let shared = resolve_or_share_lake_env(&store, &project, "uncached-share")?
-                .unwrap()
-                .0;
+            let shared = resolve_or_share_lake_env(&store, &project, "uncached-share")?;
             let prefix = fs::read_to_string(root.join("prefix"))?;
             for env in [&env, &shared] {
                 assert_eq!(env["LAKE"], format!("{}/bin/lake", prefix.trim()));
@@ -1071,8 +3107,14 @@ mod check_ownership {
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let prev_lp = std::env::var_os("LEAN_PATH");
-        std::env::remove_var("LEAN_PATH");
+        // Guards, not a hand save/restore: the serve expect below is a panic point between
+        // the old set_var and its restore, which would leak the mixed LEAN_PATH into every
+        // later test under the lock. TURBO_LEAN_DAEMON is unset like every serve-calling
+        // sibling: in daemon mode `caller_lean_path_utf8` ignores the process LEAN_PATH,
+        // so an ambient daemon flag would drop the entries the exact-equality assert
+        // below expects.
+        let _unset_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
         let tmp_dir = std::env::temp_dir().join(format!(
             "turbo_lean_test_olean_inv_{}_{}",
             std::process::id(),
@@ -1081,6 +3123,9 @@ mod check_ownership {
         let lib_dir = tmp_dir.join("lib");
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(lib_dir.join("Foo")).expect("create dummy LEAN_PATH dir");
+        // The guards-over-hand-restore reasoning covers the fixture dir too: the many
+        // asserts below are panic points ahead of any trailing cleanup.
+        let _cleanup = crate::pack::tests::RemoveOnDrop(tmp_dir.clone());
 
         let olean_path = lib_dir.join("Foo/Bar.olean");
         let mut olean_bytes = vec![0x42u8; 256];
@@ -1150,7 +3195,7 @@ mod check_ownership {
             compute_imported_olean_interface_hashes(mixed_src, &tmp_dir, Some(&mixed_lp));
         assert!(explicit_lp_with_project.contains(&project_user_mod));
 
-        std::env::set_var("LEAN_PATH", &mixed_lp);
+        let _set_lp = crate::pack::tests::ScopedEnvVar::set("LEAN_PATH", &mixed_lp);
         let caller_env_with_project =
             compute_imported_olean_interface_hashes(mixed_src, &tmp_dir, None);
         assert_eq!(caller_env_with_project, explicit_lp_with_project);
@@ -1170,7 +3215,7 @@ mod check_ownership {
             "LEAN_PATH".to_string(),
             format!("{}:{}", local_lean_lib.display(), sysroot_lib.display()),
         );
-        merge_caller_lean_path(&mut lake_ev);
+        serve(&mut lake_ev).expect("a fresh spawn result must serve");
         assert_eq!(
             lake_ev["LEAN_PATH"],
             format!(
@@ -1220,12 +3265,8 @@ mod check_ownership {
         assert_ne!(shadow_h3, shadow_h1);
         assert!(shadow_h3[0].starts_with("ShadowPkg.Sub:"));
         assert!(!shadow_h3[0].ends_with(":missing"));
-
-        match prev_lp {
-            Some(v) => std::env::set_var("LEAN_PATH", v),
-            None => std::env::remove_var("LEAN_PATH"),
-        }
-        let _ = fs::remove_dir_all(&tmp_dir);
+        // Cleanup rides the RemoveOnDrop guard declared at the top, so a panic in any
+        // assert above cleans up the same way the success path does.
     }
 
     #[test]
@@ -1636,6 +3677,69 @@ mod check_ownership {
                 "missing-trace check mutated Lake tree (manifest={manifest_backed})"
             );
         }
+        Ok(())
+    }
+
+    /// The lake-entry rule's named error must survive the MAIN build path, not only the
+    /// `try_` callers the adversarial test exercises: `build_project_modules_native` goes
+    /// through the scheduler, whose search-path read used to call the infallible wrapper
+    /// and sentinel the whole LEAN_PATH, failing per module with the dir name dropped —
+    /// or not at all when every module is a CAS hit. A project whose own path carries `:`
+    /// makes every tool-derived entry a separator carrier, so the build must refuse up
+    /// front, naming the dir.
+    #[test]
+    fn native_build_names_the_separator_dir_in_its_error() -> Result<()> {
+        // The sibling fixture discipline: the session root (bound BEFORE the env lock,
+        // which its first use takes), a drop-owned tree so a failing assert leaks nothing
+        // into the shared temp root, and the toolchain SKIP guard so a host without the
+        // toolchain skips instead of failing on the wrong error text.
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let base = fixture_root.join(format!("sep-native-{}", pack::next_tmp_id()));
+        let proj = base.join("sep:proj");
+        fs::create_dir_all(proj.join("Smoke"))?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _unset_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _unset_daemon = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        fs::write(
+            proj.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            proj.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\n@[default_target]\nlean_lib «Smoke» where\n  globs := #[.one `Smoke.A]\n",
+        )?;
+        fs::write(proj.join("Smoke/A.lean"), "def a : Nat := 1\n")?;
+        // The probe reads the dir's `lean-toolchain` and resolves executables by toolchain
+        // NAME, so the `:` in the project path cannot trip it into a false skip.
+        if !crate::pack::tests::skip_unless_toolchain(&proj) {
+            return Ok(());
+        }
+        let mut store = TurboStore::open(Some(&proj.join(".turbo-test-store")))?;
+        let err = crate::module_builder::build_project_modules_native(
+            &mut store,
+            &proj,
+            &["Smoke.A".to_string()],
+            "trusted-internal",
+            1,
+            false,
+            true,
+            None,
+        )
+        .expect_err("a `:`-carrying project dir must fail the native build up front");
+        let msg = format!("{err:#}");
+        // Either LAYER's refusal satisfies the pin, so long as the dir is NAMED: the
+        // per-entry rule ("cannot be a LEAN_PATH entry") and the project-dir check
+        // ("path-list separator") state the same fail-closed property, and this test must
+        // not punish the refusal moving a layer earlier.
+        assert!(
+            msg.contains("sep:proj")
+                && (msg.contains("cannot be a LEAN_PATH entry")
+                    || msg.contains("path-list separator")),
+            "the through-path error must name the dir through either layer's rule: {msg}"
+        );
         Ok(())
     }
 

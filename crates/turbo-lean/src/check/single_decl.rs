@@ -4175,6 +4175,17 @@ pub(super) fn check_single_decl(
             "elapsed_ms": t0.elapsed().as_millis(),
             "compact_summary": format!("OK decl={target_decl} stage=kernel_audit"),
         });
+        // This kernel-audit arm PERSISTS NOTHING by design: everything between the gate
+        // and this summary only reads (the attested-receipt lookups, the audit run), so
+        // the field is false by construction, healthy key or marked — reporting true
+        // off the key's health alone would claim a store this arm never made. The
+        // degrade reason still rides when the key is marked, so a degraded run names
+        // its cause here like everywhere else.
+        super::note_receipts_persisted(
+            &mut result,
+            false,
+            crate::lake_build::degraded_search_reason(&shard_key),
+        );
         insert_allow_sorry_fields(&mut result, false, false, &[]);
         kernel_prov.insert_json_fields(&mut result);
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
@@ -4565,13 +4576,13 @@ pub(super) fn check_single_decl(
                 )
             };
             let endpoint = format!("{}/check-shard", remote_url.trim_end_matches('/'));
-            let cached_env = if db_warm_on_open {
-                let env_key = TurboStore::compute_lake_env_key(canon_dir);
-                store.get_lake_env(&env_key).ok().flatten()
-            } else {
-                None
-            };
-            let local_lean_path = resolve_remote_lean_path(canon_dir, cached_env.as_ref());
+            // The checked store-backed read, with the shared error policy: a parse failure
+            // heals to None inside the store read, so an Err is a real SQLite failure and
+            // propagates instead of silently changing the remote search path. Unlike
+            // single-file's remote arm, which runs this read only when no lib dir exists,
+            // this arm reads it unconditionally.
+            let (_, local_lean_path) =
+                crate::lake_build::remote_lean_path_from_store(store, canon_dir, db_warm_on_open)?;
 
             let fast_candidates: Vec<(&str, bool)> = fast_olean_src
                 .as_ref()
@@ -4926,11 +4937,15 @@ pub(super) fn check_single_decl(
             } else {
                 None
             };
+            // `lake_env_cache_hit` has ONE meaning — "the lake env this check used came
+            // from a cache row" — so these two arms, which resolve from DISK alone (no env
+            // at all via the zygote; a disk-walked remote path), report `false` whatever
+            // the store's warm flag says: the same rule as single-file's arms.
             let (mut env_vars, mut env_cache_hit, mut lean_bin, local_lean_path) =
                 if verified_via_zygote {
                     (
                         HashMap::new(),
-                        db_warm_on_open,
+                        false,
                         resolve_lean_bin(canon_dir)?,
                         String::new(),
                     )
@@ -4941,7 +4956,7 @@ pub(super) fn check_single_decl(
                     let lp = resolve_remote_lean_path(canon_dir, None);
                     let mut fast_ev = HashMap::new();
                     fast_ev.insert("LEAN_PATH".to_string(), lp.clone());
-                    (fast_ev, db_warm_on_open, resolve_lean_bin(canon_dir)?, lp)
+                    (fast_ev, false, resolve_lean_bin(canon_dir)?, lp)
                 } else {
                     let (ev, ech) = resolve_lake_env(store, canon_dir)?;
                     let lb = resolve_lean_bin(canon_dir)?;
@@ -5215,7 +5230,12 @@ pub(super) fn check_single_decl(
                         z_url,
                         &zreq,
                         || {
-                            if !inflight_tx_open {
+                            // A degraded split's receipt can never match a later read, so
+                            // the callback never BEGINS its publish — an ECONOMY pre-skip:
+                            // the store's one publish entrance refuses the marked key and
+                            // stages nothing either way, so beginning would only build
+                            // receipt bytes the filter throws away.
+                            if !inflight_tx_open && !split.deps_degraded {
                                 if let Ok(r_bytes) = make_attested_shard_receipt_bytes(
                                     target_decl,
                                     &shard.prefix_env_hash,
@@ -5230,14 +5250,17 @@ pub(super) fn check_single_decl(
                                         r_bytes,
                                         1i64,
                                     )];
-                                    if store
-                                        .begin_inflight_publish_theorem_shards(
+                                    // The flag means "a transaction is open", so it reads
+                                    // the STAGED outcome, never bare `Ok`: a begin whose
+                                    // filter dropped every item opens no transaction.
+                                    if matches!(
+                                        store.begin_inflight_publish_theorem_shards(
                                             toolchain,
                                             "trusted",
                                             &single_pub,
-                                        )
-                                        .is_ok()
-                                    {
+                                        ),
+                                        Ok(crate::db::InflightBegin::Staged)
+                                    ) {
                                         inflight_tx_open = true;
                                     }
                                 }
@@ -5784,8 +5807,19 @@ pub(super) fn check_single_decl(
             }
             insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
             kernel_prov.insert_json_fields(&mut out_json);
+            // The single-decl arm's publishes all ride this key's lease, which answers a
+            // stub leader for a marked key — the same marker is this summary's truth.
+            super::note_receipts_persisted(
+                &mut out_json,
+                !crate::lake_build::key_carries_degrade(&shard_key),
+                crate::lake_build::degraded_search_reason(&shard_key),
+            );
             if inflight_tx_open {
                 store.commit_inflight_publish_for_lease(&lease.action_key)?;
+            } else if split.deps_degraded {
+                // Verified fail-closed above, but a receipt keyed on this computation's
+                // degraded `prefix_env_hash` (`SplitResult::deps_degraded`) can never
+                // match a later read: skip the persist, keep the verdict.
             } else {
                 let receipt = make_attested_shard_receipt_bytes(
                     target_decl,
@@ -5807,6 +5841,9 @@ pub(super) fn check_single_decl(
             drop(lease);
 
             if db_warm_on_open
+                // Fission seeds persist under the same degraded-keyed hashes as the
+                // receipt above, so they skip on the same flag.
+                && !split.deps_degraded
                 && fission_sub_shards.len() >= 2
                 && fission_cached_subshards == 0
                 && fission_verified_subshards == 0

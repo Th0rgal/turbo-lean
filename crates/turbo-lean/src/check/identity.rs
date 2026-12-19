@@ -463,19 +463,32 @@ fn resolve_identity_probe_context(
     let env = if is_untrusted {
         None
     } else {
-        let mut ev = crate::lake_build::spawn_lake_env(project_dir)?;
-        crate::lake_build::merge_caller_lean_path(&mut ev);
+        // One spawn-and-serve step, fed by the spawn's own validated pairs (no re-walk of
+        // the dirs the construction just checked). This path can propagate, so a bad
+        // caller LEAN_PATH names itself here instead of becoming the NUL sentinel and
+        // dying much later at the Command spawn as Rust's generic "nul byte found in
+        // provided data".
+        let mut ev = crate::lake_build::spawn_and_serve_lake_env(project_dir)
+            .context("Failed to serve the Lake env for declaration identity")?;
         if !extra_ro_olean_dirs.is_empty() {
-            let prefix = extra_ro_olean_dirs
-                .iter()
-                .map(|d| d.to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join(":");
-            let combined = match ev.get("LEAN_PATH").filter(|s| !s.is_empty()) {
-                Some(existing) => format!("{prefix}:{existing}"),
-                None => prefix,
-            };
-            ev.insert("LEAN_PATH".to_string(), combined);
+            // The checked-entry arm every builder that mints entries shares: the old
+            // `to_string_lossy` + `:` hand-join corrupted a non-UTF-8 dir into U+FFFD
+            // text and joined a `:`-carrying dir into a splittable LEAN_PATH; the
+            // helper names the offending dir instead of dying later at the spawn.
+            let mut prefix_parts: Vec<String> = Vec::new();
+            for d in extra_ro_olean_dirs {
+                if let Some(s) = crate::module_builder::checked_lean_path_entry(d)? {
+                    prefix_parts.push(s);
+                }
+            }
+            let prefix = prefix_parts.join(":");
+            if !prefix.is_empty() {
+                let combined = match ev.get("LEAN_PATH").filter(|s| !s.is_empty()) {
+                    Some(existing) => format!("{prefix}:{existing}"),
+                    None => prefix,
+                };
+                ev.insert("LEAN_PATH".to_string(), combined);
+            }
         }
         Some(ev)
     };

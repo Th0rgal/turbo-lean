@@ -416,6 +416,14 @@ pub fn try_stateless_remote_check(
         "elapsed_ms": dur_ms
     });
     kernel_prov.insert_json_fields(&mut out_json);
+    // The remote arm ships the shard keys as computed: a degraded split's marked keys
+    // are refused by the server's store gates exactly as they would be locally, so the
+    // same flag is this summary's truth too.
+    super::note_receipts_persisted(
+        &mut out_json,
+        !split.deps_degraded,
+        super::split_degrade_reason(&split),
+    );
     if json_output {
         println!("{}", serde_json::to_string_pretty(&out_json)?);
     } else {

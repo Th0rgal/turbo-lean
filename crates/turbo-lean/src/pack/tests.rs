@@ -32,7 +32,9 @@ fn publish_test_trusted_module_unit(
     {
         let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
         let guard = store.native_ingest_guard()?;
-        let entries = store.stage_blob_batch(&staged, "trusted", 0, Some((&guard, &mut lease)))?;
+        let entries = store
+            .stage_blob_batch(&staged, "trusted", 0, Some((&guard, &mut lease)))?
+            .expect("fixture keys are unmarked, so the stager's degrade refusal cannot fire");
         store.publish_action(&lease, &entries, duration_ms, 0, heartbeats, "trusted")?;
     }
     Ok(())

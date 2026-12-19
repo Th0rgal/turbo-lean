@@ -3266,9 +3266,12 @@ pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &st
     lib.lib_name = Some(raw.to_string());
     Ok(())
 }
+/// Every caller is a parse/unknown-shape refusal — a construct the static model cannot
+/// represent — so this funnel states `CantModel`; a soundness refusal calls
+/// [`unsupported_lake_field`] itself with `RefusalClass::Soundness`, or bails untagged.
 pub(super) fn reject_pkg_decl(pkg: &mut PackageConfig, is_root: bool, why: String) -> Result<()> {
     pkg.output_ownership_known = false;
-    unsupported_lake_field(&mut pkg.unsupported, is_root, why)
+    unsupported_lake_field(&mut pkg.unsupported, is_root, RefusalClass::CantModel, why)
 }
 /// The lakefile scope a field belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3341,9 +3344,44 @@ pub(super) fn classify_lake_field(scope: LakeScope, key: &str, val: &str) -> Lak
 }
 /// A field turbo-lean cannot build like Lake: the root package fails closed now; a dependency
 /// records `why` in `slot`, so only building one of its modules fails closed.
-pub(super) fn unsupported_lake_field(slot: &mut Option<String>, is_root_pkg: bool, why: String) -> Result<()> {
+/// How a fail-closed refusal through [`unsupported_lake_field`] classes for the trusted
+/// stock-lake fallback. The caller states it: `CantModel` is a shape the static model
+/// cannot REPRESENT (an unknown field, a dynamic construct — the class the fallback
+/// exists for) and carries the opt-in [`UnmodeledLakeConfig`] marker; `Soundness` is a
+/// config the model READ fine and refuses to vouch for (a TOML `needs` naming a target:
+/// nothing hashes the named input, so a resolve-only caller would vouch for a stale
+/// `.olean`), and stays unmarked so no consumer falls back to real lake on it. The
+/// split exists because the TOML `needs` sites force `is_root_pkg = true` to fail
+/// closed for every package, and one flag cannot say both "fail closed" and
+/// "can't model".
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefusalClass {
+    CantModel,
+    Soundness,
+}
+
+/// The shared fail-closed funnel for fields and constructs the parser does not read:
+/// records on a dependency's slot, fails closed on the root (and wherever a caller
+/// forces `is_root_pkg`), with the marker decided by `class`.
+pub(super) fn unsupported_lake_field(slot: &mut Option<String>, is_root_pkg: bool, class: RefusalClass, why: String) -> Result<()> {
     if is_root_pkg && !c_abi::verify_static_lake_config(true, true, false, false) {
-        anyhow::bail!("{}: fail-closed static Lake config gate", why);
+        // The OPT-IN can't-model marker: every unknown-field and dynamic-construct
+        // refusal funnels here (`reject_pkg_decl` forwards too), and these are exactly
+        // the shapes the trusted stock-lake fallback exists for — the model cannot
+        // represent them, while real lake loads them fine. A soundness refusal states
+        // `RefusalClass::Soundness` (or bails at its own site) and stays unmarked.
+        // The marker IS the error, carrying the refusal message in its Display:
+        // `downcast_ref` finds the type at the root, and `{}` and `{:#}` both read
+        // the specific text and nothing else. A unit marker with the message attached
+        // as context kept `{}` right but put the marker's generic line at the END of
+        // `{:#}` — stamped onto every refusal a human read, and breaking every
+        // suffix-shaped matcher (`target_src_dir` trims the gate suffix off `{:#}`,
+        // which the trailer pushed out of suffix position).
+        let msg = format!("{}: fail-closed static Lake config gate", why);
+        return Err(match class {
+            RefusalClass::CantModel => anyhow::Error::new(UnmodeledLakeConfig(msg)),
+            RefusalClass::Soundness => anyhow::anyhow!(msg),
+        });
     }
     slot.get_or_insert(why);
     Ok(())
@@ -3373,7 +3411,10 @@ pub(super) fn dep_declared_target_names(pkg: &PackageConfig) -> Vec<String> {
 /// A `needs := [...]` in a `lakefile.toml` that actually names a target.
 ///
 /// Such a `needs` fails closed for *every* package, so its call sites pass `is_root_pkg = true`
-/// to [`unsupported_lake_field`]. Recording it in `unsupported` would only fail once one of the
+/// to [`unsupported_lake_field`] — with [`RefusalClass::Soundness`], because this is a refusal
+/// of a config the model read fine, never a can't-model (marked, the trusted stock-lake guard
+/// would warn and run real lake on exactly the config whose inputs nothing hashed).
+/// Recording it in `unsupported` would only fail once one of the
 /// package's own modules is built, but this parser reads no `input_file` / `input_dir`
 /// declarations out of TOML (`[[input_dir]]` / `[[input_file]]` fail closed), so the named input
 /// is one that nothing hashes: the digest and staleness callers that merely resolve the config
@@ -3394,14 +3435,29 @@ pub(super) fn check_lake_field(
     val: &str,
     location: impl FnOnce() -> String,
 ) -> Result<()> {
-    let (what, passive) = match classify_lake_field(scope, key, val) {
-        LakeField::Passive => ("", true),
-        LakeField::Unsupported => ("Unsupported value for", false),
-        LakeField::Unknown => { *output_ownership_known = false; ("Unsupported", false) }
+    // The class derives from `classify_lake_field`'s OWN VERDICT, never from key names:
+    // `Unsupported` means a KNOWN field whose VALUE the model read fine and refuses
+    // to vouch for (`precompileImports := true`, a non-default `backend`, a non-empty
+    // `plugins`) — Soundness by the enum's own definition, so the trusted stock-lake
+    // fallback never runs a workspace whose refused value it would re-enact — while
+    // `Unknown` is a KEY the model cannot represent, the one class the fallback
+    // exists for. The first cut of this split named three keys (`extraDepTargets`,
+    // `plugins`, `dynlibs`) and defaulted the rest to CantModel: exclude-by-name,
+    // the exact pattern the marker doc records failing three-then-once-more times —
+    // every known-key refused value outside the three (bootstrap := true, a debug
+    // buildType) fell to the fallback. Deriving from the variant ends the class.
+    // (`Passive`'s class is never read: the passive arm returns before any refusal.)
+    let (what, passive, class) = match classify_lake_field(scope, key, val) {
+        LakeField::Passive => ("", true, RefusalClass::Soundness),
+        LakeField::Unsupported => ("Unsupported value for", false, RefusalClass::Soundness),
+        LakeField::Unknown => {
+            *output_ownership_known = false;
+            ("Unsupported", false, RefusalClass::CantModel)
+        }
     };
     if c_abi::verify_static_lake_config(true, !passive, false, false) { return Ok(()); }
     let scope_name = match scope { LakeScope::Package => "package", LakeScope::Lib => "lean_lib", LakeScope::Exe => "lean_exe" };
-    unsupported_lake_field(slot, is_root_pkg, format!("{} {} field `{}` in {}", what, scope_name, key, location()))
+    unsupported_lake_field(slot, is_root_pkg, class, format!("{} {} field `{}` in {}", what, scope_name, key, location()))
 }
 /// Check whether a passive field becomes unsupported for C object compilation vs shared/dynlib linking.
 pub(super) fn classify_native_unsupported_field(scope: LakeScope, key: &str, val: &str, location: &dyn Fn() -> String) -> (Option<String>, Option<String>) {
@@ -3971,6 +4027,7 @@ pub(super) fn parse_lakefile_toml_inner(
                     "needs" if toml_needs_names_a_target(&val_accum) => unsupported_lake_field(
                         &mut pkg.unsupported,
                         true,
+                        RefusalClass::Soundness,
                         format!("Unsupported `needs` in {}", location()),
                     )?,
                     other => {
@@ -4073,9 +4130,18 @@ pub(super) fn parse_lakefile_toml_inner(
                             ) {
                                 let _ = c_abi::verify_static_lake_config(true, false, false, true);
                                 pkg.output_ownership_known = false;
+                                // Soundness, not CantModel: TOML cannot declare custom
+                                // facets, so an unlisted name here is a KNOWN field at a
+                                // parsed value the model refuses to vouch for — the
+                                // fallback must not re-enact it (the classify_lake_field
+                                // rule). The ownership clear above stays: an unmodeled
+                                // facet choice still changes which outputs lake builds.
+                                // The lakefile.lean arm keeps CantModel on purpose — a
+                                // .lean config can declare the facet its name references.
                                 unsupported_lake_field(
                                     &mut lib.unsupported,
                                     is_root_pkg,
+                                    RefusalClass::Soundness,
                                     format!(
                                         "Unsupported defaultFacet `{}` on library `{}` in {}",
                                         f,
@@ -4090,6 +4156,7 @@ pub(super) fn parse_lakefile_toml_inner(
                     "needs" if toml_needs_names_a_target(&val_accum) => unsupported_lake_field(
                         &mut lib.unsupported,
                         true,
+                        RefusalClass::Soundness,
                         format!(
                             "Unsupported `needs` on library `{}` in {}",
                             lib.name,
@@ -4157,6 +4224,7 @@ pub(super) fn parse_lakefile_toml_inner(
                     "needs" if toml_needs_names_a_target(&val_accum) => unsupported_lake_field(
                         &mut exe.unsupported,
                         true,
+                        RefusalClass::Soundness,
                         format!(
                             "Unsupported `needs` on executable `{}` in {}",
                             exe.name,
@@ -5660,8 +5728,10 @@ pub(crate) fn parse_lakefile_lean_without_disk_inputs(pkg_root: &Path, lean_path
 pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool, hash_inputs_from_disk: bool) -> Result<PackageConfig> {
     let raw = fs::read_to_string(lean_path).with_context(|| format!("Failed to read {}", lean_path.display()))?;
     let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
+    // The opt-in can't-model marker's second site: Lean syntax the static lexer cannot
+    // read is the model's limitation, not the config's fault — real lake loads it.
     let (guarded, flat, multiline_lines) = lakefile_lexical_guard(&raw, is_root_pkg)
-        .map_err(|e| anyhow::anyhow!("Unsupported Lean syntax in {}: {}: fail-closed static Lake config gate", lean_path.display(), e))?;
+        .map_err(|e| anyhow::Error::new(UnmodeledLakeConfig(format!("Unsupported Lean syntax in {}: {}: fail-closed static Lake config gate", lean_path.display(), e))))?;
     if guarded != splitter::strip_lean_comments(&raw) {
         anyhow::bail!("Unsupported Lean syntax in {}: comment/string scanners disagree: fail-closed static Lake config gate", lean_path.display());
     }
@@ -5688,7 +5758,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         for forbidden in ["meta if ", "meta if(", "run_cmd", "run_elab", "run_meta", "#eval", "elab ", "elab_rules", "macro ", "macro_rules", "script ", "lean_script ", "post_update", "IO.Process", "System.Process"] {
             if !is_root_pkg && (matches!(forbidden, "script " | "lean_script " | "post_update") || (in_hook_body && matches!(forbidden, "IO.Process" | "System.Process"))) { continue; }
             if t.starts_with(forbidden) || t.contains(&format!(" {forbidden}")) {
-                unsupported_lake_field(&mut pkg_unsupported, is_root_pkg, format!("Unsupported dynamic Lake construct `{}` in {} at line {ln}", forbidden.trim(), lean_path.display()))?;
+                unsupported_lake_field(&mut pkg_unsupported, is_root_pkg, RefusalClass::CantModel, format!("Unsupported dynamic Lake construct `{}` in {} at line {ln}", forbidden.trim(), lean_path.display()))?;
             }
         }
     }
@@ -5877,7 +5947,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     let _ = scope.on_scope_cmd(trimmed);
                     let slot = match &current_block { &DeclBlock::LeanLib { idx, .. } => &mut pkg.libs[idx].unsupported, &DeclBlock::LeanExe { idx, .. } => &mut pkg.exes[idx].unsupported, _ => &mut pkg.unsupported };
                     pkg.output_ownership_known = false;
-                    unsupported_lake_field(slot, is_root_pkg, format!("Unsupported statement `{trimmed}` inside declaration block in {} at line {line_no}", lean_path.display()))?;
+                    unsupported_lake_field(slot, is_root_pkg, RefusalClass::CantModel, format!("Unsupported statement `{trimmed}` inside declaration block in {} at line {line_no}", lean_path.display()))?;
                     continue;
                 };
                 let key = k_raw.trim();
@@ -5929,9 +5999,11 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                         } else if !is_root_pkg && decl_tgts.iter().any(|t| *t == n) {
                             let kind = if custom_tgts.contains(&n) { "custom target" } else { "sibling target" };
                             cust_needs.push(n.clone());
-                            unsupported_lake_field(u, is_root_pkg, format!("Unsupported `needs` {kind} `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no}", lean_path.display()))?;
+                            unsupported_lake_field(u, is_root_pkg, RefusalClass::Soundness, format!("Unsupported `needs` {kind} `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no}", lean_path.display()))?;
                         } else {
                             if is_root_pkg { let _ = c_abi::verify_static_lake_config(true, true, false, false); }
+                            // A refusal, not a can't-model: unmarked, so the trusted
+                            // stock-lake guard stays fatal (the marker is opt-in).
                             anyhow::bail!("Unsupported `needs` entry `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no} (not a previously declared `input_file` / `input_dir` of the package): fail-closed static Lake config gate", lean_path.display());
                         }
                     }
@@ -5978,7 +6050,11 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                                     if !matches!(f.as_str(), "leanArts" | "LeanLib.leanArtsFacet" | "olean" | "ilean" | "c" | "static" | "LeanLib.staticFacet" | "shared" | "LeanLib.sharedFacet" | "default" | "modules") {
                                         let _ = c_abi::verify_static_lake_config(true, false, false, true);
                                         pkg.output_ownership_known = false;
-                                        unsupported_lake_field(&mut lib.unsupported, is_root_pkg, format!("Unsupported defaultFacet `{f}` on library `{}` in {}", lib.name, lean_path.display()))?;
+                                        // CantModel on purpose, unlike the TOML arm: a
+                                        // lakefile.lean can DECLARE custom facets, so an
+                                        // unlisted name may reference one the static
+                                        // model cannot represent at all.
+                                        unsupported_lake_field(&mut lib.unsupported, is_root_pkg, RefusalClass::CantModel, format!("Unsupported defaultFacet `{f}` on library `{}` in {}", lib.name, lean_path.display()))?;
                                     }
                                 }
                                 lib.default_facets = facets;
@@ -6014,7 +6090,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                             "filter" if ext.is_some() => (input.extension, input.extensions) = ext.unwrap(),
                             other => {
                                 pkg.output_ownership_known = false;
-                                unsupported_lake_field(&mut input.unsupported, is_root_pkg, format!("Unsupported `{}` field `{} := {}` in {} at line {} (only `path`, `text` and `filter := .extension \"<ext>\"`)", if input.is_dir { "input_dir" } else { "input_file" }, other, val_accum, lean_path.display(), line_no))?;
+                                unsupported_lake_field(&mut input.unsupported, is_root_pkg, RefusalClass::CantModel, format!("Unsupported `{}` field `{} := {}` in {} at line {} (only `path`, `text` and `filter := .extension \"<ext>\"`)", if input.is_dir { "input_dir" } else { "input_file" }, other, val_accum, lean_path.display(), line_no))?;
                             }
                         }
                     }
@@ -7700,6 +7776,11 @@ where
 
 /// A declared Lake input that cannot be hashed. Workspace-wide input digests fold every
 /// package's inputs, so this never counts as an unimported dependency's refused config.
+/// Minted as the ROOT error (`anyhow::Error::new`), with the I/O cause STRINGIFIED into
+/// its message. Under the opt-in `UnmodeledLakeConfig` rule it is fatal in the trusted
+/// stock-lake guard like every other unclassified error; the type stays so a reader (or
+/// a test) can tell this I/O-equivalent read failure from a parse refusal by downcast
+/// rather than by message text.
 #[derive(Debug)]
 pub(super) struct UnreadableLakeInput(String);
 impl std::fmt::Display for UnreadableLakeInput {
@@ -7786,6 +7867,9 @@ pub(super) fn finalize_package_config(
         if is_root_pkg {
             let _ = c_abi::verify_static_lake_config(true, true, false, false);
         }
+        // A refusal, not a can't-model: unmarked, so the trusted stock-lake guard
+        // stays fatal here instead of falling back around the gate (the marker is
+        // opt-in at the can't-model helpers).
         anyhow::bail!(
             "Unsupported `needs` entry `{}` on {} `{}` in {} (not an `input_file` / `input_dir` of the package): fail-closed static Lake config gate",
             need,
@@ -7855,6 +7939,9 @@ pub(super) fn finalize_package_config(
         }
     }
     let check_allowed_args = |args: &[String], scope: &str| -> Result<()> {
+        // A refusal, not a can't-model — the same allowlist family as the option gate
+        // below. Unmarked: under the opt-in marker rule the trusted stock-lake guard
+        // stays fatal on it, so the fallback can never run with the refused argument.
         validate_lean_args(args.iter().map(|a| verification_lake_arg(a))).map_err(|error| {
             anyhow::anyhow!(
                 "{} of {} ({}): {error:#}",
@@ -7875,6 +7962,10 @@ pub(super) fn finalize_package_config(
                     }
                     _ => String::new(),
                 };
+                // A refusal, not a can't-model: the option allowlist is a soundness
+                // gate, so the trusted stock-lake guard must stay fatal here rather
+                // than run real lake on the refused option. Unmarked on purpose — the
+                // can't-model marker is opt-in, so every refusal defaults fatal.
                 anyhow::bail!(
                     "Unsupported or unsafe Lean option `{}={}` in {} of {} ({}){hint}: fail-closed static Lake config gate",
                     k.to_lean_string(),
@@ -7943,6 +8034,41 @@ pub(crate) fn resolve_package_lean_lib_dir(pkg_root: &Path, config_file: Option<
         .map(|cfg| cfg.build_root().join(cfg.lean_lib_dir))
         .unwrap_or_else(|_| pkg_root.join(".lake/build/lib/lean"))
 }
+/// The static Lake model CANNOT REPRESENT a config it could read: the TYPED marker the
+/// trusted stock-lake guard downcasts for, so only this class takes its warn-and-run
+/// fallback. The marker is OPT-IN, minted with its refusal message at
+/// exactly the sites that mean "can't model" — `unsupported_lake_field`'s fail-closed
+/// arm under `RefusalClass::CantModel` (which `reject_pkg_decl` and every unknown-field
+/// path funnel through; a soundness refusal through the same funnel states `Soundness`
+/// and comes out unmarked) and the lexical guard's wrap — so EVERY unclassified error
+/// stays fatal by default: I/O and permission failures, unreadable inputs, soundness
+/// refusals (an unsafe Lean option, a non-allowlisted arg, a `needs` entry naming
+/// nothing the model knows, a TOML `needs` naming a target) and any future bail nobody
+/// classified. The earlier default-marking chokepoint wrapped everything that was not
+/// an excluded type, which meant each soundness refusal had to be found and excluded BY
+/// NAME — three were missed in one review round, and each would have run real lake on a
+/// config the gate refused; the class parameter exists because one more leaked AFTER
+/// the opt-in flip, through the shared fail-closed arm's unconditional marking. Fail
+/// closed is the default a verifier owes; the cost is that a can't-model bail outside
+/// the tagged helpers fails a trusted project loudly until it is tagged forward.
+/// The marker CARRIES its refusal message and displays as exactly that message: the
+/// type is the classification (`downcast_ref` at the root), the string is the cause,
+/// and no display shape prints a generic line beside it. The unit-struct-plus-context
+/// form was tried first and rejected: `{:#}` appended "the static Lake config model
+/// cannot represent this configuration" to EVERY can't-model refusal — noise on each
+/// one a human read, and a break for every suffix-shaped matcher over the rendered
+/// chain (`target_src_dir` trims the gate suffix off `{:#}`, which the trailer pushed
+/// out of suffix position, so refused root `srcDir`s recorded a message nothing
+/// trimmed).
+#[derive(Debug)]
+pub(crate) struct UnmodeledLakeConfig(String);
+impl std::fmt::Display for UnmodeledLakeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for UnmodeledLakeConfig {}
+
 pub(super) fn resolve_package_config_file(
     pkg_root: &Path,
     is_root_pkg: bool,
@@ -7954,8 +8080,16 @@ pub(super) fn resolve_package_config_file(
         .and_then(|p| p.extension())
         .and_then(|e| e.to_str())
     {
-        Some("lean") => return parse_lakefile_lean(pkg_root, path.as_ref().unwrap(), is_root_pkg),
-        Some("toml") => return parse_lakefile_toml(pkg_root, path.as_ref().unwrap(), is_root_pkg),
+        // No default wrap here: the `UnmodeledLakeConfig` marker is OPT-IN at the
+        // can't-model sites (`unsupported_lake_field`'s fail-closed arm, the lexical
+        // guard's wrap), so a parse error nobody classified stays fatal in the trusted
+        // stock-lake guard instead of silently reading as "can't model".
+        Some("lean") => {
+            return parse_lakefile_lean(pkg_root, path.as_ref().unwrap(), is_root_pkg)
+        }
+        Some("toml") => {
+            return parse_lakefile_toml(pkg_root, path.as_ref().unwrap(), is_root_pkg)
+        }
         _ => {}
     }
     let _ = c_abi::verify_static_lake_config(false, false, false, false);
@@ -12176,7 +12310,10 @@ fn build_module_dag_inner_unchecked(
     let external_lean_path_dirs = if is_untrusted {
         Vec::new()
     } else {
-        trusted_lean_path_dirs(cfg)
+        // Propagate the caller-read error (a non-UTF-8 caller LEAN_PATH): an infallible
+        // wrapper here would swallow it into "no trusted dirs", silently dropping every
+        // prebuilt external olean lookup.
+        try_trusted_lean_path_dirs(cfg)?
     };
     let mut nodes: BTreeMap<String, ModuleNode> = BTreeMap::new();
     let mut root_modules = Vec::new();
@@ -13934,6 +14071,36 @@ pub(crate) fn workspace_may_declare_lake_inputs(project_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `imports` and `import_specs` fill in ONE loop (the first occurrence pushes both,
+    /// and the non-prelude Init injection fills both or neither), so emptiness of one is
+    /// emptiness of the other — the import-free gate in `lake_build/cache.rs` reads
+    /// `imports` while the module interface walk reads `import_specs`, and this pin is
+    /// what lets the two gates key on different fields without drifting. One cell per
+    /// module header form.
+    #[test]
+    fn header_imports_and_import_specs_agree_on_emptiness() {
+        for (label, src) in [
+            ("plain import", "import Foo\n"),
+            ("public import", "public import Foo\n"),
+            ("meta import", "meta import Foo\n"),
+            ("module with import", "module\nimport Foo\n"),
+            ("module-less no imports", "def x : Nat := 1\n"),
+            ("module no imports", "module\ndef x : Nat := 1\n"),
+            ("prelude no imports", "prelude\ndef x : Nat := 1\n"),
+            ("prelude module", "module\nprelude\ndef x : Nat := 1\n"),
+            ("import all", "import all Foo\n"),
+        ] {
+            let h = parse_header_info(src);
+            assert_eq!(
+                h.imports.is_empty(),
+                h.import_specs.is_empty(),
+                "{label}: imports={:?} import_specs.len()={}",
+                h.imports,
+                h.import_specs.len()
+            );
+        }
+    }
 
     fn mk_test_pkg(pkg_root: PathBuf) -> PackageConfig {
         PackageConfig {

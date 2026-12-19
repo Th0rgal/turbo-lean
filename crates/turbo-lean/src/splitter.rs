@@ -14,6 +14,14 @@ pub struct TheoremShard {
     pub signature_text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub proof_text: String,
+    /// Bare hex — or, under a degraded search-dir resolve, the degrade marker and its
+    /// KNOWN reason tag PREFIXED onto it (`<INVALID_SEARCH_DIRS_PREFIX>:<reason>:<hex>`),
+    /// so a reader of the shard's identity names the cause rather than a digest
+    /// (detection is the marker alone; `degraded_search_reason` NAMES only the known
+    /// tags and reads any other reason segment as `unknown_degrade_reason`, so a foreign
+    /// tag still fails closed). Never slice, truncate or
+    /// hex-decode this field without checking the marker first: a truncating consumer
+    /// would collide every degraded shard on the shared prefix.
     pub prefix_env_hash: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cone_env_hash: String,
@@ -1100,6 +1108,19 @@ pub struct SplitResult {
     pub imports_header: String,
     pub skeleton_source: String,
     pub interface_hash: String,
+    /// True when the dep-hash list this split folded carried a degraded-computation
+    /// entry (`lake_build::hashes_carry_degraded_entry`). The entry is unique to its one
+    /// call, and the dep list feeds each shard's `prefix_env_hash` — the input every
+    /// persist key starts from — so those keys can never match another computation's.
+    /// `cone_env_hash` hashes the same dep list but keys NO store row (both persist forms
+    /// clear it before writing), and `interface_hash` is fed only the module's own spans;
+    /// neither carries the marker. Persist sites read this flag to skip storing rows no
+    /// later run could use. Recorded AT SPLIT TIME because the fold is one-way: a marker
+    /// in the dep list is invisible once hashed, which is also why the split re-prepends
+    /// the marker onto each shard's folded `prefix_env_hash` (that field's own doc)
+    /// instead of trusting the fold to carry it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deps_degraded: bool,
     pub shards: Vec<TheoremShard>,
     pub hygiene: HygieneReport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -9214,6 +9235,39 @@ fn split_lean_source_inner(
         None
     };
 
+    // One read answers both questions: whether the dep list carries the degrade, and
+    // WHICH known reason to ride on the mark (so no unreachable fallback arm exists).
+    let degrade_reason = crate::lake_build::hashes_degrade_reason(dep_interface_hashes);
+    let deps_degraded = degrade_reason.is_some();
+    if let Some(reason) = degrade_reason {
+        // The degraded marker rides IN the shard identity itself — THE KEY IS THE
+        // CARRIER: the theorem-shard key hashes `prefix_env_hash` and re-applies the
+        // marker on its output, the fission and client-attested keys concatenate it
+        // verbatim, and a HASHED derivation whose inputs carry a degraded entry
+        // re-prepends it (`untrusted_cut_store_key`). The store then refuses marked keys
+        // at BOTH surfaces: the lease gate in `acquire_singleflight`, ahead of every
+        // action-blob write, and the batch publish entrance. A substring check can only
+        // see a marker a derivation KEPT in the key, so a new hashed key must re-prepend
+        // like the others — that duty, plus the two gates, is how a future KEY derivation
+        // inherits the degraded-persist rule. (The split-persist writers, which hold the
+        // split and no key yet, read the recorded `deps_degraded` flag and
+        // `hashes_carry_degraded_entry` instead: three reads, one marker family.)
+        // Lookups under a marked identity can only miss (nothing marked is ever stored),
+        // which is the belt's intent: a result computed with no usable search dirs
+        // neither hits a cached row nor becomes one.
+        // The reason rides the mark (`<PREFIX>:<reason>:<hex>`), read off the degraded
+        // dep list above, so a reader of the shard's identity names the cause instead of
+        // the folded digest; the guard is the one substring predicate, not a prefix read.
+        for shard in &mut shards {
+            if !crate::lake_build::key_carries_degrade(&shard.prefix_env_hash) {
+                shard.prefix_env_hash = format!(
+                    "{}:{reason}:{}",
+                    crate::lake_build::INVALID_SEARCH_DIRS_PREFIX,
+                    shard.prefix_env_hash
+                );
+            }
+        }
+    }
     SplitResult {
         has_ambiguous_scope,
         eligible_for_sharding,
@@ -9221,6 +9275,7 @@ fn split_lean_source_inner(
         imports_header: import_lines.join("\n"),
         skeleton_source,
         interface_hash,
+        deps_degraded,
         shards,
         hygiene,
         attribute_targets,

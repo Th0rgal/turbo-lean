@@ -213,6 +213,15 @@ pub(super) fn write_shm_cached_split(
     known_modified: bool,
     dep_hashes: Vec<String>,
 ) {
+    // The ONE shm-split persist gate: every single-row writer funnels here, and the
+    // slice writers (`Vec<ShmCachedFileSplit>` rows in `lake_build::cache`) apply the
+    // same predicate inline. A degraded dep list's belt entry is unique to its call, so
+    // a row stamped with it can never match a later read, only crowds the cache, and
+    // shadows the healthy write a later run would make at the same key. The check that
+    // produced the split still runs fail-closed; only its persist is skipped.
+    if crate::lake_build::split_row_degraded(&dep_hashes, split.deps_degraded) {
+        return;
+    }
     let entry = ShmCachedFileSplit {
         split_key,
         src_blake3,
@@ -779,17 +788,18 @@ pub(crate) fn run_check_command_inner(
     {
         known_modified_vs_head = true;
         if let Some((ref st_path, _)) = st_paths_opt {
-            let entry = ShmCachedFileSplit {
-                split_key: String::new(),
-                src_blake3: String::new(),
-                split: compact_split_for_shm_cache(&fast_sp),
-                prefix_src: pref_src.clone(),
-                known_modified: true,
-                dep_hashes: fast_deps,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&entry) {
-                let _ = crate::shm_cache::atomic_write_shm(st_path, &bytes);
-            }
+            // Through the ONE shm-split persist gate, like every other writer: a direct
+            // row mint here would persist a degraded dep list or split that the funnel's
+            // degrade skip exists to keep out of the store.
+            write_shm_cached_split(
+                st_path,
+                String::new(),
+                String::new(),
+                &fast_sp,
+                pref_src.clone(),
+                true,
+                fast_deps,
+            );
         }
         (pref_src, None, fast_sp, 0usize)
     } else {
@@ -1112,6 +1122,16 @@ pub(crate) fn run_check_command_inner(
                         &mut kernel_prov, Some(&canon_dir), &search_paths, std::slice::from_ref(&mod_spec.module_name),
                         None, &format!("`--emit-olean` module `{}`", mod_spec.module_name),
                     )?;
+                    // The deferred hand-off's honesty: the verifier reported its
+                    // receipts as persisted on the promise that THIS caller publishes
+                    // the deferred shards (the deferral fires for every engine whose
+                    // shard_cache_digest is Some, the alien engines included), and the
+                    // alien arms never publish — their receipts would need keys under
+                    // the alien digest, a publish shape nothing defines yet. Overwrite
+                    // the claim with what happened; the shards verify again next run.
+                    if !deferred_shards.is_empty() {
+                        note_receipts_persisted(&mut out_json, false, None);
+                    }
                 }
                 let total_ms = t0.elapsed().as_millis() as i64;
                 if let Some(obj) = out_json.as_object_mut() {
@@ -1293,6 +1313,38 @@ pub(crate) struct UntrustedCutsVerdict {
     pub(crate) original_kernel_type_hash: String,
 }
 
+/// The summary's truth about PERSISTENCE, shared by every check arm that prints one:
+/// `persisted` is the SAME condition that guarded the arm's publishes, so the JSON can
+/// never claim a store that did not happen (a hygiene-deferred whole-file publish and a
+/// degraded split's skipped mints both read false here). A degrade also prints one
+/// stderr line naming the KNOWN reason tag — without it the next run's silent full
+/// re-verify has no explanation. Returns the flag so each arm's human-readable line can
+/// say which. (Children of `check` see this without a `pub`.)
+fn note_receipts_persisted(
+    out_json: &mut serde_json::Value,
+    persisted: bool,
+    degrade_reason: Option<&str>,
+) -> bool {
+    out_json["receipts_persisted"] = serde_json::Value::Bool(persisted);
+    if !persisted {
+        if let Some(reason) = degrade_reason {
+            eprintln!(
+                "[turbo-lean] warning: receipts for this run were NOT persisted (the olean search dirs did not resolve: {reason}); the next run re-verifies this file"
+            );
+        }
+    }
+    persisted
+}
+
+/// The degrade reason a split carries on its marked shards (the split writes
+/// `<PREFIX>:<reason>:<hex>` onto each), for the summary helper above.
+fn split_degrade_reason(split: &splitter::SplitResult) -> Option<&str> {
+    split
+        .shards
+        .iter()
+        .find_map(|s| crate::lake_build::degraded_search_reason(&s.prefix_env_hash))
+}
+
 /// Receipt key of one element of an untrusted set, derived from what its replay depended on: the
 /// toolchain, the text it replayed over (`env_source`), the digests of the modules that text
 /// imports (`imports`, as the check path feeds the splitter) and the element itself. The `trusted`
@@ -1313,7 +1365,19 @@ pub(crate) fn untrusted_cut_store_key(
     let env = format!("{}:{}", hash(&imports.join("\n")), hash(env_source));
     let step = format!("{label}:{}", hash(source));
     let key = fission(toolchain, &env, &step, &[]);
-    format!("untrusted-cuts-v5:{key}")
+    let base = format!("untrusted-cuts-v5:{key}");
+    // The import-digest hash above would destroy the degraded marker the digests
+    // carry; re-prepend it so THE KEY STAYS THE CARRIER — with the list's own reason
+    // tag riding along, so a reader of the derived key names the cause: the store's
+    // gates refuse it, and the replay's own economy skip reads the same marker off the
+    // same bytes.
+    if let Some(reason) = crate::lake_build::hashes_degrade_reason(imports) {
+        return format!(
+            "{}:{reason}:{base}",
+            crate::lake_build::INVALID_SEARCH_DIRS_PREFIX
+        );
+    }
+    base
 }
 
 /// Replay `items` (`(step_label, receipt_key, decl_source)`) one by one over `env_source` with no
@@ -1328,6 +1392,14 @@ pub(crate) fn untrusted_cut_store_key(
 ///
 /// The text is untrusted, so each replay runs in a worker under `bwrap` (`sandbox`), never in the
 /// shared pool: elaboration can run code, and the worker is all that stands between it and the host.
+///
+/// A key carrying the degrade marker verifies without storing its receipt: the marker
+/// means the key was built over a DEGRADED import-hash list, whose per-call belt entry no
+/// later run can re-derive — such a receipt would never be read back and only crowd the
+/// store (the hit probe above also never fires for one, for the same reason). THE KEY IS
+/// THE CARRIER (`untrusted_cut_store_key` re-prepends the marker), so the skip here is
+/// the same rule the store's lease and batch gates enforce, derived from the same bytes —
+/// not a flag a caller could thread inconsistently.
 #[allow(clippy::too_many_arguments)]
 fn replay_untrusted_cuts_audited(
     store: &mut TurboStore,
@@ -1407,7 +1479,9 @@ fn replay_untrusted_cuts_audited(
             receipt["kernel_type_hash"] = hash.as_str().into();
         }
         let receipt = serde_json::to_vec(&receipt)?;
-        store.put_theorem_shard(toolchain, key, label, &receipt, dur_ms)?;
+        if !crate::lake_build::key_carries_degrade(key) {
+            store.put_theorem_shard(toolchain, key, label, &receipt, dur_ms)?;
+        }
         verified += 1;
     }
     Ok((hits, verified))
@@ -1662,6 +1736,10 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
     let sandbox = crate::zygote::UntrustedSandboxSpec {
         project_dir: project_dir.to_path_buf(),
     };
+    // Degraded import hashes poison every cut key built below (the belt entry is unique
+    // to this call): `untrusted_cut_store_key` re-prepends the marker onto such keys, so
+    // the replays still run fail-closed and the replay's own key check skips their
+    // receipts — no flag to thread.
     let replay = |store: &mut TurboStore,
                   env: &str,
                   items: &[(String, String, String)],

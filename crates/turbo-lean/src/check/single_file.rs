@@ -30,6 +30,33 @@ pub(super) struct DeferredShardPublish {
     pub dur_ms: i64,
 }
 
+/// Gate the whole-file fresh read's compare on the cached and fresh DEGRADE STATES
+/// AGREEING. The relaxed arm (dep-independent fields only) is legal ONLY when the CACHED
+/// split was degraded too: the shard-publish gate keys on `split.deps_degraded`, so a
+/// fresh-degraded read over a healthy cached split would skip the interface and
+/// prefix-env compares and then publish under the old split's unmarked healthy keys —
+/// receipts minted for a prefix this source may no longer have. The mismatch bails in
+/// BOTH directions, naming each side, so a healthy fresh read over a degraded cached
+/// split names the degrade instead of blaming the source.
+pub(super) fn ensure_fresh_read_degrade_states_agree(
+    file: &Path,
+    cached_degraded: bool,
+    fresh_reason: Option<&str>,
+) -> Result<()> {
+    if fresh_reason.is_some() != cached_degraded {
+        anyhow::bail!(
+            "[TurboLean.KernelGate] source `{}` cannot be re-verified against its cached split: the olean search dirs {} when the split was cached but {} on this read; re-run once the environment is stable",
+            file.display(),
+            if cached_degraded { "did not resolve" } else { "resolved" },
+            match fresh_reason {
+                Some(r) => format!("do not resolve now ({r})"),
+                None => "resolve now".to_string(),
+            },
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_single_file(
     store: &mut TurboStore,
@@ -473,6 +500,14 @@ pub(super) fn check_single_file(
                 }
             }
 
+            // Degraded-persist gate, arm half (economy + honest reporting): a degraded
+            // split's marked keys would be silently filtered at the store's batch
+            // entrance, so publishing here would report `clean_shards_cached: N` and
+            // print "N clean misses cached" for receipts that were never stored.
+            // Clearing the batch makes every count below say what happened.
+            if split.deps_degraded {
+                clean_batch_items.clear();
+            }
             if !clean_batch_items.is_empty() {
                 store.batch_publish_theorem_shards(toolchain, "trusted", &clean_batch_items)?;
             }
@@ -500,6 +535,13 @@ pub(super) fn check_single_file(
                 "elapsed_ms": dur_ms
             });
             kernel_prov.insert_json_fields(&mut out_json);
+            // This arm's publish guard is `!split.deps_degraded` (the clear above), so
+            // that is the truth the summary reports; the stderr line names the reason.
+            super::note_receipts_persisted(
+                &mut out_json,
+                !split.deps_degraded,
+                super::split_degrade_reason(split),
+            );
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             if emit_stdout {
                 if json_output {
@@ -771,17 +813,16 @@ pub(super) fn check_single_file(
             let fast_lib_lean = canon_dir.join(".lake/build/lib/lean");
             let has_pkg_lib_dir = canon_dir.join(".lake/packages").is_dir();
             let (env_cache_hit, lean_path_str) = if fast_lib_lean.exists() || has_pkg_lib_dir {
-                (db_warm_on_open, resolve_remote_lean_path(canon_dir, None))
+                // This arm resolves from the project's OWN DISK and reads no env-cache row,
+                // so the hit flag is FALSE here, one meaning on both branches: "a checked
+                // cache row contributed to a resolve that succeeded". A flag that meant
+                // store warmth in this arm would be indistinguishable, to a telemetry
+                // reader, from a row serve without knowing whether the lib dir existed.
+                (false, resolve_remote_lean_path(canon_dir, None))
             } else {
-                let cached_env = if db_warm_on_open {
-                    let project_key = TurboStore::compute_lake_env_key(canon_dir);
-                    store.get_lake_env(&project_key)?
-                } else {
-                    None
-                };
-                let hit = cached_env.is_some();
-                let lp = resolve_remote_lean_path(canon_dir, cached_env.as_ref());
-                (hit, lp)
+                // One checked read feeds both the hit flag and the resolve; the shared
+                // helper's doc carries the flag's meaning and the error policy.
+                crate::lake_build::remote_lean_path_from_store(store, canon_dir, db_warm_on_open)?
             };
             let req_items: Vec<pack::CheckShardBatchItem> = uncached_shards
                 .iter()
@@ -863,6 +904,20 @@ pub(super) fn check_single_file(
                 "elapsed_ms": dur_ms
             });
             kernel_prov.insert_json_fields(&mut out_json);
+            // The summary field every check arm carries. The receipts this arm mints
+            // land in BOTH stores: the remote's cache serves its re-checks, and the
+            // offload helper publishes LOCAL `client-attested-v1:<shard_key>` rows
+            // through the gated batch entrance — so under a degraded split the
+            // marked keys are refused there (the attested key concatenates the shard
+            // key, so the marker rides into it and the contains-test entrance drops
+            // the row), and the flag below keyed on the split is the truth for both
+            // halves: a degraded split's marked keys can never match again, local or
+            // remote.
+            super::note_receipts_persisted(
+                &mut out_json,
+                !split.deps_degraded,
+                super::split_degrade_reason(split),
+            );
             crate::phase_timing::record_active_span_since("elaboration", elab_started);
             if emit_stdout {
                 if json_output {
@@ -902,10 +957,14 @@ pub(super) fn check_single_file(
     let fast_verified_batch =
         use_parallel_shards && proj_build_verified && prebuilt_batch_mod.is_some();
 
+    // `lake_env_cache_hit` has ONE meaning — "the lake env this check used came from a
+    // cache row" — so the two arms below that resolve from DISK alone (no env at all for
+    // the fast batch; a disk-walked remote path for the daemon arm) report `false`
+    // whatever the store's warm flag says, the same rule as the store-backed read above.
     let (env_vars, env_cache_hit, lean_bin, local_lean_path) = if fast_verified_batch {
         (
             HashMap::new(),
-            db_warm_on_open,
+            false,
             resolve_lean_bin(canon_dir)?,
             String::new(),
         )
@@ -917,7 +976,7 @@ pub(super) fn check_single_file(
             let lp = resolve_remote_lean_path(canon_dir, None);
             let mut fast_ev = HashMap::new();
             fast_ev.insert("LEAN_PATH".to_string(), lp.clone());
-            (fast_ev, db_warm_on_open, resolve_lean_bin(canon_dir)?, lp)
+            (fast_ev, false, resolve_lean_bin(canon_dir)?, lp)
         } else {
             let (ev, ech) = resolve_lake_env(store, canon_dir)?;
             let lb = resolve_lean_bin(canon_dir)?;
@@ -1358,7 +1417,7 @@ pub(super) fn check_single_file(
                     }
                 }
             }
-            if !verified.is_empty() && defer_shard_publish.is_none() {
+            if !verified.is_empty() && defer_shard_publish.is_none() && !split.deps_degraded {
                 let now = db::now_unix();
                 let mut partial_items = Vec::with_capacity(verified.len());
                 for (shard_key, shard, shard_dur_ms) in &verified {
@@ -1387,8 +1446,16 @@ pub(super) fn check_single_file(
         };
 
         let now = db::now_unix();
+        // A degraded dep list poisons every shard key this split produced (its belt entry
+        // is unique to this one call), so the verify above stands but nothing persists or
+        // defers: a receipt under such a key can never be read back by any later run.
+        let publishable = if split.deps_degraded {
+            Vec::new()
+        } else {
+            all_verified
+        };
         if let Some(ref mut deferred) = defer_shard_publish {
-            for (shard_key, shard, shard_dur_ms) in all_verified {
+            for (shard_key, shard, shard_dur_ms) in publishable {
                 let receipt = make_attested_shard_receipt_bytes(
                     shard.decl_name(),
                     &shard.prefix_env_hash,
@@ -1408,8 +1475,8 @@ pub(super) fn check_single_file(
                 });
             }
         } else {
-            let mut batch_items = Vec::with_capacity(all_verified.len());
-            for (shard_key, shard, shard_dur_ms) in all_verified {
+            let mut batch_items = Vec::with_capacity(publishable.len());
+            for (shard_key, shard, shard_dur_ms) in publishable {
                 let receipt = make_attested_shard_receipt_bytes(
                     shard.decl_name(),
                     &shard.prefix_env_hash,
@@ -1441,16 +1508,24 @@ pub(super) fn check_single_file(
         });
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
+        // This arm publishes (or hands the caller's deferral vec) everything it
+        // verified, so only a degraded split withholds the store.
+        let persisted = super::note_receipts_persisted(
+            &mut out_json,
+            !split.deps_degraded,
+            super::split_degrade_reason(split),
+        );
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
             } else {
                 println!(
-                    "[turbo-lean] VERIFIED {} via {} ({} hits, {} misses cached, interface_hash={}.., {} ms)",
+                    "[turbo-lean] VERIFIED {} via {} ({} hits, {} misses {}, interface_hash={}.., {} ms)",
                     file.display(),
                     verify_mode,
                     hits,
                     misses,
+                    if persisted { "cached" } else { "NOT persisted" },
                     &split.interface_hash[..12],
                     dur_ms
                 );
@@ -1480,6 +1555,23 @@ pub(super) fn check_single_file(
             *src = fs::read_to_string(resolved_file)
                 .with_context(|| format!("Failed to read {}", resolved_file.display()))?;
             let actual_deps = compute_imported_olean_interface_hashes(src, canon_dir, None);
+            // A degraded hash computation (no usable search dirs) carries a per-call belt
+            // entry that makes every recomputation's DEP-FOLDED fields differ ON PURPOSE,
+            // so the full divergence compare below would blame the SOURCE for what is
+            // really the degrade. Under a degraded recomputation, compare only the
+            // dep-independent fields instead of bailing outright: a large file whose
+            // source did not change must still verify under a degraded env, exactly
+            // like a small one whose cached hash matched.
+            // ONE predicate on BOTH sides, by construction: the cached side's
+            // `split.deps_degraded` was folded from `hashes_degrade_reason` (the
+            // splitter), so the fresh side calls the SAME function over its dep list —
+            // two separately spelled readers here could diverge and bail on a clean,
+            // unchanged file. The reason rides along for the error text.
+            let degraded_reason = crate::lake_build::hashes_degrade_reason(&actual_deps);
+            // The agreement gate runs as soon as both degrade states are known: on a
+            // mismatch nothing after it is usable, so the split, the hygiene scan and the
+            // ambiguous-scope identity probe below would be wasted work.
+            ensure_fresh_read_degrade_states_agree(file, split.deps_degraded, degraded_reason)?;
             let mut actual_split = split_lean_source(src, &actual_deps);
             if split.has_ambiguous_scope {
                 super::identity::resolve_scope_identities(
@@ -1498,18 +1590,38 @@ pub(super) fn check_single_file(
                 );
             }
             actual_hygiene_strictly_clean &= actual_split.hygiene.is_clean_for_certification();
-            if actual_split.interface_hash != split.interface_hash
-                || actual_split.shards.len() != split.shards.len()
+            // `interface_hash` is DEP-INDEPENDENT (its hasher starts unseeded and is fed
+            // only source-skeleton text), so it compares in every arm: a prefix edit —
+            // a new `open`, a helper body, an import line — must bail under a degraded
+            // env too, with the same theorem texts.
+            let dep_independent_diverged = actual_split.shards.len() != split.shards.len()
+                || actual_split.interface_hash != split.interface_hash
                 || actual_split
                     .shards
                     .iter()
                     .zip(split.shards.iter())
                     .any(|(a, b)| {
                         a.rooted_name() != b.rooted_name()
-                            || a.prefix_env_hash != b.prefix_env_hash
                             || a.stmt_hash != b.stmt_hash
                             || a.proof_hash != b.proof_hash
-                    })
+                    });
+            if let Some(reason) = degraded_reason {
+                // Both sides degraded (the gate above): only the dep-independent fields
+                // can be compared (the belt entry moves every dep-folded one); a REAL
+                // mismatch still bails, with the degrade named so the source is not
+                // blamed for the belt.
+                if dep_independent_diverged {
+                    anyhow::bail!(
+                        "[TurboLean.KernelGate] source `{}` diverged from cached split before whole-file verification (and its olean search dirs did not resolve: {reason})",
+                        file.display()
+                    );
+                }
+            } else if dep_independent_diverged
+                || actual_split
+                    .shards
+                    .iter()
+                    .zip(split.shards.iter())
+                    .any(|(a, b)| a.prefix_env_hash != b.prefix_env_hash)
             {
                 anyhow::bail!(
                     "[TurboLean.KernelGate] source `{}` diverged from cached split before whole-file verification",
@@ -1729,7 +1841,17 @@ pub(super) fn check_single_file(
             }
         }
         let dur_ms = t0.elapsed().as_millis() as i64;
-        if actual_hygiene_strictly_clean && !uncached_shards.is_empty() {
+        // The summary reports THIS guard: with uncached shards in hand, only a strictly
+        // clean hygiene verdict under a healthy env publishes them (a kernel-gate
+        // deferral stores nothing, a degraded split's keys are refused), and the JSON
+        // must not claim otherwise. No uncached shards = NOTHING OWED, whatever the
+        // env: a degraded def-only file has no publish to skip, so it reads true —
+        // `false` there would blame a store that was never due.
+        let whole_arm_persisted = uncached_shards.is_empty()
+            || (actual_hygiene_strictly_clean && !split.deps_degraded);
+        // A degraded split pre-skips the shard publishes (economy): its marked keys
+        // would be refused at the store's lease and batch gates anyway.
+        if actual_hygiene_strictly_clean && !uncached_shards.is_empty() && !split.deps_degraded {
             let now = db::now_unix();
             if let Some(ref mut deferred) = defer_shard_publish {
                 for (shard_key, shard) in uncached_shards {
@@ -1800,15 +1922,21 @@ pub(super) fn check_single_file(
         report_target(&mut out_json, false);
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
+        let persisted = super::note_receipts_persisted(
+            &mut out_json,
+            whole_arm_persisted,
+            super::split_degrade_reason(split),
+        );
         if emit_stdout {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&out_json)?);
             } else {
                 println!(
-                    "[turbo-lean] VERIFIED {} ({} hits, {} misses cached, interface_hash={}.., {} ms)",
+                    "[turbo-lean] VERIFIED {} ({} hits, {} misses {}, interface_hash={}.., {} ms)",
                     file.display(),
                     hits,
                     misses,
+                    if persisted { "cached" } else { "NOT persisted" },
                     &split.interface_hash[..12],
                     dur_ms
                 );

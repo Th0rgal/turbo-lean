@@ -10,6 +10,45 @@ use crate::pack;
 use crate::pack::tests::session_fixture_root;
 use std::collections::HashSet;
 
+/// The whole-file fresh read's degrade gate, all four cells. The MISMATCH cells are the
+/// hole this pins: a fresh-degraded read over a healthy cached split used to take the
+/// relaxed compare (interface and prefix-env checks skipped) and then publish under the
+/// old split's unmarked keys, since the publish gate keys on the CACHED side alone; the
+/// reverse mismatch used to bail blaming the source. Both now bail NAMING both sides.
+#[test]
+fn whole_file_fresh_read_degrade_mismatch_bails() {
+    let f = Path::new("/p/File.lean");
+    // Agreeing cells pass through: both healthy (the full compare runs after), both
+    // degraded (the relaxed compare runs after).
+    crate::check::single_file::ensure_fresh_read_degrade_states_agree(f, false, None)
+        .expect("both healthy must proceed to the full compare");
+    crate::check::single_file::ensure_fresh_read_degrade_states_agree(f, true, Some("r"))
+        .expect("both degraded must proceed to the relaxed compare");
+    // Mismatch cells bail, each naming the cached side and the fresh side.
+    let fresh_degraded =
+        crate::check::single_file::ensure_fresh_read_degrade_states_agree(f, false, Some("no-dirs"))
+            .expect_err("fresh-degraded over a healthy cached split must bail");
+    let msg = format!("{fresh_degraded:#}");
+    assert!(
+        msg.contains("cannot be re-verified against its cached split")
+            && msg.contains("resolved when the split was cached")
+            && msg.contains("do not resolve now (no-dirs)"),
+        "the bail names both sides and the fresh reason: {msg}"
+    );
+    let cached_degraded =
+        crate::check::single_file::ensure_fresh_read_degrade_states_agree(f, true, None)
+            .expect_err("a healthy fresh read over a degraded cached split must bail");
+    let msg = format!("{cached_degraded:#}");
+    // "but resolve now on this read" pins the healthy-fresh WORDING: a bare "resolve now"
+    // is also a substring of the other side's "do not resolve now (…)", so it would pass
+    // whichever side the message named.
+    assert!(
+        msg.contains("did not resolve when the split was cached")
+            && msg.contains("but resolve now on this read"),
+        "the reverse mismatch names the degrade, never the source: {msg}"
+    );
+}
+
 #[test]
 fn declaration_identity_rejects_mislabeled_shards_and_unavailable_elaboration() {
     let dir = session_fixture_root().join(format!(
@@ -198,6 +237,11 @@ fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
 
 const CUTS_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 const CUTS_PREFIX: &str = "namespace UntrustedCuts\ndef doubleNat (n : Nat) : Nat := n + n\n";
+/// A reason tag OUTSIDE `KNOWN_DEGRADE_REASONS`, on purpose and shared by both degraded-key
+/// tests here: detection is the marker alone (structural), so a foreign tag must still mark
+/// the derived key and be refused by the store's gates — these tests prove the gates never
+/// key on the tag text. The reason parse names such a tag `unknown_degrade_reason`.
+const FOREIGN_DEGRADE_TAG: &str = "no-usable-search-dirs";
 const CUTS_SIGNATURE: &str =
     "theorem pair_double (a b : Nat) : doubleNat a + doubleNat b = (a + b) + (a + b)";
 const EQ_A: &str = "doubleNat a = a + a";
@@ -400,6 +444,21 @@ fn cut_gate_rejects_hash_commands_and_effects_before_replay() {
     }
     gate_cut_shard("c", "theorem c : True := trivial", "target").unwrap();
     assert!(untrusted_cut_store_key("tc", &[], "", "c", "").starts_with("untrusted-cuts-v5:"));
+    // THE KEY IS THE CARRIER: the import-digest hash would destroy the degraded marker,
+    // so the derivation re-prepends it — the store's lease and batch gates then refuse
+    // the key wherever it travels. The tag is deliberately foreign (see
+    // `FOREIGN_DEGRADE_TAG`): the mark must not depend on the reason being known.
+    assert!(untrusted_cut_store_key(
+        "tc",
+        &[format!(
+            "{}:{FOREIGN_DEGRADE_TAG}:feed-1:call0",
+            crate::lake_build::INVALID_SEARCH_DIRS_PREFIX
+        )],
+        "",
+        "c",
+        ""
+    )
+    .starts_with(crate::lake_build::INVALID_SEARCH_DIRS_PREFIX));
 }
 
 /// Reject effects before replay because the worker reports its verdict on stdout.
@@ -551,6 +610,70 @@ fn test_untrusted_cut_replay_rejects_sorry_reached_through_prefix() {
     // The honest chain still replays under the strict audit.
     let honest = fx.replay(CUTS_PREFIX, &honest_cuts()[..1]).unwrap();
     assert_eq!(honest, (0, 1));
+}
+
+/// A replay whose item key carries the degrade marker VERIFIES but stores nothing: the
+/// marker means the key was built over a DEGRADED import-hash list
+/// (`untrusted_cut_store_key` re-prepends it), whose per-call belt entry no later run can
+/// re-derive — the verified count moves while the store gains no row for the marked key.
+/// The healthy-key control over the same fixture really stores, proven by the hit its
+/// re-replay serves.
+#[test]
+fn test_untrusted_cut_replay_marked_key_stores_nothing() {
+    let Some(mut fx) = CutsFixture::open("marked_key") else {
+        return;
+    };
+    let _env = env_lock();
+    let shards = honest_cuts();
+    // The key production builds under a degrade: one import digest carries the marker
+    // (`<prefix>:<reason>:<nonce>`), so the derived key carries it too. The shared
+    // foreign tag proves the refusal is structural, never a tag-text match.
+    let degraded_import = format!(
+        "{}:{FOREIGN_DEGRADE_TAG}:fixture-nonce",
+        crate::lake_build::INVALID_SEARCH_DIRS_PREFIX
+    );
+    let items: Vec<_> = shards[..1]
+        .iter()
+        .map(|(label, source)| {
+            let key = untrusted_cut_store_key(
+                CUTS_TOOLCHAIN,
+                std::slice::from_ref(&degraded_import),
+                CUTS_PREFIX,
+                label,
+                source,
+            );
+            assert!(
+                key.contains(crate::lake_build::INVALID_SEARCH_DIRS_PREFIX),
+                "fixture: a degraded import digest must mark the key: {key}"
+            );
+            (label.clone(), key, source.clone())
+        })
+        .collect();
+    let sandbox = fx.sandbox();
+    let replayed = replay_untrusted_cuts_audited(
+        &mut fx.store,
+        CUTS_TOOLCHAIN,
+        "",
+        &fx.env_vars,
+        &fx.lean_bin,
+        &sandbox,
+        CUTS_PREFIX,
+        &items,
+        None,
+    )
+    .expect("an honest cut must replay under a marked key");
+    assert_eq!(replayed, (0, 1), "verified, not hit");
+    assert!(
+        !fx.store.has_theorem_shard(&items[0].1),
+        "a marked key must leave no row for the verified cut"
+    );
+    // Control through the same fixture: the healthy-key replay of the same cut re-verifies
+    // (nothing was stored above) and stores, so one more replay serves a HIT — the skip
+    // above was the key's marker, not a dead store.
+    let stored = fx.replay(CUTS_PREFIX, &shards[..1]).expect("control replay");
+    assert_eq!(stored, (0, 1), "nothing was stored, so the control re-verifies");
+    let hit = fx.replay(CUTS_PREFIX, &shards[..1]).expect("control re-replay");
+    assert_eq!(hit, (1, 0), "control: the persisted row serves the re-replay as a hit");
 }
 
 /// P1-1 end to end: `theorem target : False` is not verified by a cut over a `sorry` premise.
@@ -2011,11 +2134,9 @@ fn test_active_check_staging_writer_protected_against_store_local_gc_and_shm_spi
 
     let store = TurboStore::open(Some(&store_root))?;
     assert_eq!(store.fast_staging_dir(), store_staging);
-    let canon_project = project.canonicalize()?;
-    let proj_key = TurboStore::compute_lake_env_key(&canon_project);
-    let mut fake_env = HashMap::new();
-    fake_env.insert("LEAN_PATH".to_string(), String::new());
-    store.put_lake_env(&proj_key, &fake_env)?;
+    // No planted lake-env row: under the cache form's key-presence rule a partial row heals
+    // away on first resolve anyway, so the worker seeds its own env through the
+    // subprocess-free spawn — same behavior, without a misleading heal warning every run.
     drop(store);
 
     // Pre-warm the declaration-identity / shard auditor binary BEFORE spawning the timed
@@ -2363,7 +2484,9 @@ fn test_identity_probe_hardening_escaped_aux_inferred_module_werror_readonly_and
     let ext_src = ext_pkg.join("ExtIdDep.lean");
     let ext_olean = ext_pkg.join("ExtIdDep.olean");
     fs::write(&ext_src, "def ext_magic : Nat := 7\n")?;
-    let base_env = crate::lake_build::spawn_lake_env(&project)?;
+    // Spawn output is the cache form; a process env is a SERVED map (the per-process halves
+    // folded in), so spawn-and-serve it before handing it to a Lean child.
+    let base_env = crate::lake_build::spawn_and_serve_lake_env(&project)?;
     let lean_bin = resolve_lean_bin(&project)?;
     let ext_out = Command::new(&lean_bin)
         .envs(&base_env)
