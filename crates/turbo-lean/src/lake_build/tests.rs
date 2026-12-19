@@ -2158,6 +2158,55 @@ mod check_ownership {
         Ok(())
     }
 
+    /// The v12 project slice probes its own name without following a symlink, as its nofollow
+    /// read and its sibling writers do: a slice name that is a symlink is replaced by a regular
+    /// slice on the next batch, not skipped forever while every read rejects it.
+    #[cfg(unix)]
+    #[test]
+    fn v12_project_slice_replaces_a_symlinked_name() -> Result<()> {
+        let fixture_root = crate::pack::tests::session_fixture_root();
+        let base = fixture_root.join(format!("v12-symlink-{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&base)?;
+        let _cleanup = crate::pack::tests::RemoveOnDrop(base.clone());
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        // A private staging root, so the slice this test plants is its own.
+        let staging_override = base.join("staging");
+        let _restore_staging = crate::pack::tests::ScopedEnvVar::set(
+            "TURBO_LEAN_STAGING_DIR",
+            staging_override.to_str().expect("the fixture root is UTF-8"),
+        );
+        let store = TurboStore::open(Some(&base.join("store")))?;
+        let staging = store.fast_staging_dir();
+        let src = "import App\ndef c : Nat := 1\n";
+        let file = base.join("Clean.lean");
+        fs::write(&file, src)?;
+        let files = vec![(file, src.to_string())];
+        split_and_audit_with_hashes_cached(&store, &files)?;
+        let slices: Vec<PathBuf> = fs::read_dir(&staging)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("project_splits_v12_")))
+            .collect();
+        let [slice] = slices.as_slice() else {
+            anyhow::bail!("control: the first batch writes exactly one v12 slice, found {slices:?}");
+        };
+        let decoy = base.join("decoy.json");
+        fs::write(&decoy, b"[]")?;
+        fs::remove_file(slice)?;
+        std::os::unix::fs::symlink(&decoy, slice)?;
+        assert!(slice.exists() && fs::symlink_metadata(slice)?.file_type().is_symlink(), "control: a symlink to a live file");
+        split_and_audit_with_hashes_cached(&store, &files)?;
+        assert!(
+            fs::symlink_metadata(slice)?.file_type().is_file(),
+            "the symlinked slice name must be replaced by a regular slice"
+        );
+        assert_eq!(fs::read(&decoy)?, b"[]", "the file behind the link is untouched");
+        Ok(())
+    }
+
     /// Degraded hash lists never persist: the belt entry is unique to its one call, so a
     /// row keyed or stamped with it can never be matched again. The split records the
     /// degrade AT FOLD TIME (the hashes are one-way after that), and the one shm-split
