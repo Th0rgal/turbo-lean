@@ -12360,10 +12360,10 @@ pub(crate) fn build_module_dag_for_cone_export(
     build_module_dag_inner(cfg, targets, true, false, true)
 }
 
-/// H-B10's backstop, run by `build_module_dag_inner` so every DAG it builds takes it: a DAG may not
-/// reach a package whose Lake recipes were deferred (one of its modules as a node, or as a prebuilt
-/// import), whether through an import or a requested target. Paths compare canonically as well as
-/// as spelled, so a symlinked spelling of the package is still that package.
+/// H-B10's backstop, run by `finish_module_dag` so every DAG takes it: a DAG may not reach a package
+/// whose Lake recipes were deferred (one of its modules as a node, or as a prebuilt import), whether
+/// through an import or a requested target. Paths compare canonically as well as as spelled, so a
+/// symlinked spelling of the package is still that package.
 fn ensure_no_deferred_recipe_nodes(cfg: &ProjectConfig, dag: &ModuleDag) -> Result<()> {
     // A prebuilt import resolves through its directory (each one once, memoized), or through the
     // file itself when that is a symlink.
@@ -12405,6 +12405,12 @@ pub(super) fn build_module_dag_inner(
         admit_materialized_recipes,
         false,
     )?;
+    finish_module_dag(cfg, dag)
+}
+
+/// The checks every DAG ends with, whichever builder made it: waived test and negative-control
+/// modules keep to listed importers, and no node or prebuilt import reaches a deferred package.
+fn finish_module_dag(cfg: &ProjectConfig, dag: ModuleDag) -> Result<ModuleDag> {
     reject_non_test_importers_of_waived_modules(&dag)?;
     ensure_no_deferred_recipe_nodes(cfg, &dag)?;
     Ok(dag)
@@ -12451,11 +12457,11 @@ fn reject_non_test_importers_of_waived_modules(dag: &ModuleDag) -> Result<()> {
 }
 
 /// Keep trusted native planning, including shared-library scheduling, but
-/// require a source node for every non-toolchain import.
+/// require a source node for every non-toolchain import. The posture overlay compiles these
+/// source nodes, so a deferred package is refused here as in every other DAG.
 pub(super) fn build_posture_source_dag(cfg: &ProjectConfig) -> Result<ModuleDag> {
     let dag = build_module_dag_inner_unchecked(cfg, &[], false, false, false, true)?;
-    reject_non_test_importers_of_waived_modules(&dag)?;
-    Ok(dag)
+    finish_module_dag(cfg, dag)
 }
 
 fn build_module_dag_inner_unchecked(
@@ -16186,14 +16192,41 @@ mod tests {
         Ok((dir, cfg))
     }
 
-    /// H-B10's backstop runs inside `build_module_dag_inner`, so a caller of the inner builder that
-    /// adds no check of its own still cannot reach a deferred package.
+    /// A root importing dependency `dep`, whose recipes are then marked deferred by hand (resolution
+    /// never defers a package the root imports, so only a hand-built config reaches this shape).
+    fn imported_deferred_fixture(tag: &str) -> Result<(TempDirGuard, ProjectConfig)> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let dep = dir.0.join(".lake/packages/dep");
+        fs::create_dir_all(&dep)?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(dep.join("Dep.lean"), "def d := 1\n")?;
+        fs::write(dir.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.0.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(dir.0.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "dep", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/dep", "configFile": "lakefile.toml"}]}"#)?;
+        fs::write(dir.0.join("App.lean"), "import Dep\n")?;
+        let mut cfg = resolve_project_config(&dir.0).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        cfg.dep_pkgs.iter_mut().find(|p| p.name == "dep").context("dep")?.recipes_deferred =
+            Some("Lake recipes of dependency `dep` were not materialized".to_string());
+        Ok((dir, cfg))
+    }
+
+    /// H-B10's backstop is one finish step every DAG builder takes: the inner builder behind the
+    /// public wrappers, called with no check of its own, and the posture source DAG.
     #[test]
-    fn deferred_recipe_backstop_covers_every_inner_caller_hb10() -> Result<()> {
-        let (_dir, cfg) = deferred_recipe_fixture("hb10-inner")?;
+    fn deferred_recipe_backstop_covers_every_dag_builder_hb10() -> Result<()> {
+        // Only the backstop's own refusal carries this text; the deferral reason and the trailing
+        // gate name are shared with other refusals.
+        let refused = |what: &str, r: Result<ModuleDag>| -> Result<String> {
+            let err = format!("{:#}", r.err().with_context(|| format!("{what} must refuse"))?);
+            anyhow::ensure!(err.contains(" needs it): fail-closed static Lake config gate"), "{what}: {err}");
+            Ok(err)
+        };
+        let (_analysis, cfg) = deferred_recipe_fixture("hb10-inner")?;
         assert!(build_module_dag_inner(&cfg, &[], false, false, false)?.nodes.contains_key("App"), "control: the root's DAG builds");
-        let err = format!("{:#}", build_module_dag_inner(&cfg, &["@leansqlite/Sqlite".to_string()], false, false, false).expect_err("the inner builder must refuse a deferred target"));
-        assert!(err.contains("were not materialized"), "{err}");
+        refused("the inner builder, a deferred target", build_module_dag_inner(&cfg, &["@leansqlite/Sqlite".to_string()], false, false, false))?;
+        let (_imported, cfg) = imported_deferred_fixture("hb10-posture")?;
+        let err = refused("the posture source DAG", build_posture_source_dag(&cfg))?;
+        assert!(err.contains("(module `Dep` needs it)"), "{err}");
         Ok(())
     }
 
@@ -16213,7 +16246,7 @@ mod tests {
         assert!(spelled.is_file() && !spelled.starts_with(&sql.pkg_root), "control: another spelling of the same file");
         dag.nodes.get_mut("App").context("App")?.external_olean_deps.push(("Sqlite".to_string(), spelled));
         let err = format!("{:#}", ensure_no_deferred_recipe_nodes(&cfg, &dag).expect_err("a symlinked spelling must still reach the package"));
-        assert!(err.contains("were not materialized") && err.contains("`Sqlite`"), "{err}");
+        assert!(err.contains("(module `Sqlite` needs it): fail-closed static Lake config gate"), "{err}");
         Ok(())
     }
 }
