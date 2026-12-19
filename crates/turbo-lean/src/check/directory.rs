@@ -494,6 +494,14 @@ pub(super) fn check_directory(
                 &cross_args,
             ) {
                 if resp.ok {
+                    // Nothing to mint here: on `ok` the offload helper has ALREADY published
+                    // LOCAL `client-attested-v1:<shard_key>` rows through the gated batch
+                    // entrance (marked keys refused there), but only for items whose decl the
+                    // response attested with one kernel type hash (this arm sends no expected
+                    // hash), and under a key form this arm's own plain-key lookup never reads
+                    // (the single-file lookup does). So the persisted flag below can claim no
+                    // more than that no marked key was in the batch: not that every item was
+                    // minted, nor that a repeat directory check hits these shards locally.
                     cross_verify_mode = "remote_cross_file_coalesced_shards";
                     cross_verified_items = Some(Vec::new());
                 }
