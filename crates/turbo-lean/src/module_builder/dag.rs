@@ -12325,18 +12325,14 @@ pub fn build_module_dag_with_trust(
     is_untrusted: bool,
 ) -> Result<ModuleDag> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
-    let dag = build_module_dag_inner(cfg, targets, is_untrusted, false, false)?;
-    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
-    Ok(dag)
+    build_module_dag_inner(cfg, targets, is_untrusted, false, false)
 }
 
 pub(crate) fn build_module_dag_for_trusted_statement(
     cfg: &ProjectConfig,
     targets: &[String],
 ) -> Result<ModuleDag> {
-    let dag = build_module_dag_inner(cfg, targets, false, true, false)?;
-    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
-    Ok(dag)
+    build_module_dag_inner(cfg, targets, false, true, false)
 }
 
 /// The DAG `export --cone` selects trusted actions from: dependency-package modules are expanded
@@ -12361,17 +12357,31 @@ pub(crate) fn build_module_dag_for_cone_export(
         "Cone export needs a trusted configuration with materialized Lake recipes"
     );
     let _untrusted_shm_guard = crate::shm_cache::enter_untrusted_shm_bypass();
-    let dag = build_module_dag_inner(cfg, targets, true, false, true)?;
-    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
-    Ok(dag)
+    build_module_dag_inner(cfg, targets, true, false, true)
 }
 
-/// H-B10's backstop: a DAG may not reach a package whose Lake recipes were deferred (one of its
-/// modules as a node, or as a prebuilt import), whether through an import or a requested target.
+/// H-B10's backstop, run by `build_module_dag_inner` so every DAG it builds takes it: a DAG may not
+/// reach a package whose Lake recipes were deferred (one of its modules as a node, or as a prebuilt
+/// import), whether through an import or a requested target. Paths compare canonically as well as
+/// as spelled, so a symlinked spelling of the package is still that package.
 fn ensure_no_deferred_recipe_nodes(cfg: &ProjectConfig, dag: &ModuleDag) -> Result<()> {
+    // A prebuilt import resolves through its directory (each one once, memoized), or through the
+    // file itself when that is a symlink.
+    let canon_file = |p: &Path| -> Option<PathBuf> {
+        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) { return fs::canonicalize(p).ok(); }
+        Some(canonicalize_dir_cached(p.parent()?)?.join(p.file_name()?))
+    };
+    let mut canon_externals: HashMap<&Path, Option<PathBuf>> = HashMap::new();
     for pkg in cfg.dep_pkgs.iter().filter(|p| p.recipes_deferred.is_some()) {
-        let reached = dag.nodes.values().find(|n| n.pkg_root == pkg.pkg_root).map(|n| n.module_name.clone()).or_else(|| {
-            dag.nodes.values().flat_map(|n| n.external_olean_deps.iter()).find(|(_, p)| p.starts_with(&pkg.pkg_root)).map(|(m, _)| m.clone())
+        let root = canonicalize_dir_cached(&pkg.pkg_root);
+        let is_pkg_root = |r: &Path| r == pkg.pkg_root || (root.is_some() && canonicalize_dir_cached(r) == root);
+        let reached = dag.nodes.values().find(|n| is_pkg_root(n.pkg_root.as_path())).map(|n| n.module_name.clone()).or_else(|| {
+            dag.nodes.values().flat_map(|n| n.external_olean_deps.iter()).find(|(_, p)| {
+                p.starts_with(&pkg.pkg_root)
+                    || root.as_ref().is_some_and(|r| {
+                        canon_externals.entry(p.as_path()).or_insert_with(|| canon_file(p)).as_ref().is_some_and(|c| c.starts_with(r))
+                    })
+            }).map(|(m, _)| m.clone())
         });
         if let Some(module) = reached {
             anyhow::bail!("{} (module `{module}` needs it): fail-closed static Lake config gate", pkg.recipes_deferred.as_deref().unwrap_or_default());
@@ -12396,6 +12406,7 @@ pub(super) fn build_module_dag_inner(
         false,
     )?;
     reject_non_test_importers_of_waived_modules(&dag)?;
+    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
     Ok(dag)
 }
 
@@ -16150,6 +16161,59 @@ mod tests {
             assert!(si.may_import_package(&dir.join("nonexistent-dep"), None), "incomplete imports fail closed");
         }
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// teorth/analysis' H-B10 shape: a refused, unimported `verso` and the deferred `leansqlite`
+    /// only verso uses.
+    fn deferred_recipe_fixture(tag: &str) -> Result<(TempDirGuard, ProjectConfig)> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let verso = dir.0.join(".lake/packages/verso");
+        fs::create_dir_all(verso.join("src/Verso"))?;
+        fs::write(verso.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage verso\ndef «x» := 1\nlean_lib Verso where\n  srcDir := \"src\"\n")?;
+        fs::write(verso.join("src/Verso.lean"), "import Sqlite\n")?;
+        let sql = dir.0.join(".lake/packages/leansqlite");
+        fs::create_dir_all(&sql)?;
+        fs::write(sql.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage leansqlite\nlean_lib Sqlite\nextern_lib libsqlite pkg := do\n  pure (Job.pure (pkg.buildDir / \"libsqlite.a\"))\n")?;
+        fs::write(sql.join("Sqlite.lean"), "def s := 1\n")?;
+        fs::write(dir.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.0.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        let entry = |n: &str| format!(r#"{{"type": "path", "scope": "", "name": "{n}", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/{n}", "configFile": "lakefile.lean"}}"#);
+        fs::write(dir.0.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{}, {}]}}"#, entry("verso"), entry("leansqlite")))?;
+        fs::write(dir.0.join("App.lean"), "import Lean\ndef a := 1\n")?;
+        let cfg = resolve_project_config(&dir.0).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        anyhow::ensure!(cfg.dep_pkgs.iter().any(|p| p.name == "leansqlite" && p.recipes_deferred.is_some()), "control: leansqlite's recipes are deferred");
+        Ok((dir, cfg))
+    }
+
+    /// H-B10's backstop runs inside `build_module_dag_inner`, so a caller of the inner builder that
+    /// adds no check of its own still cannot reach a deferred package.
+    #[test]
+    fn deferred_recipe_backstop_covers_every_inner_caller_hb10() -> Result<()> {
+        let (_dir, cfg) = deferred_recipe_fixture("hb10-inner")?;
+        assert!(build_module_dag_inner(&cfg, &[], false, false, false)?.nodes.contains_key("App"), "control: the root's DAG builds");
+        let err = format!("{:#}", build_module_dag_inner(&cfg, &["@leansqlite/Sqlite".to_string()], false, false, false).expect_err("the inner builder must refuse a deferred target"));
+        assert!(err.contains("were not materialized"), "{err}");
+        Ok(())
+    }
+
+    /// H-B10's backstop compares package roots canonically: a prebuilt import spelled through a
+    /// symlink to a deferred package still reaches that package.
+    #[test]
+    fn deferred_recipe_backstop_compares_canonical_paths_hb10() -> Result<()> {
+        let (dir, cfg) = deferred_recipe_fixture("hb10-canon")?;
+        let sql = cfg.dep_pkgs.iter().find(|p| p.name == "leansqlite").context("leansqlite")?;
+        let mut dag = build_module_dag_inner(&cfg, &[], false, false, false)?;
+        let lib = sql.pkg_root.join(".lake/build/lib/lean");
+        fs::create_dir_all(&lib)?;
+        fs::write(lib.join("Sqlite.olean"), b"")?;
+        let alias = dir.0.join("sql-alias");
+        std::os::unix::fs::symlink(&sql.pkg_root, &alias)?;
+        let spelled = alias.join(".lake/build/lib/lean/Sqlite.olean");
+        assert!(spelled.is_file() && !spelled.starts_with(&sql.pkg_root), "control: another spelling of the same file");
+        dag.nodes.get_mut("App").context("App")?.external_olean_deps.push(("Sqlite".to_string(), spelled));
+        let err = format!("{:#}", ensure_no_deferred_recipe_nodes(&cfg, &dag).expect_err("a symlinked spelling must still reach the package"));
+        assert!(err.contains("were not materialized") && err.contains("`Sqlite`"), "{err}");
         Ok(())
     }
 }
