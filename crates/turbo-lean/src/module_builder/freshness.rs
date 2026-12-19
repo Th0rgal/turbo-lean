@@ -1018,8 +1018,9 @@ impl LakeEnvEntryError {
 /// only, an `$ORIGIN` loader-token entry (`is_loader_token_entry`; the token means nothing
 /// to Lean's module search, so on `LEAN_PATH` it is a relative dir named `$ORIGIN...`).
 /// The callers: the spawn's declared pushes and final backstop, the cache-form validator,
-/// the `.lake/packages` scan skips, the module-compile builder's pushes, and the
-/// inherited-value splitter below.
+/// the `.lake/packages` scan skips, the module-compile builder's pushes, the per-entry
+/// `LEAN_PATH` anchor (`anchor_lean_path_entry_with_base`, which every anchoring site
+/// goes through), and the inherited-value splitter below.
 /// UTF-8 is a precondition, not a clause: callers hold a `&str` because the OS-string
 /// boundary (`path_to_utf8_env_entry`, `path_to_utf8_lean_path_entry`, the splitter's
 /// conversion) already failed or dropped a non-UTF-8 value with its own named reason.
@@ -1248,8 +1249,19 @@ pub(crate) fn normalize_lean_path_components(anchored: &Path) -> (PathBuf, bool)
     (norm, dead)
 }
 
+/// Anchor one caller `LEAN_PATH` entry (a relative one against `base_opt`) and normalize
+/// it; the result is the entry as it joins. THE lake-entry rule runs HERE, on the
+/// anchored text, so every caller inherits it — the string anchor below, the caller
+/// merge, the remote resolve, the module-compile builder and the zygote paths alike — and
+/// none can join what it rejects. The raw entries arrive split on `:`, so a separator in
+/// the anchored text was introduced by the anchoring itself (a `:`-carrying base, or `..`
+/// resolved through a symlink whose target carries one), and a later `join(":")` would
+/// silently fragment it into bogus lookups; the hint rides only that case and names the
+/// raw entry. Resolve-time symlink rewrites past this point are the resolving sites' own
+/// recheck (`canonicalized_checked_lean_path_entry`).
 pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Path>) -> Result<PathBuf> {
     anyhow::ensure!(p.to_str().is_some_and(|s| !s.contains('\0')), "non-UTF8 LEAN_PATH is unsupported");
+    let raw_entry = p.clone();
     let anchored = if p.is_absolute() {
         p
     } else {
@@ -1263,7 +1275,18 @@ pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Pat
     if !dead && (raw_s.ends_with('/') || raw_s.ends_with("/.")) && fs::metadata(&norm).is_ok_and(|m| !m.is_dir()) {
         norm.push(".");
     }
-    path_to_utf8_lean_path_entry(&norm)?;
+    let s = path_to_utf8_lean_path_entry(&norm)?;
+    if let Some(err) = lake_env_entry_error(&s, "LEAN_PATH") {
+        let hint = if matches!(err, LakeEnvEntryError::Separator(_)) {
+            format!(
+                "; the anchored or resolved form of `{}` contains a separator — use a base path and symlink targets without `:`",
+                raw_entry.display()
+            )
+        } else {
+            String::new()
+        };
+        anyhow::bail!("{}{hint}", err.describe(&s, "LEAN_PATH"));
+    }
     Ok(norm)
 }
 
@@ -1275,29 +1298,11 @@ pub(crate) fn anchor_lean_path_str(raw: &str, base_opt: Option<&Path>) -> Result
     anyhow::ensure!(!raw.contains('\0'), "non-UTF8 LEAN_PATH is unsupported");
     split_lean_path_entries(std::ffi::OsStr::new(raw))
         .map(|p| {
-            let raw_entry = p.clone();
-            anchor_lean_path_entry_with_base(p, base_opt).and_then(|a| {
-                let s = path_to_utf8_lean_path_entry(&a)?;
-                // FAIL CLOSED on anything the RESOLUTION introduced that the lake-entry
-                // rule rejects — the `join` below would silently fragment a minted `:`
-                // back into bogus lookups. THE rule decides, in its one place, so this
-                // site cannot drift from it. The hint rides only the SEPARATOR case and
-                // names the raw entry: the entries were split on `:`, so none rides in
-                // raw — a `:`-carrying base mints one, and so does `..` resolution
-                // through a symlink whose target carries `:`, with no base involved.
-                if let Some(err) = lake_env_entry_error(&s, "LEAN_PATH") {
-                    let hint = if matches!(err, LakeEnvEntryError::Separator(_)) {
-                        format!(
-                            "; the anchored or resolved form of `{}` contains a separator — use a base path and symlink targets without `:`",
-                            raw_entry.display()
-                        )
-                    } else {
-                        String::new()
-                    };
-                    anyhow::bail!("{}{hint}", err.describe(&s, "LEAN_PATH"));
-                }
-                Ok(s)
-            })
+            // FAIL CLOSED on anything the RESOLUTION introduced that the lake-entry rule
+            // rejects: the per-entry anchor applies THE rule itself (with the separator
+            // hint naming the raw entry), so the `join` below never fragments a minted
+            // `:` back into bogus lookups and this site cannot drift from the rule.
+            anchor_lean_path_entry_with_base(p, base_opt).and_then(|a| path_to_utf8_lean_path_entry(&a))
         })
         .collect::<Result<Vec<_>>>()
         .map(|v| v.join(":"))

@@ -15973,6 +15973,38 @@ root = "Main"
         );
     }
 
+    /// The per-entry anchor applies the lake-entry rule ITSELF, so a direct caller (the
+    /// caller merge, the remote resolve, the zygote dispatch's caller-cwd case) cannot join
+    /// an entry that a `:`-carrying base split in two; the refusal carries the rule's own
+    /// wording and the separator hint naming the raw entry, the same text the string
+    /// anchor gives.
+    #[test]
+    fn anchor_with_base_refuses_a_separator_the_anchoring_introduced() {
+        let base = Path::new("/base:colon");
+        let err = anchor_lean_path_entry_with_base(PathBuf::from("rel"), Some(base))
+            .expect_err("a `:`-carrying anchored entry was accepted");
+        let msg = format!("{err:#}");
+        let needle = LakeEnvEntryError::Separator(':').describe("/base:colon/rel", "LEAN_PATH");
+        assert!(
+            msg.contains(&needle) && msg.contains("the anchored or resolved form of `rel`"),
+            "{msg}"
+        );
+        // The string anchor reports the same refusal through the same path.
+        let str_msg = format!(
+            "{:#}",
+            anchor_lean_path_str("rel", Some(base)).expect_err("the string anchor accepted it")
+        );
+        assert_eq!(str_msg, msg);
+        // An absolute entry handed over unsplit is held to the rule as well.
+        assert!(anchor_lean_path_entry_with_base(PathBuf::from("/abs:x"), None).is_err());
+        // Control: the same relative entry under a separator-free base anchors.
+        assert_eq!(
+            anchor_lean_path_entry_with_base(PathBuf::from("rel"), Some(Path::new("/base_clean")))
+                .expect("a separator-free anchored entry is accepted"),
+            PathBuf::from("/base_clean/rel")
+        );
+    }
+
     struct ScopedSchedulerTrace {
         _active: (),
     }
