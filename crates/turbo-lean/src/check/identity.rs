@@ -517,6 +517,45 @@ fn identity_reader_lean_path(parts: impl IntoIterator<Item = String>) -> String 
     out.join(":")
 }
 
+/// The untrusted identity reader's LEAN_PATH: the frozen scratch dir, the checked extras,
+/// then the static project search path.
+fn untrusted_reader_lean_path(
+    scratch: &Path,
+    extras: &[CheckedExtraDir],
+    base_lp: String,
+) -> Result<String> {
+    Ok(identity_reader_lean_path(
+        std::iter::once(scratch.display().to_string())
+            .chain(extras.iter().map(|(_, s)| s.clone()))
+            .chain(std::iter::once(base_lp)),
+    ))
+}
+
+/// The trusted identity reader's `(LEAN_PATH, LD_LIBRARY_PATH)`, from the toolchain prefix
+/// `lean --print-prefix` printed: the search path is the frozen scratch dir, the checked
+/// extras, the served value and the toolchain's `lib/lean`; the library path is the
+/// toolchain's `lib/lean` and `lib`.
+fn trusted_reader_search_paths(
+    scratch: &Path,
+    extras: &[CheckedExtraDir],
+    served_lean_path: Option<&str>,
+    prefix_stdout: &[u8],
+) -> Result<(String, String)> {
+    let prefix = PathBuf::from(String::from_utf8_lossy(prefix_stdout).trim());
+    let lean_path = identity_reader_lean_path(
+        std::iter::once(scratch.display().to_string())
+            .chain(extras.iter().map(|(_, s)| s.clone()))
+            .chain(served_lean_path.map(str::to_owned))
+            .chain(std::iter::once(prefix.join("lib/lean").display().to_string())),
+    );
+    let ld_library_path = format!(
+        "{}:{}",
+        prefix.join("lib/lean").display(),
+        prefix.join("lib").display()
+    );
+    Ok((lean_path, ld_library_path))
+}
+
 /// Build the local zygote on the local miss path while preserving the caller's command start `t0`
 /// and recording the prewarm duration in the active [`crate::phase_timing::PhaseTimer`].
 /// Remote checks and full cache hits never call this, so they do not need a local Lean compiler.
@@ -995,11 +1034,7 @@ fn read_olean_theorem_identities(
     let mut reader = if is_untrusted {
         let cfg = crate::pr_verify::resolve_static_or_bare_project_config(project_dir, &toolchain)?;
         let (base_lp, _) = crate::module_builder::build_lean_search_path(&cfg, true);
-        let lean_path = identity_reader_lean_path(
-            std::iter::once(scratch.display().to_string())
-                .chain(extras.iter().map(|(_, s)| s.clone()))
-                .chain((!base_lp.is_empty()).then_some(base_lp)),
-        );
+        let lean_path = untrusted_reader_lean_path(scratch, extras, base_lp)?;
         let mut reader_ro_binds = Vec::with_capacity(1 + extras.len());
         reader_ro_binds.push(scratch.to_path_buf());
         reader_ro_binds.extend(extras.iter().map(|(d, _)| d.clone()));
@@ -1080,30 +1115,26 @@ fn read_olean_theorem_identities(
             .context("Failed to query the Lean toolchain prefix for the identity reader")?,
         };
         anyhow::ensure!(prefix.status.success(), "`lean --print-prefix` failed");
-        let prefix = PathBuf::from(String::from_utf8_lossy(&prefix.stdout).trim());
-        let lean_path = identity_reader_lean_path(
-            std::iter::once(scratch.display().to_string())
-                .chain(extras.iter().map(|(_, s)| s.clone()))
-                .chain(sanitized_env.get("LEAN_PATH").cloned())
-                .chain(std::iter::once(
-                    prefix.join("lib/lean").display().to_string(),
-                )),
-        );
+        let (lean_path, ld_library_path) = trusted_reader_search_paths(
+            scratch,
+            extras,
+            sanitized_env.get("LEAN_PATH").map(String::as_str),
+            &prefix.stdout,
+        )?;
         let mut command = Command::new(zygote);
         command
             .current_dir(project_dir)
             .envs(&sanitized_env)
             .env("PATH", crate::module_builder::verifier_path(&lean_bin))
             .env("LEAN", &lean_bin)
-            .env("LEAN_PATH", lean_path)
-            .env(
-                "LD_LIBRARY_PATH",
-                format!(
-                    "{}:{}",
-                    prefix.join("lib/lean").display(),
-                    prefix.join("lib").display()
-                ),
-            );
+            .env("LEAN_PATH", lean_path);
+        // The reader's library path is the toolchain's own dirs and nothing served: with
+        // none left, the variable is removed rather than inherited from the served env.
+        if ld_library_path.is_empty() {
+            command.env_remove("LD_LIBRARY_PATH");
+        } else {
+            command.env("LD_LIBRARY_PATH", ld_library_path);
+        }
         command
     };
     reader
