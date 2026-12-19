@@ -10858,6 +10858,84 @@ globs = ["Demo.+"]
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The carried stack size is validated at its ONE chokepoint: empty, zero, non-numeric
+    /// and NUL-carrying values fall back to the default with a once-per-process warning
+    /// instead of riding into every spawn of the request — a NUL value fails env insertion
+    /// outright, and an empty or non-numeric one is no override Lean can read; a default
+    /// applied only on `None` would pass both through.
+    #[test]
+    fn resolved_stack_size_rejects_empty_zero_and_non_numeric() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _unset_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        for (raw, expect) in [
+            ("", DEFAULT_LEAN_STACK_SIZE_KB),
+            ("0", DEFAULT_LEAN_STACK_SIZE_KB),
+            ("12kb", DEFAULT_LEAN_STACK_SIZE_KB),
+            (" 512 ", "512"),
+            ("424242", "424242"),
+            // Canonical re-spelling: `u64::from_str` accepts a leading `+` and zeros,
+            // which a digits-only or base-detecting downstream parser would reject or
+            // misread (`0512` as octal), so the resolved value is the parsed number.
+            ("+512", "512"),
+            ("0512", "512"),
+            // The cap: 16 GiB in KB passes, one more falls back (and the KB-to-bytes
+            // conversion downstream can never overflow); u64::MAX and past-u64 run below.
+            ("16777216", "16777216"),
+            ("16777217", DEFAULT_LEAN_STACK_SIZE_KB),
+        ] {
+            let _set = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", raw);
+            assert_eq!(
+                resolved_lean_stack_size_kb(),
+                expect,
+                "process-env value {raw:?}"
+            );
+        }
+        // u64::MAX parses and falls to the cap arm; one more digit fails the parse itself
+        // (the overflow arm). Both constructed from `u64::MAX`, so no 20-digit literal
+        // sits in the source for a long-digit-run scan to flag.
+        for big in [u64::MAX.to_string(), format!("{}9", u64::MAX)] {
+            let _set = crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", &big);
+            assert_eq!(
+                resolved_lean_stack_size_kb(),
+                DEFAULT_LEAN_STACK_SIZE_KB,
+                "oversized value {big:?}"
+            );
+        }
+        // The NUL case rides the SCOPED carry: a process env var cannot hold a NUL
+        // (set_var panics), but a forwarded request's JSON can. A process-env SENTINEL
+        // (valid, so a fall-through would SERVE it) keeps the assert honest — with the
+        // variable unset, a scope that was never read would also yield the default — and
+        // a scoped-VALID control first proves the scope is what is being read.
+        let _stack_sentinel =
+            crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "999111");
+        {
+            let _scope = ScopedCallerEnvGuard::new(ScopedCallerEnv {
+                lean_path: None,
+                ld_library_path: None,
+                lean_stack_size_kb: Some("424242".to_string()),
+                caller_cwd: None,
+            });
+            assert_eq!(
+                resolved_lean_stack_size_kb(),
+                "424242",
+                "a valid carried override must be served through the scope, not the sentinel"
+            );
+        }
+        let _scope = ScopedCallerEnvGuard::new(ScopedCallerEnv {
+            lean_path: None,
+            ld_library_path: None,
+            lean_stack_size_kb: Some("4\u{0}2".to_string()),
+            caller_cwd: None,
+        });
+        assert_eq!(
+            resolved_lean_stack_size_kb(),
+            DEFAULT_LEAN_STACK_SIZE_KB,
+            "a NUL-carrying carried value must fall back to the default — not to the process sentinel, which an unread scope would serve"
+        );
+    }
+
     #[test]
     fn test_adversarial_toolchain_resolution_and_untrusted_env_isolation() {
         let dir = make_temp_test_dir("adv_toolchain");
@@ -11241,6 +11319,12 @@ globs = ["Demo.+"]
         let dummy_tmp = proj_dir.join(".lake/build/.turbo_test_tmp");
         fs::create_dir_all(&dummy_tmp).unwrap();
         let (lp_env, ld_env) = build_lean_search_path(&cfg, true);
+        let untrusted_env = ModuleCompileEnv::from_raw_parts_for_tests(
+            lp_env.clone(),
+            ld_env.clone(),
+            DEFAULT_LEAN_STACK_SIZE_KB.to_string(),
+            true,
+        );
         let cmd_bwrap = build_module_compile_command(
             &cfg,
             main_untrusted,
@@ -11249,9 +11333,7 @@ globs = ["Demo.+"]
             &dummy_tmp.join("App/Main.ilean"),
             &dummy_tmp.join("App/Main.c"),
             &dummy_tmp.join("App/Main.setup.json"),
-            &lp_env,
-            &ld_env,
-            true,
+            &untrusted_env,
             Some(Path::new("/usr/bin/bwrap")),
             1,
         )
@@ -11282,6 +11364,21 @@ globs = ["Demo.+"]
             "expected --clearenv < --setenv LEAN_PATH < lean_bin < -M 4096, got args: {:?}",
             args
         );
+        // The untrusted stack pin lands on the child as its own `--setenv` window, inside
+        // the cleared env and before the binary — the DEFAULT, whatever the process env
+        // carried (the `from_paths` pin asserted below).
+        let pos_setenv_stack = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--setenv"
+                    && w[1] == "LEAN_STACK_SIZE_KB"
+                    && w[2] == DEFAULT_LEAN_STACK_SIZE_KB
+            })
+            .expect("bwrap command must pin `--setenv LEAN_STACK_SIZE_KB <default>`");
+        assert!(
+            pos_clearenv < pos_setenv_stack && pos_setenv_stack < pos_lean_bin,
+            "expected --clearenv < --setenv LEAN_STACK_SIZE_KB < lean_bin, got args: {args:?}"
+        );
 
         // 7. M7: When `is_untrusted = true` and `bwrap_bin` is `None`, `build_module_compile_command`
         // unconditionally fails closed even if `TURBO_LEAN_ALLOW_NO_BWRAP_IN_CONTAINER=1` is set in env.
@@ -11294,9 +11391,7 @@ globs = ["Demo.+"]
             &dummy_tmp.join("App/Main.ilean"),
             &dummy_tmp.join("App/Main.c"),
             &dummy_tmp.join("App/Main.setup.json"),
-            &lp_env,
-            &ld_env,
-            true,
+            &untrusted_env,
             None,
             1,
         )
@@ -11308,7 +11403,8 @@ globs = ["Demo.+"]
             "expected fail-closed error when bwrap is missing, got: {}",
             err_no_bwrap
         );
-        // Also verify untrusted search path validation rejects `..` or unbound paths in `lean_path_env`.
+        // Also verify untrusted search path validation rejects `..` or unbound paths in the
+        // carried lean path.
         let err_bad_lp = build_module_compile_command(
             &cfg,
             main_untrusted,
@@ -11317,9 +11413,12 @@ globs = ["Demo.+"]
             &dummy_tmp.join("App/Main.ilean"),
             &dummy_tmp.join("App/Main.c"),
             &dummy_tmp.join("App/Main.setup.json"),
-            "/tmp/unbound_evil_lean_path",
-            &ld_env,
-            true,
+            &ModuleCompileEnv::from_raw_parts_for_tests(
+                "/tmp/unbound_evil_lean_path".to_string(),
+                ld_env.clone(),
+                DEFAULT_LEAN_STACK_SIZE_KB.to_string(),
+                true,
+            ),
             Some(Path::new("/usr/bin/bwrap")),
             1,
         )
@@ -11330,6 +11429,108 @@ globs = ["Demo.+"]
             "expected unbound search path rejection, got: {}",
             err_bad_lp
         );
+
+        // 7b. The three per-request values travel as ONE struct, resolved by the caller (on
+        // the scheduler's request thread, where the scoped carry lives) and landing on the
+        // child by FIELD NAME: the builder reads no thread-local, so a pool-thread call
+        // cannot silently fall back to the default behind a forwarded override's back — and
+        // three DISTINCT sentinels prove each field exports under its own variable, the
+        // swap that three adjacent positional `&str`s let compile.
+        let trusted_env = ModuleCompileEnv::from_raw_parts_for_tests(
+            lp_env.clone(),
+            "/sentinel-ld-dir".to_string(),
+            "424242".to_string(),
+            false,
+        );
+        // `from_paths` is the ONE stack rule, proven with a REAL process-env sentinel
+        // (the env lock is held by this test): untrusted pins the DEFAULT without
+        // resolving the carried value — the sentinel must NOT show — while trusted takes
+        // the chokepoint's resolve, which reads it. A default-equals-default read could
+        // not tell the two arms apart.
+        {
+            // An ambient TURBO_LEAN_DAEMON would send the trusted read down the daemon
+            // arm (`caller_env`: no scoped carry, daemon set => the fixed daemon value),
+            // so the sentinel assert below would read the DEFAULT whatever the sentinel
+            // says; unset it so trusted really reads this process's value.
+            let _no_daemon = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+            let _stack_sentinel =
+                crate::pack::tests::ScopedEnvVar::set("LEAN_STACK_SIZE_KB", "424242");
+            assert_eq!(
+                ModuleCompileEnv::from_paths(lp_env.clone(), ld_env.clone(), true)
+                    .lean_stack_size_kb_for_tests(),
+                DEFAULT_LEAN_STACK_SIZE_KB,
+                "untrusted must pin the default, never the carried sentinel"
+            );
+            assert_eq!(
+                ModuleCompileEnv::from_paths(lp_env.clone(), ld_env.clone(), false)
+                    .lean_stack_size_kb_for_tests(),
+                "424242",
+                "trusted must resolve the carried sentinel"
+            );
+        }
+        let cmd_trusted = build_module_compile_command(
+            &cfg,
+            main_untrusted,
+            &dummy_tmp,
+            &dummy_tmp.join("App/Main.olean"),
+            &dummy_tmp.join("App/Main.ilean"),
+            &dummy_tmp.join("App/Main.c"),
+            &dummy_tmp.join("App/Main.setup.json"),
+            &trusted_env,
+            None,
+            1,
+        )
+        .unwrap();
+        let cmd_env = |name: &str| {
+            cmd_trusted
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(name))
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().to_string())
+        };
+        assert_eq!(
+            cmd_env("LEAN_STACK_SIZE_KB").as_deref(),
+            Some("424242"),
+            "the trusted compile command must carry the caller-resolved stack size verbatim"
+        );
+        assert_eq!(
+            cmd_env("LEAN_PATH").as_deref(),
+            Some(lp_env.as_str()),
+            "the struct's lean_path must export as LEAN_PATH"
+        );
+        assert_eq!(
+            cmd_env("LD_LIBRARY_PATH").as_deref(),
+            Some("/sentinel-ld-dir"),
+            "the struct's ld_library_path must export as LD_LIBRARY_PATH, not under a swapped name"
+        );
+
+        // 7c. A separator-carrying toolchain lib dir takes the collector's declared-dir
+        // disposition in the module-compile LEAN_PATH build (one `push_lp` closure guards
+        // the root, dep and toolchain pushes). ABSENT, it is SKIPPED with the once
+        // warning — an unbuilt `:`-named dir must not refuse a compile `lake env` itself
+        // accepts — and the search path comes back without it.
+        // The fixture dir sits OUTSIDE proj_dir (in the test's temp root): step 8 builds
+        // proj_dir for real, and a stray `tc:lib` left inside it would ride that build.
+        let mut cfg_sep = cfg.clone();
+        cfg_sep.toolchain_lib_lean = dir.join("tc:lib");
+        let (lp_absent, _) = try_build_lean_search_path(&cfg_sep, true)
+            .expect("an ABSENT ':'-carrying toolchain dir is skipped, never a hard failure");
+        assert!(
+            !lp_absent.contains("tc:lib"),
+            "the skipped absent dir must not ride the search path: {lp_absent}"
+        );
+        // EXISTING, the same entry fails the build HARD, naming the dir: LEAN_PATH is
+        // this builder's own product, so the entry the LD side drops with a warning
+        // would split the module search path here and must refuse instead.
+        fs::create_dir_all(dir.join("tc:lib")).unwrap();
+        let err_sep = try_build_lean_search_path(&cfg_sep, true)
+            .expect_err("an existing ':'-carrying toolchain dir must fail the LEAN_PATH build");
+        let msg_sep = format!("{err_sep:#}");
+        assert!(
+            msg_sep.contains("cannot be a LEAN_PATH entry"),
+            "the hard failure must name the rule: {msg_sep}"
+        );
+        assert!(msg_sep.contains("tc:lib"), "{msg_sep}");
 
         // 8. Execute a real 2-module untrusted build (`Shared.Util` + `App.Main`) through an executable `bwrap` shim.
         let fake_bwrap = ScopedTestBwrapOverride::write_fake_bwrap_script(&dir).unwrap();
@@ -15687,33 +15888,171 @@ root = "Main"
         Ok(())
     }
 
-    struct ScopedEnvVar {
-        key: &'static str,
-        prev: Option<std::ffi::OsString>,
+    use crate::pack::tests::ScopedEnvVar;
+
+    /// The inherited-value splitter is pure logic over the given bytes, so it is pinned with
+    /// no toolchain and no fixture: absolute UTF-8 entries and — on `LD_LIBRARY_PATH` alone
+    /// — `$ORIGIN` entries pass (bare, braced, or with a tail); empty, relative and
+    /// non-UTF-8 entries are dropped (never converted or kept). `$LIB` and `$PLATFORM` drop
+    /// as relative in every spelling, `${LIB}/x` included — ld.so expands those tokens to
+    /// relative strings (`lib`/`lib64`, a CPU name), only `$ORIGIN` expands to an absolute
+    /// directory. ld.so also splits on SEMICOLONS, so `/abs/semi;rel` is two entries, the
+    /// absolute one kept and `rel` dropped, and a trailing `;` is an empty entry (the cwd
+    /// to the loader), dropped silently. The unbraced `$ORIGIN` counts only before `/` or
+    /// the end of the entry (narrower than glibc's any-non-word-character rule, the safe
+    /// direction): `$ORIGINAL/lib`, `$LIBRARY/x` and `$PLATFORMS` are dropped. On
+    /// `LEAN_PATH` the split follows LEAN's separators — `;` is a literal, and a loader
+    /// token means nothing to the module search — so `/abs/semi;rel` stays one absolute
+    /// entry and every `$ORIGIN` form drops as relative.
+    #[cfg(unix)]
+    #[test]
+    fn split_inherited_utf8_env_entries_keeps_absolute_and_origin_entries() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut value =
+            b"/abs/keep:.:lib: ::$ORIGIN:${ORIGIN}:$ORIGIN/../lib:${ORIGIN}/x:${LIB}/x:/abs/semi;rel:/abs/semi2;:$LIB:$PLATFORM/sub:$ORIGINAL/lib:$LIBRARY/x:$PLATFORMS:"
+                .to_vec();
+        value.extend_from_slice(b"/bad_\xff");
+        let parts = split_inherited_utf8_env_entries(
+            std::ffi::OsStr::from_bytes(&value),
+            "LD_LIBRARY_PATH",
+        );
+        assert_eq!(
+            parts,
+            [
+                "/abs/keep",
+                "$ORIGIN",
+                "${ORIGIN}",
+                "$ORIGIN/../lib",
+                "${ORIGIN}/x",
+                "/abs/semi",
+                "/abs/semi2"
+            ],
+            "kept set mismatch"
+        );
+        let lean_parts =
+            split_inherited_utf8_env_entries(std::ffi::OsStr::from_bytes(&value), "LEAN_PATH");
+        assert_eq!(
+            lean_parts,
+            ["/abs/keep", "/abs/semi;rel", "/abs/semi2;"],
+            "LEAN_PATH kept set mismatch"
+        );
     }
 
-    impl ScopedEnvVar {
-        fn set(key: &'static str, val: &str) -> Self {
-            let prev = std::env::var_os(key);
-            std::env::set_var(key, val);
-            Self { key, prev }
-        }
-
-        fn unset(key: &'static str) -> Self {
-            let prev = std::env::var_os(key);
-            std::env::remove_var(key);
-            Self { key, prev }
-        }
+    /// A non-UTF-8 piece inside one `:` chunk drops ALONE: the splitter cuts the raw bytes
+    /// on the loader's `;` before reading UTF-8, so `/opt/good` beside `/bad<0xff>` is kept
+    /// on `LD_LIBRARY_PATH`. On `LEAN_PATH` `;` is a literal, so the first chunk is one
+    /// non-UTF-8 entry and drops whole, and the second is one absolute entry.
+    #[cfg(unix)]
+    #[test]
+    fn split_inherited_env_keeps_valid_neighbors_of_a_non_utf8_piece() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = b"/opt/good;/bad\xff:/x;rel;/y";
+        let parts =
+            split_inherited_utf8_env_entries(std::ffi::OsStr::from_bytes(value), "LD_LIBRARY_PATH");
+        assert_eq!(parts, ["/opt/good", "/x", "/y"], "a non-UTF-8 piece took its neighbors");
+        let lean_parts =
+            split_inherited_utf8_env_entries(std::ffi::OsStr::from_bytes(value), "LEAN_PATH");
+        assert_eq!(lean_parts, ["/x;rel;/y"], "LEAN_PATH kept set mismatch");
     }
 
-    impl Drop for ScopedEnvVar {
-        fn drop(&mut self) {
-            if let Some(ref p) = self.prev {
-                std::env::set_var(self.key, p);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
+    /// The warning names only the dropped piece, never the joined chunk: the dropped list
+    /// the warning loop prints carries `/bad<0xff>` and `rel` exactly, and nothing of the
+    /// kept neighbors.
+    #[cfg(unix)]
+    #[test]
+    fn split_inherited_env_names_only_the_dropped_piece() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = b"/opt/good;/bad\xff:/x;rel";
+        let (kept, dropped) =
+            classify_inherited_env_entries(std::ffi::OsStr::from_bytes(value), "LD_LIBRARY_PATH");
+        assert_eq!(kept, ["/opt/good", "/x"]);
+        assert_eq!(
+            dropped,
+            [("non-UTF8", b"/bad\xff".to_vec()), ("relative", b"rel".to_vec())],
+            "the dropped pieces must be named one by one"
+        );
+    }
+
+    /// The per-entry anchor applies the lake-entry rule ITSELF, so a direct caller (the
+    /// caller merge, the remote resolve, the zygote dispatch's caller-cwd case) cannot join
+    /// an entry that a `:`-carrying base split in two; the refusal carries the rule's own
+    /// wording and the separator hint naming the raw entry, the same text the string
+    /// anchor gives.
+    #[test]
+    fn anchor_with_base_refuses_a_separator_the_anchoring_introduced() {
+        let base = Path::new("/base:colon");
+        let err = anchor_lean_path_entry_with_base(PathBuf::from("rel"), Some(base))
+            .expect_err("a `:`-carrying anchored entry was accepted");
+        let msg = format!("{err:#}");
+        let needle = LakeEnvEntryError::Separator(':').describe("/base:colon/rel", "LEAN_PATH");
+        assert!(
+            msg.contains(&needle) && msg.contains("the anchored or resolved form of `rel`"),
+            "{msg}"
+        );
+        // The string anchor reports the same refusal through the same path.
+        let str_msg = format!(
+            "{:#}",
+            anchor_lean_path_str("rel", Some(base)).expect_err("the string anchor accepted it")
+        );
+        assert_eq!(str_msg, msg);
+        // An absolute entry handed over unsplit is held to the rule as well.
+        assert!(anchor_lean_path_entry_with_base(PathBuf::from("/abs:x"), None).is_err());
+        // Control: the same relative entry under a separator-free base anchors.
+        assert_eq!(
+            anchor_lean_path_entry_with_base(PathBuf::from("rel"), Some(Path::new("/base_clean")))
+                .expect("a separator-free anchored entry is accepted"),
+            PathBuf::from("/base_clean/rel")
+        );
+    }
+
+    /// The separator hint rides only a `:` the anchoring introduced: an entry handed over
+    /// with its own `:` gets the rule's plain wording, since nothing about a base or a
+    /// symlink caused it.
+    #[test]
+    fn anchor_hint_names_only_a_separator_the_anchoring_introduced() {
+        let hint = "the anchored or resolved form of";
+        let raw = format!(
+            "{:#}",
+            anchor_lean_path_entry_with_base(PathBuf::from("/abs:x"), None)
+                .expect_err("an entry carrying its own `:` was accepted")
+        );
+        assert!(
+            raw.contains(&LakeEnvEntryError::Separator(':').describe("/abs:x", "LEAN_PATH"))
+                && !raw.contains(hint),
+            "{raw}"
+        );
+        let minted = format!(
+            "{:#}",
+            anchor_lean_path_entry_with_base(PathBuf::from("rel"), Some(Path::new("/base:colon")))
+                .expect_err("a `:` the base minted was accepted")
+        );
+        assert!(minted.contains(hint), "{minted}");
+    }
+
+    /// The rule reads the SPELLED anchored entry, so a `:`-spelled caller dir is refused
+    /// even when its symlink resolves to a clean target: the one rule every anchor caller
+    /// inherits, the zygote sites that join only the resolved form included.
+    #[cfg(unix)]
+    #[test]
+    fn anchor_refuses_a_spelled_separator_whose_symlink_target_is_clean() {
+        let root = make_temp_test_dir("anchor_spelled_sep");
+        let clean = root.join("clean");
+        fs::create_dir_all(clean.join("deps")).unwrap();
+        let spelled = root.join("a:b");
+        std::os::unix::fs::symlink(&clean, &spelled).unwrap();
+        let msg = format!(
+            "{:#}",
+            anchor_lean_path_entry_with_base(PathBuf::from("deps"), Some(&spelled))
+                .expect_err("a `:`-spelled base was accepted because its target is clean")
+        );
+        let spelled_entry = spelled.join("deps").display().to_string();
+        assert!(
+            msg.contains(&LakeEnvEntryError::Separator(':').describe(&spelled_entry, "LEAN_PATH")),
+            "{msg}"
+        );
+        // Control: the clean target itself anchors.
+        assert!(anchor_lean_path_entry_with_base(PathBuf::from("deps"), Some(&clean)).is_ok());
+        let _ = fs::remove_dir_all(&root);
     }
 
     struct ScopedSchedulerTrace {
@@ -18613,7 +18952,6 @@ globs = ["Down.+"]
             1,
             "trusted",
             2,
-            None,
             None,
         )?;
         build_project_modules_native(
@@ -22839,6 +23177,79 @@ end Fixture
         Ok(())
     }
 
+    /// The posture overlay's env strings go through the builders' entry rules, not a hand
+    /// `format!`: a `:`-carrying overlay lib dir must refuse with the lake-entry rule's
+    /// named error (a `.display()`-joined value would silently split that entry into two
+    /// bogus lookups), and gateable dirs must come back joined in the original order,
+    /// LEAN_PATH a prefix of LD.
+    #[test]
+    fn posture_overlay_env_refuses_an_ungateable_dir() {
+        let dir = make_temp_test_dir("posture_env");
+        let lib = dir.join("lib/lean");
+        let tc_lean = dir.join("tc/lib/lean");
+        let tc = dir.join("tc/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&tc_lean).unwrap();
+        // Control: three gateable dirs pass, in builder order.
+        let (lp, ld) = posture_overlay_env(&lib, &tc_lean, &tc).expect("gateable dirs pass");
+        assert_eq!(lp, format!("{}:{}", lib.display(), tc_lean.display()));
+        assert_eq!(ld, format!("{lp}:{}", tc.display()));
+        // The hard arm: a `:`-carrying LEAN_PATH dir refuses with the dir named.
+        let sep_lib = dir.join("sep:lib");
+        fs::create_dir_all(&sep_lib).unwrap();
+        let err = posture_overlay_env(&sep_lib, &tc_lean, &tc)
+            .expect_err("a `:`-carrying LEAN_PATH dir must refuse");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cannot be a LEAN_PATH entry") && msg.contains("sep:lib"),
+            "{msg}"
+        );
+        // A non-UTF-8 LEAN_PATH dir refuses with the DIR NAMED by the helper's context:
+        // the conversion's own text is cause-shaped and names no path, so without the
+        // context this failure would be indistinguishable from a caller-env one.
+        // Linux-only, not cfg(unix): macOS filesystems refuse a non-UTF-8 file name at
+        // create_dir_all (InvalidInput), so the fixture itself cannot exist there.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = dir.join(std::ffi::OsStr::from_bytes(b"nu_\xff_lib"));
+            fs::create_dir_all(&bad).unwrap();
+            let err = posture_overlay_env(&bad, &tc_lean, &tc)
+                .expect_err("a non-UTF-8 LEAN_PATH dir must refuse");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("cannot be a LEAN_PATH entry")
+                    && msg.contains("non-UTF8 LEAN_PATH is unsupported")
+                    && msg.contains("nu_"),
+                "the refusal names the dir and carries the conversion cause: {msg}"
+            );
+        }
+        // The LD-DROP split: a ';'-carrying dir is a valid LEAN_PATH entry (Lean splits
+        // on ':' only) but ld.so splits on ';' too, so the LD side DROPS it — degrading
+        // the library path, never the build.
+        let semi_lib = dir.join("we;ird");
+        fs::create_dir_all(&semi_lib).unwrap();
+        let (lp_semi, ld_semi) = posture_overlay_env(&semi_lib, &tc_lean, &tc)
+            .expect("a ';'-carrying LEAN_PATH dir must not fail the overlay");
+        assert!(
+            lp_semi.starts_with(&semi_lib.display().to_string()),
+            "the ';' dir stays a LEAN_PATH entry: {lp_semi}"
+        );
+        assert!(
+            !ld_semi.contains("we;ird"),
+            "the LD side must drop the ';' dir (ld.so splits on it): {ld_semi}"
+        );
+        // An UNSET toolchain lib (the empty path) is nothing to push: no empty LD entry
+        // (the implicit cwd to the loader) may appear.
+        let (lp_empty, ld_empty) = posture_overlay_env(&lib, &tc_lean, Path::new(""))
+            .expect("an unset toolchain lib dir is nothing to push");
+        assert_eq!(lp_empty, format!("{}:{}", lib.display(), tc_lean.display()));
+        assert_eq!(
+            ld_empty, lp_empty,
+            "no toolchain LD entry and no empty trailing entry may appear"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
     /// verso `6674cf83` (teorth/analysis' pin): the gate refuses its recipe code, but every library
     /// is literal, so its importable namespaces are known and `Lean` is not among them.
     #[test]
@@ -23332,6 +23743,97 @@ lean_lib «Analysis» where
         })();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    /// H-B11a' Mechanism A without a Lean compile: a clean git-pinned `dep` whose `Dep.Asset` embeds
+    /// `widget/a.js` with `include_str`, judged against a synthetic `.olean` holding one persistent
+    /// string object.
+    struct MechanismAFixture {
+        dir: PathBuf,
+        dep: PathBuf,
+    }
+
+    impl MechanismAFixture {
+        fn new(tag: &str) -> Result<Option<Self>> {
+            if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(None); }
+            let dir = make_temp_test_dir(tag);
+            let dep = dir.join(".lake/packages/dep");
+            let fx = Self { dir, dep };
+            fs::create_dir_all(fx.dep.join("Dep"))?;
+            fs::create_dir_all(fx.dep.join("widget"))?;
+            fs::write(fx.dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n")?;
+            fs::write(fx.dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(fx.dep.join(".gitignore"), "/.lake/\n")?;
+            fs::write(fx.dep.join("Dep/Asset.lean"), "def js : String := include_str \"..\" / \"widget\" / \"a.js\"\n")?;
+            fs::write(fx.dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(fx.dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+            fs::write(fx.dir.join("App.lean"), "import Dep.Asset\n")?;
+            anyhow::ensure!(crate::trusted_tools::git(&fx.dep)?.args(["init", "-q"]).arg(&fx.dep).status()?.success(), "git init");
+            Ok(Some(fx))
+        }
+
+        fn git(&self, args: &[&str]) -> Result<String> {
+            let out = crate::trusted_tools::git(&self.dep)?.arg("-C").arg(&self.dep).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+
+        /// Commits `asset` as `widget/a.js`, pins it, writes an `.olean` holding `olean_string`, and
+        /// returns Mechanism A's verdict under a trusted or untrusted configuration.
+        fn embedded(&self, asset: &[u8], olean_string: &[u8], untrusted: bool) -> Result<bool> {
+            fs::write(self.dep.join("widget/a.js"), asset)?;
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            fs::File::options().write(true).open(self.dep.join("widget/a.js"))?.set_modified(old)?;
+            self.git(&["add", "."])?;
+            self.git(&["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "asset"])?;
+            let rev = self.git(&["rev-parse", "HEAD"])?;
+            fs::write(self.dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "dep", "rev": "{rev}", "url": "https://example.invalid/dep", "inherited": false, "configFile": "lakefile.toml"}}]}}"#))?;
+            let olean = self.dep.join(".lake/build/lib/lean/Dep/Asset.olean");
+            fs::create_dir_all(olean.parent().context("olean dir")?)?;
+            let mut obj = vec![0, 0, 0, 0, 1, 0, 0, 249];
+            let size = (olean_string.len() as u64 + 1).to_le_bytes();
+            obj.extend_from_slice(&size);
+            obj.extend_from_slice(&size);
+            obj.extend_from_slice(&(std::str::from_utf8(olean_string)?.chars().count() as u64).to_le_bytes());
+            obj.extend_from_slice(olean_string);
+            obj.push(0);
+            fs::write(&olean, obj)?;
+            crate::module_builder::clear_clean_git_pin_memo();
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let mut cfg = resolve_project_config(&self.dir)?;
+            cfg.is_untrusted = untrusted;
+            let src = self.dep.join("Dep/Asset.lean");
+            let raw = fs::read_to_string(&src)?;
+            Ok(pinned_includes_embedded_in_lake_olean(&cfg, &self.dep.canonicalize()?, "Dep.Asset", &src, &raw))
+        }
+    }
+
+    impl Drop for MechanismAFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// H-B11a' Mechanism A: an empty embedded file is no evidence. Every source contains it and an
+    /// `.olean` can hold an empty string object for any reason, so only the mtime check would stand
+    /// between a stale `.olean` and reuse.
+    #[test]
+    fn pinned_include_str_empty_asset_is_no_evidence_hb11a() -> Result<()> {
+        let Some(fx) = MechanismAFixture::new("hb11a_empty")? else { return Ok(()) };
+        let asset = b"export const a = 1;\n";
+        assert!(fx.embedded(asset, asset, false)?, "control: the fixture reaches every evidence check");
+        assert!(!fx.embedded(b"", b"", false)?, "an empty embedded file must be refused");
+        Ok(())
+    }
+
+    /// H-B11a' Mechanism A, like Mechanism B, is never relied on in untrusted mode.
+    #[test]
+    fn pinned_include_str_evidence_is_off_in_untrusted_mode_hb11a() -> Result<()> {
+        let Some(fx) = MechanismAFixture::new("hb11a_untrusted")? else { return Ok(()) };
+        let asset = b"export const a = 1;\n";
+        assert!(fx.embedded(asset, asset, false)?, "control: a trusted configuration accepts the embed");
+        assert!(!fx.embedded(asset, asset, true)?, "an untrusted configuration must not rely on Mechanism A");
+        Ok(())
     }
 
     /// H-B11a' Mechanism B: a reviewed clean pinned module is reused only at exactly its reviewed

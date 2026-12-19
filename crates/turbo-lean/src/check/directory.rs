@@ -148,6 +148,7 @@ pub(super) fn check_directory(
     let mut dir_sorry_decls: Vec<String> = Vec::new();
     let mut whole_hits = 0usize;
     let mut whole_misses = 0usize;
+    let mut whole_receipts_persisted = true;
     for sf in &whole_files {
         let sorry_prep_started = Instant::now();
         let mut sf_src =
@@ -194,6 +195,15 @@ pub(super) fn check_directory(
             .get("shard_misses")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
+        // Each whole-file run's receipts flag is ITS publish gate's own answer; the
+        // directory claim ANDs them in, since its own key read below sees only the
+        // shard-level uncached keys, not a whole-file arm that verified without
+        // minting (a hygiene deferral). A summary without the field contributes
+        // nothing — the flag never claims more than the arms said.
+        whole_receipts_persisted &= sf_json
+            .get("receipts_persisted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         if sf_json
             .get("used_sorry")
             .and_then(|v| v.as_bool())
@@ -303,6 +313,18 @@ pub(super) fn check_directory(
             "elapsed_ms": elapsed_ms
         });
         insert_allow_sorry_fields(&mut out_json, allow_sorry, dir_used_sorry, &dir_sorry_decls);
+        // No shard-level misses exist on this path, so the whole-file arms' own flags
+        // plus the deferred count are the whole truth: hits were persisted when they
+        // were made, a whole-file run that verified without minting said so in its own
+        // summary, and a POLICY-GATED (deferred) file produced no summary at all — its
+        // publishes never ran, which the accumulator cannot see. The reason (when one
+        // exists) was named by that run's stderr line; the directory has no key of its
+        // own to parse.
+        super::note_receipts_persisted(
+            &mut out_json,
+            whole_receipts_persisted && deferred_verified_files == 0,
+            None,
+        );
         kernel_prov.insert_json_fields(&mut out_json);
         if emit_stdout {
             if json_output {
@@ -411,11 +433,13 @@ pub(super) fn check_directory(
         }
     }
 
+    // This fast arm resolves NO env at all, so it reports `lake_env_cache_hit` false
+    // whatever the store's warmth (`remote_lean_path_from_store`).
     let (env_vars, env_cache_hit) = if proj_build_verified
         && remote_http.is_none()
         && cross_eligible.len() == uncached_files.len()
     {
-        (HashMap::new(), true)
+        (HashMap::new(), false)
     } else {
         resolve_lake_env(store, canon_dir)?
     };
@@ -470,6 +494,14 @@ pub(super) fn check_directory(
                 &cross_args,
             ) {
                 if resp.ok {
+                    // Nothing to mint here: on `ok` the offload helper has ALREADY published
+                    // LOCAL `client-attested-v1:<shard_key>` rows through the gated batch
+                    // entrance (marked keys refused there), but only for items whose decl the
+                    // response attested with one kernel type hash (this arm sends no expected
+                    // hash), and under a key form this arm's own plain-key lookup never reads
+                    // (the single-file lookup does). So the persisted flag below can claim no
+                    // more than that no marked key was in the batch: not that every item was
+                    // minted, nor that a repeat directory check hits these shards locally.
                     cross_verify_mode = "remote_cross_file_coalesced_shards";
                     cross_verified_items = Some(Vec::new());
                 }
@@ -531,6 +563,14 @@ pub(super) fn check_directory(
                 let mut items = Vec::with_capacity(total_misses);
                 for (_, _, file_uncached, _) in &uncached_files {
                     for (k, sh) in file_uncached {
+                        // The verify above covered these shards; only the persist is
+                        // skipped — a degraded receipt's keys are unique to this one
+                        // computation. ONE check in both mint arms, the KEY's marker:
+                        // the key is what the store gates on, so the skip cannot drift
+                        // from the enforcement.
+                        if crate::lake_build::key_carries_degrade(k) {
+                            continue;
+                        }
                         let receipt = make_shard_receipt_bytes(
                             sh.decl_name(),
                             &sh.prefix_env_hash,
@@ -746,6 +786,14 @@ pub(super) fn check_directory(
                         .max(1);
                         let now = db::now_unix();
                         for (k, sh) in file_uncached {
+                            // The same economy skip as the cross-file mint, on the SAME
+                            // check (the key's marker): a degraded receipt's keys are
+                            // unique to this one computation, so minting one only feeds
+                            // the store gate's filter, and the store gate stays the
+                            // enforcement either way.
+                            if crate::lake_build::key_carries_degrade(k) {
+                                continue;
+                            }
                             let receipt = make_shard_receipt_bytes(
                                 sh.decl_name(),
                                 &sh.prefix_env_hash,
@@ -794,27 +842,58 @@ pub(super) fn check_directory(
     });
     insert_allow_sorry_fields(&mut out_json, allow_sorry, dir_used_sorry, &dir_sorry_decls);
     kernel_prov.insert_json_fields(&mut out_json);
+    // The directory arm's persisted truth, read off the SAME marker its mint skips gate
+    // on: a marked key verified but was never minted, so "misses cached" must not claim
+    // it. The reason parse rides the keys' own reason segments, through the ANYWHERE
+    // wrapper: the key test is a contains (derived key forms embed the marker
+    // mid-string), so a prefix-anchored reason read beside it could answer
+    // "degraded, reason None" on exactly those keys.
+    let any_degraded_key = uncached_files
+        .iter()
+        .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
+        .any(|(k, _)| crate::lake_build::key_carries_degrade(k));
+    let dir_degrade_reason = uncached_files
+        .iter()
+        .flat_map(|(_, _, file_uncached, _)| file_uncached.iter())
+        .find_map(|(k, _)| crate::lake_build::degraded_search_reason_anywhere(k));
+    // ANDed with the whole-file arms' own flags AND the deferred count: a whole-file
+    // run that verified but minted nothing (a hygiene deferral) is invisible to the
+    // shard-key read above and only its own summary knows, while a POLICY-GATED
+    // (deferred) file produced no summary at all — it published nothing, and neither
+    // read can see it.
+    let dir_persisted = super::note_receipts_persisted(
+        &mut out_json,
+        !any_degraded_key && whole_receipts_persisted && deferred_verified_files == 0,
+        dir_degrade_reason,
+    );
+    let misses_word = if dir_persisted {
+        "cached"
+    } else {
+        "NOT all persisted"
+    };
     if emit_stdout {
         if json_output {
             println!("{}", serde_json::to_string_pretty(&out_json)?);
         } else if dir_used_sorry {
             println!(
-                "[turbo-lean] VERIFIED MODULO SORRY {} files in {} ({} sorry decl(s): [{}], {} clean hits, {} clean misses cached, {} ms)",
+                "[turbo-lean] VERIFIED MODULO SORRY {} files in {} ({} sorry decl(s): [{}], {} clean hits, {} clean misses {}, {} ms)",
                 dir_files.len(),
                 file.display(),
                 dir_sorry_decls.len(),
                 dir_sorry_decls.join(", "),
                 combined_hits,
                 total_misses,
+                misses_word,
                 elapsed_ms
             );
         } else {
             println!(
-                "[turbo-lean] VERIFIED {} files in {} ({} hits, {} misses cached, {} ms)",
+                "[turbo-lean] VERIFIED {} files in {} ({} hits, {} misses {}, {} ms)",
                 dir_files.len(),
                 file.display(),
                 combined_hits,
                 combined_misses,
+                misses_word,
                 elapsed_ms
             );
         }

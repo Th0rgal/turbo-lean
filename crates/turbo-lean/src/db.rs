@@ -1596,6 +1596,21 @@ impl TurboStore {
         batch_put_file_stats(&self.conn, entries)
     }
 
+    /// Test-only row counts for `file_split_cache` and `file_stat_cache`. The
+    /// degraded-batch pin counts ROWS rather than reading a key back: a degraded split's
+    /// key embeds a per-call belt entry, so no recomputed key can address the row a
+    /// broken write gate would have left behind — a read-back there passes vacuously.
+    #[cfg(test)]
+    pub(crate) fn file_split_and_stat_row_counts(&self) -> Result<(usize, usize)> {
+        let splits: usize =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM file_split_cache", [], |r| r.get(0))?;
+        let stats: usize =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM file_stat_cache", [], |r| r.get(0))?;
+        Ok((splits, stats))
+    }
+
     /// Compute the deterministic BLAKE3 cache key for `resolve_lake_env`:
     /// `BLAKE3(canon_project_dir + lean-toolchain + lakefile.lean + lake-manifest.json)`
     pub fn compute_lake_env_key(canon_project_dir: &Path) -> String {
@@ -1622,33 +1637,122 @@ impl TurboStore {
         hasher.finalize().to_hex().to_string()
     }
 
-    pub fn get_lake_env(
+    /// `project_dir` names the project in the heal warning, where the opaque
+    /// hashed key would tell a reader nothing; the lookup itself stays by
+    /// `project_key` alone.
+    pub(crate) fn get_lake_env(
         &self,
         project_key: &str,
-    ) -> Result<Option<std::collections::HashMap<String, String>>> {
-        let env_json: Option<String> = self
+        project_dir: &Path,
+    ) -> Result<Option<crate::lake_build::CachedLakeEnvRow>> {
+        // CAST so a BLOB, INTEGER or REAL row reads as its bytes: a plain String read fails
+        // with a column-type error that `.optional()` keeps, which the heal could never
+        // reach.
+        let env_bytes: Option<Option<Vec<u8>>> = self
             .conn
             .query_row(
-                "SELECT env_json FROM lake_env_cache WHERE project_key = ?1",
+                "SELECT CAST(env_json AS BLOB) FROM lake_env_cache WHERE project_key = ?1",
                 params![project_key],
                 |r| r.get(0),
             )
             .optional()?;
-        match env_json {
-            Some(s) => {
-                let map: std::collections::HashMap<String, String> = serde_json::from_str(&s)?;
-                Ok(Some(map))
+        let bytes = match env_bytes {
+            None => return Ok(None),
+            Some(None) => {
+                // Unreachable under the current schema (`env_json` is declared NOT NULL);
+                // kept as a warn-and-miss in case an older or foreign writer ever leaves a
+                // NULL. No delete: the heal's ONE delete rule is the byte compare, and a
+                // row with no bytes has nothing for that rule to name.
+                self.warn_and_heal_lake_env_row(
+                    project_key,
+                    project_dir,
+                    None,
+                    "the stored value is NULL",
+                );
+                return Ok(None);
             }
-            None => Ok(None),
+            Some(Some(b)) => b,
+        };
+        // Non-UTF-8 bytes heal like an unparsable row (below), through the one
+        // warn-and-delete helper.
+        let env_json = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let raw = e.into_bytes();
+                self.warn_and_heal_lake_env_row(
+                    project_key,
+                    project_dir,
+                    Some(&raw),
+                    "the stored value is not UTF-8 text",
+                );
+                return Ok(None);
+            }
+        };
+        match serde_json::from_str::<std::collections::HashMap<String, String>>(&env_json) {
+            Ok(map) => Ok(Some(crate::lake_build::CachedLakeEnvRow::from_cache(
+                map, env_json,
+            ))),
+            Err(e) => {
+                // A row that no longer deserializes heals like one that no longer
+                // validates: warn, drop it, and let the resolve fall through to a fresh
+                // spawn. Only real SQLite errors stay fatal.
+                self.warn_and_heal_lake_env_row(
+                    project_key,
+                    project_dir,
+                    Some(env_json.as_bytes()),
+                    &e.to_string(),
+                );
+                Ok(None)
+            }
         }
     }
 
-    pub fn put_lake_env(
+    /// The heal's ONE warn-and-delete (all three unreadable-row arms above run it, so the
+    /// wording and the delete rule cannot drift): compare-and-delete exactly the BYTES that
+    /// were read, so a concurrent writer's fresh row is never taken, and name the cause. A
+    /// row with no bytes to compare (`raw: None`, the schema-impossible NULL) is warned and
+    /// served as a miss but LEFT IN PLACE: byte-compare-or-miss is the whole delete rule,
+    /// and a second delete shape would be a second rule to keep precise. A delete failure
+    /// is a note, never an error: the caller serves the miss either way.
+    fn warn_and_heal_lake_env_row(
         &self,
         project_key: &str,
-        env_map: &std::collections::HashMap<String, String>,
+        project_dir: &Path,
+        raw: Option<&[u8]>,
+        cause: &str,
+    ) {
+        let drop_note = match raw {
+            Some(bytes) => match self.delete_lake_env(project_key, bytes) {
+                Ok(()) => String::new(),
+                Err(del) => {
+                    format!("; the row could not be deleted and will be re-read: {del:#}")
+                }
+            },
+            None => "; the row holds no bytes to compare, so it is left in place and will \
+                     be re-read as a miss"
+                .to_string(),
+        };
+        eprintln!(
+            "[turbo-lean] warning: discarding an unreadable cached Lake env for `{}`: {cause}{drop_note}",
+            project_dir.display()
+        );
+    }
+
+    /// Takes the cache-form newtype, never a bare map: only the resolver's spawn and
+    /// validated-shm paths can build one, so a served or hand-built env cannot be persisted
+    /// under a project's key (the write side of the cache-form contract).
+    pub(crate) fn put_lake_env(
+        &self,
+        project_key: &str,
+        env_map: &crate::lake_build::CacheFormLakeEnv,
     ) -> Result<()> {
-        let env_json = serde_json::to_string(env_map)?;
+        self.put_lake_env_json(project_key, &serde_json::to_string(env_map.as_map())?)
+    }
+
+    /// The one upsert EVERY put path shares, so the SQL cannot drift between them. Generic
+    /// over the value (`&str` from the real writers, `&[u8]` from the heal pins' byte
+    /// planter) so the test-only variant cannot carry its own copy of the SQL.
+    fn put_lake_env_json<V: rusqlite::ToSql>(&self, project_key: &str, env_json: V) -> Result<()> {
         let now = now_unix();
         self.upsert(
             "INSERT INTO lake_env_cache (project_key, env_json, updated_at)
@@ -1657,6 +1761,51 @@ impl TurboStore {
                 env_json = excluded.env_json,
                 updated_at = excluded.updated_at",
             params![project_key, env_json, now],
+        )?;
+        Ok(())
+    }
+
+    /// Test-only: plant a raw `env_json` string, for pinning the unreadable-row heal.
+    #[cfg(test)]
+    pub(crate) fn put_lake_env_raw_for_tests(&self, project_key: &str, env_json: &str) -> Result<()> {
+        self.put_lake_env_json(project_key, env_json)
+    }
+
+    /// Test-only: plant raw BYTES (a BLOB `env_json`), for pinning the byte-level
+    /// unreadable-row heal and its byte-compare delete.
+    #[cfg(test)]
+    pub(crate) fn put_lake_env_bytes_for_tests(
+        &self,
+        project_key: &str,
+        env_json: &[u8],
+    ) -> Result<()> {
+        self.put_lake_env_json(project_key, env_json)
+    }
+
+    /// Test-only: the raw `env_json` column as bytes, for asserting a heal really deleted
+    /// the row. CAST, like the production read, so a surviving non-UTF-8 row fails the
+    /// test's own assert rather than this probe.
+    #[cfg(test)]
+    pub(crate) fn lake_env_row_bytes_for_tests(&self, project_key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT CAST(env_json AS BLOB) FROM lake_env_cache WHERE project_key = ?1",
+                params![project_key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Drop a project's cached Lake env row, but only the exact row that was read: the heals
+    /// call this when a cached env stops validating or parsing, and the `env_json` guard
+    /// keeps a concurrent writer's fresh row alive (A reads a bad row, B upserts a good one,
+    /// A's by-key delete would take B's).
+    pub(crate) fn delete_lake_env(&self, project_key: &str, env_json: &[u8]) -> Result<()> {
+        // Compare as bytes on both sides: a BLOB row never equals a TEXT parameter.
+        self.upsert(
+            "DELETE FROM lake_env_cache WHERE project_key = ?1 AND CAST(env_json AS BLOB) = ?2",
+            params![project_key, env_json],
         )?;
         Ok(())
     }
@@ -2108,6 +2257,22 @@ impl TurboStore {
         kind: &str,
         trust_domain: &str,
     ) -> Result<SingleflightOutcome> {
+        // The lease half of the degraded-persist gate: a marked key gets a leader over an
+        // anonymous handle (no `locks/<key>.lock`, no flock, no row), so verification
+        // proceeds. The stub enforces nothing: every writer a lease reaches carries its own
+        // `key_carries_degrade` early return (`publish_action`, `publish_action_with_blob`,
+        // `publish_ingested_worktree_action`, `write_singleflight_done`,
+        // `record_attestation`, `stage_blob_batch`), and a new writer must add the same.
+        if crate::lake_build::key_carries_degrade(action_key) {
+            return Ok(SingleflightOutcome::Leader(SingleflightLease {
+                unit_stage: None,
+                action_key: action_key.to_string(),
+                toolchain: toolchain.to_string(),
+                kind: kind.to_string(),
+                fencing_token: 0,
+                lock_file: std::fs::File::open("/dev/null")?,
+            }));
+        }
         let done_name = format!("{action_key}.done");
         if trust_domain == "trusted" {
             if let Some((done_bytes, _)) = read_in_store_subdir(&self.root, "locks", &done_name)? {
@@ -2529,17 +2694,37 @@ impl TurboStore {
         trust_domain: &str,
         pin_level: i64,
     ) -> Result<Vec<BlobEntry>> {
-        self.stage_blob_batch(items, trust_domain, pin_level, None)
+        // `None` needs a lease to fire on; this path passes none, so the refusal
+        // arm is unreachable and the fold-away keeps the wrapper's shape.
+        Ok(self
+            .stage_blob_batch(items, trust_domain, pin_level, None)?
+            .unwrap_or_default())
     }
 
+    /// Stages the batch and answers `Some(entries)`. `None` is the degraded-persist
+    /// refusal (a marked lease staged nothing), distinct from `Some(vec![])` for an empty
+    /// input, and it outranks the empty-input fold. It fires only for a lease handed in
+    /// through `ingest` (the trusted native-ingest path), so every caller gates its own key
+    /// too.
     pub(crate) fn stage_blob_batch(
         &mut self,
         items: &[(String, Vec<u8>, String, String, u64)],
         trust_domain: &str,
         pin_level: i64,
         ingest: Option<(&File, &mut SingleflightLease)>,
-    ) -> Result<Vec<BlobEntry>> {
-        if items.is_empty() { return Ok(Vec::new()); }
+    ) -> Result<Option<Vec<BlobEntry>>> {
+        // The degraded-persist gate, this writer's own belt (every writer a stub lease
+        // reaches carries its own early return): a marked lease must not register and pin
+        // blobs no action points at. Before the pub guard and the empty-input fold, so
+        // nothing is written and a marked lease never reads as any kind of success.
+        if let Some((_, lease)) = &ingest {
+            if crate::lake_build::key_carries_degrade(&lease.action_key) {
+                return Ok(None);
+            }
+        }
+        if items.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let (now, guarded) = (now_unix(), ingest.is_some() && trust_domain == "trusted");
         let mut entries = Vec::with_capacity(items.len());
@@ -2631,7 +2816,7 @@ impl TurboStore {
             AFTER_UNIT_STAGE.with(|hook| { if let Some(run) = hook.take() { run(); } });
         }
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        Ok(entries)
+        Ok(Some(entries))
     }
 
     /// Batch-insert pre-linked immutable CAS blobs `(blob_hash, kind, size_bytes, inode)` in a single SQLite transaction.
@@ -2848,15 +3033,35 @@ impl TurboStore {
         prestage_theorem_shard_blobs_at(&self.root, items)
     }
 
+    /// Answers what was STAGED, as the `#[must_use]` type `InflightBegin`: a caller that
+    /// tracks an open transaction reads the variant, never bare `Ok` — the type-level
+    /// must_use warns even on `store.begin_…(..)?;`, which a bare bool cannot.
     pub fn begin_inflight_publish_theorem_shards(
         &self,
         toolchain: &str,
         trust_domain: &str,
         items: &[(String, String, Vec<u8>, i64)],
-    ) -> Result<()> {
+    ) -> Result<InflightBegin> {
         let _ = self.inflight_staged_shards.borrow_mut().take();
+        // The degraded-persist gate, batch half (`key_carries_degrade`'s doc): every batch
+        // publish route funnels through this entrance, so a new route must funnel here too.
+        // The receipts were still verified; only the persist is skipped.
+        let filtered: Vec<(String, String, Vec<u8>, i64)>;
+        let items: &[(String, String, Vec<u8>, i64)] = if items
+            .iter()
+            .any(|(k, _, _, _)| crate::lake_build::key_carries_degrade(k))
+        {
+            filtered = items
+                .iter()
+                .filter(|(k, _, _, _)| !crate::lake_build::key_carries_degrade(k))
+                .cloned()
+                .collect();
+            &filtered
+        } else {
+            items
+        };
         if items.is_empty() {
-            return Ok(());
+            return Ok(InflightBegin::NothingStaged);
         }
         let pub_guard = acquire_cas_publication_guard(&self.root)?;
         let now = now_unix();
@@ -2921,7 +3126,7 @@ impl TurboStore {
             rows: staged,
             _pub_guard: pub_guard,
         });
-        Ok(())
+        Ok(InflightBegin::Staged)
     }
 
     fn commit_inflight_publish_inner(&self, lease_action_key: Option<&str>) -> Result<()> {
@@ -3004,12 +3209,8 @@ impl TurboStore {
                 }
                 let fencing_token = base_fencing_token + (idx as i64) + 1;
                 let rel_path = format!("thm:{}", row.decl_name);
-                let mut mh = blake3::Hasher::new();
-                mh.update(rel_path.as_bytes());
-                mh.update(b":");
-                mh.update(row.blob_hash.as_bytes());
-                mh.update(b"\n");
-                let manifest_hash = mh.finalize().to_hex().to_string();
+                let manifest_hash =
+                    Self::action_output_manifest_hash(&rel_path, &row.blob_hash);
                 let hit_inc = if lease_action_key == Some(row.action_key.as_str()) {
                     waiters
                 } else {
@@ -3083,8 +3284,10 @@ impl TurboStore {
         if items.is_empty() {
             return Ok(());
         }
-        self.begin_inflight_publish_theorem_shards(toolchain, trust_domain, items)?;
-        self.commit_inflight_publish()
+        match self.begin_inflight_publish_theorem_shards(toolchain, trust_domain, items)? {
+            InflightBegin::Staged => self.commit_inflight_publish(),
+            InflightBegin::NothingStaged => Ok(()),
+        }
     }
 
     fn seal_singleflight_waiters(&self, action_key: &str) -> i64 {
@@ -3111,6 +3314,12 @@ impl TurboStore {
     }
 
     pub fn write_singleflight_done(&self, action_key: &str, outputs: &[BlobEntry]) -> Result<()> {
+        // Degraded-persist gate, `.done` half (the belt every done-writer funnels
+        // through): a marked key can never be read back, so a `.done` for it is a
+        // file that only ever lies to the next leader.
+        if crate::lake_build::key_carries_degrade(action_key) {
+            return Ok(());
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let bytes = serde_json::to_vec(outputs)?;
         write_in_store_subdir_durable(&self.root, "locks", &format!("{action_key}.done"), 0o644, &bytes)
@@ -3172,7 +3381,11 @@ impl TurboStore {
         Ok(())
     }
 
-    /// Fence-checked publication of all outputs for an action.
+    /// Fence-checked publication of all outputs for an action. Answers the action's
+    /// output-manifest hash IFF anything persisted: a marked (degraded) lease persists
+    /// nothing and answers `None`, so persisted-ness is in the type and no caller can
+    /// read a degraded publish as published (`publish_action_with_blob` shares the
+    /// convention).
     pub fn publish_action(
         &mut self,
         lease: &SingleflightLease,
@@ -3181,7 +3394,12 @@ impl TurboStore {
         peak_pss_bytes: i64,
         heartbeats: i64,
         trust_domain: &str,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
+        // Degraded-persist gate, lease half (belt: no caller feeds a marked lease
+        // here today): a marked lease persists nothing, so there is no manifest.
+        if crate::lake_build::key_carries_degrade(&lease.action_key) {
+            return Ok(None);
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let checked = trust_domain == "trusted"
             && matches!(lease.kind.as_str(), "module_unit" | "csimp_obs");
@@ -3305,10 +3523,24 @@ impl TurboStore {
         if trust_domain == "trusted" && act_updated > 0 {
             self.write_singleflight_done(&lease.action_key, outputs)?;
         }
-        Ok(manifest_hash)
+        Ok(Some(manifest_hash))
     }
 
-    /// Stage an immutable CAS blob and fence-publish its single-output action in one atomic SQLite transaction.
+    /// The stored arm's answer in `publish_action_with_blob`: the action's one-line
+    /// output manifest (`rel_path:blob_hash\n`) digested.
+    fn action_output_manifest_hash(rel_path: &str, blob_hash: &str) -> String {
+        let mut manifest_hasher = blake3::Hasher::new();
+        manifest_hasher.update(rel_path.as_bytes());
+        manifest_hasher.update(b":");
+        manifest_hasher.update(blob_hash.as_bytes());
+        manifest_hasher.update(b"\n");
+        manifest_hasher.finalize().to_hex().to_string()
+    }
+
+    /// Stage an immutable CAS blob and fence-publish its single-output action in one
+    /// atomic SQLite transaction. Answers the action's output-manifest hash IFF anything
+    /// persisted: a marked (degraded) lease persists nothing and answers `None`, the
+    /// same convention as `publish_action`, so persisted-ness is in the type.
     pub fn publish_action_with_blob(
         &mut self,
         lease: &SingleflightLease,
@@ -3317,20 +3549,21 @@ impl TurboStore {
         rel_path: &str,
         duration_ms: i64,
         trust_domain: &str,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
+        // Degraded-persist gate, lease half: a marked lease VERIFIES but persists
+        // nothing — no blob, no action row, no `.done` — so there is no manifest to
+        // answer with, and `None` says so in the type.
+        if crate::lake_build::key_carries_degrade(&lease.action_key) {
+            return Ok(None);
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let blob_hash = blake3::hash(bytes).to_hex().to_string();
         validate_cas_digest_gate(&blob_hash)?;
         let dest = self.blob_path(&blob_hash);
         let size = bytes.len() as i64;
         let staged_opt = self.prestage_cas_if_needed(&dest, &blob_hash, bytes, true)?;
-
-        let mut manifest_hasher = blake3::Hasher::new();
-        manifest_hasher.update(rel_path.as_bytes());
-        manifest_hasher.update(b":");
-        manifest_hasher.update(blob_hash.as_bytes());
-        manifest_hasher.update(b"\n");
-        let manifest_hash = manifest_hasher.finalize().to_hex().to_string();
+        // The one definition of the manifest bytes (`action_output_manifest_hash`).
+        let manifest_hash = Self::action_output_manifest_hash(rel_path, &blob_hash);
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
         let now = now_unix();
@@ -3384,7 +3617,7 @@ impl TurboStore {
             }];
             self.write_singleflight_done(&lease.action_key, &single_out)?;
         }
-        Ok(manifest_hash)
+        Ok(Some(manifest_hash))
     }
 
     pub fn record_attestation(
@@ -3396,6 +3629,12 @@ impl TurboStore {
         signature: Option<&str>,
     ) -> Result<()> {
         let axioms_json = serde_json::to_string(axioms)?;
+        // Degraded-persist gate, attestation half: a marked key's action row never
+        // exists, so an attestation for it would be an orphan that can never be
+        // read back with its action.
+        if crate::lake_build::key_carries_degrade(action_key) {
+            return Ok(());
+        }
         let now = now_unix();
         self.upsert(
             "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
@@ -3928,8 +4167,10 @@ impl TurboStore {
 
     /// Single-transaction publication of an ingested worktree build action:
     /// atomically registers `reg_blobs`, publishes `action_key` + `outputs`, records
-    /// `worktrees` + `worktree_installations`, optionally caches `lake_env`, and optionally
-    /// records a verification `attestation`.
+    /// `worktrees` + `worktree_installations`, and optionally records a verification
+    /// `attestation`. This never writes `lake_env_cache`: the resolvers' own
+    /// validated-then-persisted copy is the only cache write, and `put_lake_env`'s
+    /// cache-form newtype is the write gate.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_ingested_worktree_action(
         &mut self,
@@ -3944,9 +4185,19 @@ impl TurboStore {
         duration_ms: i64,
         trust_domain: &str,
         pin_level: i64,
-        lake_env: Option<(&str, &std::collections::HashMap<String, String>)>,
         attestation: Option<(&str, &str, &[String], Option<&str>)>,
     ) -> Result<(String, usize)> {
+        // Degraded-persist gate, lease half: this publisher takes the same stub
+        // lease the action publishers do, so it carries the same early return — a
+        // marked key gets no blob registration, no action/worktree/attestation
+        // rows and no `.done`. The empty manifest hash is the caller-visible
+        // "nothing persisted" shape its skip paths already use. The gate sits
+        // BEFORE the journal guards on purpose: a marked key staged nothing (the
+        // build-side local-only gate runs before any staging), so there is no
+        // journal activity for the skip to roll back.
+        if crate::lake_build::key_carries_degrade(action_key) {
+            return Ok((String::new(), 0));
+        }
         let _pub_guard = acquire_cas_publication_guard(&self.root).inspect_err(|_| self.rollback_cas_journal(false))?;
         self.check_cas_trace_companions(outputs).inspect_err(|_| self.rollback_cas_journal(false))?;
         for (hash, _, size, _) in reg_blobs {
@@ -4100,17 +4351,8 @@ impl TurboStore {
                 }
             }
 
-            if let Some((env_key, env_map)) = lake_env {
-                if !env_map.is_empty() {
-                    let env_json = serde_json::to_string(env_map)?;
-                    tx.execute(
-                        "INSERT INTO lake_env_cache (project_key, env_json, updated_at) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(project_key) DO UPDATE SET env_json = excluded.env_json, updated_at = excluded.updated_at",
-                        params![env_key, env_json, now],
-                    )?;
-                }
-            }
-
+            // No `lake_env_cache` write here (the fn doc's contract): the resolvers'
+            // validated copy through `put_lake_env` is the only cache write.
             if let Some((checker_name, checker_version, axioms, signature)) = attestation {
                 let axioms_json = serde_json::to_string(axioms)?;
                 tx.execute(
@@ -5699,6 +5941,19 @@ pub fn batch_get_file_splits(
     }
     tx.commit()?;
     Ok(hits)
+}
+
+/// What the batch publish entrance STAGED. `#[must_use]` at the TYPE level, so even
+/// `store.begin_inflight_publish_theorem_shards(..)?;` warns — a caller that drops the
+/// answer and assumes an open transaction would read a fully filtered (degraded or
+/// empty) batch as published: no transaction is open and a later commit is a no-op.
+#[must_use = "a NothingStaged begin opens no transaction; do not assume one"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InflightBegin {
+    /// Blobs staged and the in-flight set recorded: a commit is owed.
+    Staged,
+    /// The degrade filter (or an empty batch) left nothing to stage.
+    NothingStaged,
 }
 
 /// Batch-insert or update `file_split_cache` rows inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
@@ -8194,7 +8449,14 @@ pub fn prestage_theorem_shard_blobs_at(
     let mut seen_prefix = [false; 256];
     let mut created_parents = std::collections::HashSet::new();
 
-    for (_action_key, _decl_name, receipt_bytes, _dur_ms) in items {
+    for (action_key, _decl_name, receipt_bytes, _dur_ms) in items {
+        // Degraded-persist gate, blob half: the row entrance
+        // (`begin_inflight_publish_theorem_shards`) filters marked keys, so a blob
+        // prestaged for one would sit orphaned — a CAS file with no row — until GC.
+        // The same substring read keeps "ZERO rows, no blobs" one promise.
+        if crate::lake_build::key_carries_degrade(action_key) {
+            continue;
+        }
         let hash = blake3::hash(receipt_bytes).to_hex().to_string();
         if !seen_blobs.insert(hash.clone()) {
             continue;
@@ -8829,7 +9091,7 @@ mod tests {
         let restore = store.materialize_into_worktree(&root, "proj", &pair);
         let publish = store.publish_ingested_worktree_action(
             None, "orphan", "tc", "module_full", &root, "proj", &[], &pair,
-            1, "trusted", 0, None, None,
+            1, "trusted", 0, None,
         );
         assert!(restore.is_err() && publish.is_err(), "{restore:?}, {publish:?}");
         assert_eq!(fs::read(&dst)?, b"sentinel");
@@ -9106,7 +9368,8 @@ mod tests {
         prestage_theorem_shard_blobs_at(&dir, &items)?;
         assert_eq!(fs::read(&path)?, payload);
         tear_blob(&path, 3)?;
-        store.begin_inflight_publish_theorem_shards("tc", "trusted", &items)?;
+        let begin = store.begin_inflight_publish_theorem_shards("tc", "trusted", &items)?;
+        assert_eq!(begin, InflightBegin::Staged);
         assert_eq!(fs::read(&path)?, payload);
         assert_eq!(store.restore_blob_to_path(&bh, &dst)?, "hardlink");
         assert_eq!(fs::read(&dst)?, payload);
@@ -9315,21 +9578,27 @@ mod tests {
 
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
         let key1 = TurboStore::compute_lake_env_key(&proj_dir);
-        assert!(store.get_lake_env(&key1)?.is_none());
+        assert!(store.get_lake_env(&key1, &proj_dir)?.is_none());
+        // All three spawn keys: `cache_form_lean_path` below runs the form check, which
+        // requires them present and non-empty (a keyless row heals instead of serving).
         store.put_lake_env(
             &key1,
-            &HashMap::from([("LEAN_PATH".to_string(), "/tmp/test/lib".to_string())]),
+            &crate::lake_build::CacheFormLakeEnv::from_raw_for_tests(HashMap::from([
+                ("LEAN_PATH".to_string(), "/tmp/test/lib".to_string()),
+                ("LEAN_SRC_PATH".to_string(), "/tmp/test/src".to_string()),
+                ("LD_LIBRARY_PATH".to_string(), "/tmp/test/ld".to_string()),
+            ])),
         )?;
         assert_eq!(
             store
-                .get_lake_env(&key1)?
-                .and_then(|m| m.get("LEAN_PATH").cloned()),
+                .get_lake_env(&key1, &proj_dir)?
+                .and_then(|row| row.cache_form_lean_path().map(str::to_owned)),
             Some("/tmp/test/lib".to_string())
         );
 
         fs::write(proj_dir.join("lakefile.lean"), "import Lake\n-- modified\n")?;
         let key2 = TurboStore::compute_lake_env_key(&proj_dir);
-        assert!(key1 != key2 && store.get_lake_env(&key2)?.is_none());
+        assert!(key1 != key2 && store.get_lake_env(&key2, &proj_dir)?.is_none());
         let _ = fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
@@ -10007,11 +10276,12 @@ mod tests {
             7i64,
         )];
         client_store.prestage_theorem_shard_blobs(&inflight_items)?;
-        client_store.begin_inflight_publish_theorem_shards(
+        let begin = client_store.begin_inflight_publish_theorem_shards(
             "leanprover/lean4:v4.36.0",
             "trusted",
             &inflight_items,
         )?;
+        assert_eq!(begin, InflightBegin::Staged);
 
         // Simulate a concurrent writer (e.g. local serve handler or sibling worker) writing while
         // the HTTP request is still in flight; with a 50ms busy_timeout this would fail immediately
@@ -10038,11 +10308,12 @@ mod tests {
             b"{\"decl\":\"thm_rollback_1\",\"ok\":false}".to_vec(),
             2i64,
         )];
-        rollback_store.begin_inflight_publish_theorem_shards(
+        let begin = rollback_store.begin_inflight_publish_theorem_shards(
             "leanprover/lean4:v4.36.0",
             "trusted",
             &rollback_items,
         )?;
+        assert_eq!(begin, InflightBegin::Staged);
         rollback_store.rollback_inflight_publish();
         rollback_store.commit_inflight_publish()?;
         assert!(!concurrent_writer.has_cached_action_readonly("rollback_key_1", "trusted")?);
@@ -10064,11 +10335,12 @@ mod tests {
             b"{\"decl\":\"thm_auto_rollback_1\",\"ok\":true}".to_vec(),
             5i64,
         )];
-        client_store.begin_inflight_publish_theorem_shards(
+        let begin = client_store.begin_inflight_publish_theorem_shards(
             "leanprover/lean4:v4.36.0",
             "trusted",
             &auto_rollback_items,
         )?;
+        assert_eq!(begin, InflightBegin::Staged);
         assert!(client_store
             .commit_inflight_publish_for_lease("auto_rollback_key_1")
             .is_err());
@@ -12124,7 +12396,13 @@ mod tests {
     #[test]
     fn sqlite_v8_to_v9_migration_drops_unnamed_authority_rows_only() -> Result<()> {
         let (dir, store) = tmp_store("authority_v8_v9")?;
-        store.put_lake_env("proj_v8", &HashMap::from([("LEAN_PATH".to_string(), "kept".to_string())]))?;
+        store.put_lake_env(
+            "proj_v8",
+            &crate::lake_build::CacheFormLakeEnv::from_raw_for_tests(HashMap::from([(
+                "LEAN_PATH".to_string(),
+                "kept".to_string(),
+            )])),
+        )?;
         store.record_kernel_replayed_olean("aa", "ee", 2, "tc", "Old.M", &[])?;
         store.conn.execute_batch(
             "DROP TABLE kernel_replayed_oleans_auth;
@@ -12145,7 +12423,10 @@ mod tests {
         let migrated = TurboStore::open(Some(&dir))?;
         let uv: i64 = migrated.conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
-        assert!(migrated.get_lake_env("proj_v8")?.is_some(), "v8 -> v9 keeps non-authority caches");
+        assert!(
+            migrated.get_lake_env("proj_v8", Path::new("/test/proj_v8"))?.is_some(),
+            "v8 -> v9 keeps non-authority caches"
+        );
         let n: i64 = migrated.conn.query_row("SELECT COUNT(*) FROM kernel_replayed_oleans_auth", [], |r| r.get(0))?;
         assert_eq!(n, 0);
         assert!(!migrated.has_kernel_replayed_olean("Old.M", "aa", "ee", 2, "tc", &[]));
@@ -12194,7 +12475,10 @@ mod tests {
         let store = TurboStore::open(Some(&cache_dir))?;
         store.put_lake_env(
             "proj_v7",
-            &HashMap::from([("LEAN_PATH".to_string(), "stale".to_string())]),
+            &crate::lake_build::CacheFormLakeEnv::from_raw_for_tests(HashMap::from([(
+                "LEAN_PATH".to_string(),
+                "stale".to_string(),
+            )])),
         )?;
         let sp = crate::splitter::split_lean_source("theorem t : 1 = 1 := rfl\n", &[]);
         store.batch_put_file_splits(&[("split_v7".to_string(), &sp)])?;
@@ -12217,7 +12501,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
-        assert!(migrated.get_lake_env("proj_v7")?.is_none());
+        assert!(migrated.get_lake_env("proj_v7", Path::new("/test/proj_v7"))?.is_none());
         assert!(migrated
             .batch_get_file_splits(&["split_v7".to_string()])?
             .is_empty());
@@ -12585,7 +12869,6 @@ mod sealpolicy {
             0,
             "trusted",
             1,
-            None,
             Some(("turbo-lean-ci-gate", "test", &[], None)),
         )?;
         Ok(())
@@ -12720,6 +13003,7 @@ mod sealpolicy {
                     s.batch_store_immutable_blobs(&items, "trusted", pin)?
                 } else {
                     s.stage_blob_batch(&items, "trusted", pin, Some((&guard, &mut lease)))?
+                        .expect("staged under an unmarked lease")
                 };
                 assert_eq!(lease.unit_stage.is_some(), !legacy);
                 assert_eq!(
@@ -12850,7 +13134,9 @@ mod sealpolicy {
                     if case == "abort" {
                         s.conn.execute_batch("DROP TRIGGER fail_unit")?;
                     }
-                    entries = s.stage_blob_batch(&items, "trusted", pin, Some((&guard, &mut lease)))?;
+                    entries = s
+                        .stage_blob_batch(&items, "trusted", pin, Some((&guard, &mut lease)))?
+                        .expect("staged under an unmarked lease");
                     s.publish_action(&lease, &entries, 0, 0, 0, "trusted")?;
                 }
                 let end = dest.metadata()?.ino();
@@ -13097,7 +13383,9 @@ mod sealpolicy {
         let mut lease = unit_lease(&mut s, "module_unit")?;
         let _gc = acquire_cas_publication_guard(&s.root)?;
         let guard = s.native_ingest_guard()?;
-        let entries = s.stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?;
+        let entries = s
+            .stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?
+            .expect("staged under an unmarked lease");
         let root = s.root.clone();
         let chash = corrupt_hash.clone();
         let cpath = corrupt_path.clone();
@@ -13183,7 +13471,9 @@ mod sealpolicy {
         let mut lease = unit_lease(&mut s, "module_unit")?;
         let _gc = acquire_cas_publication_guard(&s.root)?;
         let guard = s.native_ingest_guard()?;
-        let entries = s.stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?;
+        let entries = s
+            .stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?
+            .expect("staged under an unmarked lease");
 
         s.conn
             .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;")?;
@@ -13250,7 +13540,9 @@ mod sealpolicy {
                 e.size_bytes,
             )];
             let mut lease = unit_lease(&mut s, "module_unit")?;
-            let entries = s.stage_blob_batch(&items, "trusted", 0, Some((&guard, &mut lease)))?;
+            let entries = s
+                .stage_blob_batch(&items, "trusted", 0, Some((&guard, &mut lease)))?
+                .expect("staged under an unmarked lease");
             assert_eq!(entries[0].blob_hash, e.blob_hash);
             let m = s.blob_path(&e.blob_hash).metadata()?;
             assert_ne!(old, m.ino());
@@ -13765,7 +14057,7 @@ mod sealpolicy {
         let guard = s.native_ingest_guard()?;
         batch.publish(&s, &guard, &mut rows)?;
         assert!(rows.len() == 2 && !s.cas_rollback_journal.borrow().is_empty());
-        let err = s.publish_ingested_worktree_action(None, "orphan", "test", "module_full", &project, "fixture", &rows, &entries, 0, "trusted", 1, None, None).unwrap_err();
+        let err = s.publish_ingested_worktree_action(None, "orphan", "test", "module_full", &project, "fixture", &rows, &entries, 0, "trusted", 1, None).unwrap_err();
         // The rejected publication rolls the journal back now, not when the store drops.
         assert!(format!("{err:#}").contains("Refusing orphan") && s.conn.is_autocommit() && s.cas_rollback_journal.borrow().is_empty(), "{err:#}");
         assert!(specs.iter().all(|(e, _)| !s.blob_path(&e.blob_hash).exists()) && s.root.join("staging").read_dir()?.next().is_none());
@@ -13822,7 +14114,7 @@ mod sealpolicy {
             s.conn.execute_batch("CREATE TEMP TRIGGER fail_sat BEFORE INSERT ON attestations BEGIN SELECT RAISE(ABORT,'sat rollback'); END;")?;
             let err = s.publish_ingested_worktree_action(
                 None, "full", "test", "module_full", &project, "fixture", &rows, &entries,
-                0, "trusted", 1, None, Some(("turbo-lean-ci-gate", "test", &[], None)),
+                0, "trusted", 1, Some(("turbo-lean-ci-gate", "test", &[], None)),
             ).unwrap_err();
             assert!(format!("{err:#}").contains("sat rollback") && s.conn.is_autocommit());
             drop(guard);
@@ -13851,7 +14143,7 @@ mod sealpolicy {
             b2.publish(&s, &guard, &mut rows2)?;
             s.publish_ingested_worktree_action(
                 None, "full", "test", "module_full", &project, "fixture", &rows2, &entries,
-                0, "trusted", 1, None, Some(("turbo-lean-ci-gate", "test", &[], None)),
+                0, "trusted", 1, Some(("turbo-lean-ci-gate", "test", &[], None)),
             )?;
             drop(guard);
             for (i, (e, b)) in specs.iter().enumerate() {
@@ -13877,7 +14169,9 @@ mod sealpolicy {
             let mut lease = unit_lease(&mut us, "module_unit")?;
             let _ugc = acquire_cas_publication_guard(&us.root)?;
             let uguard = us.native_ingest_guard()?;
-            let staged = us.stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?;
+            let staged = us
+                .stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?
+                .expect("staged under an unmarked lease");
             let unit_inos: Vec<u64> = items.iter().map(|(h, _, _, _, _)| {
                 let m = us.blob_path(h).metadata()?;
                 assert!(is_exclusively_created_immutable_cas_inode(&m, h));
@@ -13892,7 +14186,9 @@ mod sealpolicy {
                 (1, 2)
             );
             us.conn.execute_batch("DROP TRIGGER fail_usat;")?;
-            let staged2 = us.stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?;
+            let staged2 = us
+                .stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?
+                .expect("staged under an unmarked lease");
             us.publish_action(&lease, &staged2, 0, 0, 0, "trusted")?;
             let probe = us.root.join("pkg_probe/.lake/packages/dep/.lake/build/lib/lean/Dep");
             fs::create_dir_all(&probe)?;
@@ -14000,7 +14296,9 @@ mod sealpolicy {
     }
     fn publish_unit_one(st: &mut TurboStore, e: &BlobEntry) -> Result<()> {
         let (mut lease, _gc, g) = (unit_lease(st, "module_unit")?, acquire_cas_publication_guard(&st.root)?, st.native_ingest_guard()?);
-        let ents = st.stage_blob_batch(&[(e.blob_hash.clone(), DATA.to_vec(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)], "trusted", 1, Some((&g, &mut lease)))?;
+        let ents = st
+            .stage_blob_batch(&[(e.blob_hash.clone(), DATA.to_vec(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)], "trusted", 1, Some((&g, &mut lease)))?
+            .expect("staged under an unmarked lease");
         st.publish_action(&lease, &ents, 0, 0, 0, "trusted").map(|_| ())
     }
 
@@ -14027,7 +14325,9 @@ mod sealpolicy {
         assert_eq!(exclusively_created_cas_registry().lock().unwrap().pinned_fds, cap);
         let items: Vec<_> = unit_specs.iter().map(|(e, b)| (e.blob_hash.clone(), b.clone(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)).collect();
         let (mut lease, _ugc, uguard) = (unit_lease(&mut us, "module_unit")?, acquire_cas_publication_guard(&us.root)?, us.native_ingest_guard()?);
-        let staged = us.stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?;
+        let staged = us
+            .stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?
+            .expect("staged under an unmarked lease");
         assert!(staged.len() == 256 && fs::read_dir("/proc/self/fd")?.count() < 256);
         us.publish_action(&lease, &staged, 0, 0, 0, "trusted")?;
         drop((uguard, _ugc, lease));
@@ -14050,7 +14350,7 @@ mod sealpolicy {
         let project = fs_store.root.join("fixture");
         fs::create_dir_all(&project)?;
         for (e, b) in &full_specs { fs::write(project.join(&e.rel_path), b)?; }
-        fs_store.publish_ingested_worktree_action(None, "full", "test", "module_full", &project, "fixture", &rows, &full_entries, 0, "trusted", 1, None, Some(("turbo-lean-ci-gate", "test", &[], None)))?;
+        fs_store.publish_ingested_worktree_action(None, "full", "test", "module_full", &project, "fixture", &rows, &full_entries, 0, "trusted", 1, Some(("turbo-lean-ci-gate", "test", &[], None)))?;
         fs::remove_dir_all(&project)?;
         fs::create_dir(&project)?;
         fs::write(project.join("out.ir.sig"), DATA)?;
@@ -14121,7 +14421,9 @@ mod sealpolicy {
                 for round in 0..4 {
                     let SingleflightOutcome::Leader(mut l) = st.acquire_singleflight(&format!("u8c_{round}"), "test", "module_unit", "trusted")? else { anyhow::bail!("hit") };
                     let (_gc, g) = (acquire_cas_publication_guard(&st.root)?, st.native_ingest_guard()?);
-                    let ents = st.stage_blob_batch(&items, "trusted", 1, Some((&g, &mut l)))?;
+                    let ents = st
+                        .stage_blob_batch(&items, "trusted", 1, Some((&g, &mut l)))?
+                        .expect("staged under an unmarked lease");
                     st.publish_action(&l, &ents, 0, 0, 0, "trusted")?;
                 }
                 Ok(())
@@ -14137,7 +14439,9 @@ mod sealpolicy {
                 for round in 0..4 {
                     let SingleflightOutcome::Leader(mut l) = st.acquire_singleflight(&format!("cs16_{round}"), "test", "csimp_obs", "trusted")? else { anyhow::bail!("hit") };
                     let (_gc, g) = (acquire_cas_publication_guard(&st.root)?, st.native_ingest_guard()?);
-                    let ents = st.stage_blob_batch(&items, "trusted", 0, Some((&g, &mut l)))?;
+                    let ents = st
+                        .stage_blob_batch(&items, "trusted", 0, Some((&g, &mut l)))?
+                        .expect("staged under an unmarked lease");
                     drop(st.lock_unit_shards(&all16)?);
                     st.publish_action(&l, &ents, 0, 0, 0, "trusted")?;
                 }

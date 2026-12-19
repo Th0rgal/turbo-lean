@@ -12908,3 +12908,108 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_root);
         Ok(())
     }
+
+    /// The forwarded request's WHOLE body crosses the client/server boundary through ONE
+    /// shared struct; this builds a body with the forwarder's own ungated helper (the
+    /// forwarder itself is compiled out of tests), serializes it the way the wire sees it,
+    /// and deserializes it as `crate::zygote::McpForwardBody`, the SERVER handler's exact
+    /// type and call shape. The nine wire names (the four carry fields flatten to the top
+    /// level) are the pinned contract.
+    #[test]
+    fn mcp_caller_carry_round_trips_its_wire_names() {
+        let carry = super::daemon::McpCallerCarry {
+            caller_cwd: PathBuf::from("/x"),
+            lean_path: Some("lp".to_string()),
+            ld_library_path: Some("ld".to_string()),
+            lean_stack_size_kb: Some("1".to_string()),
+        };
+        // The request carries its own timeout, so the helper's env-read fallback
+        // (`invocation_timeout_ms`) is never consulted and the body is deterministic.
+        let req = serde_json::json!({"method": "tools/list", "timeout_ms": 7});
+        let body = super::daemon::mcp_forward_body(
+            &req,
+            Some(PathBuf::from("/p")),
+            PathBuf::from("/c"),
+            carry,
+        );
+        assert_eq!(
+            body.timeout_ms,
+            Some(7),
+            "the body's timeout field is the request's own (it is also the forwarder's HTTP deadline)"
+        );
+        let wire = serde_json::to_vec(&body).expect("the body serializes");
+        let v: serde_json::Value = serde_json::from_slice(&wire).expect("the wire is JSON");
+        let obj = v.as_object().expect("the body serializes to an object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "cache_dir",
+                "caller_cwd",
+                "ld_library_path",
+                "lean_path",
+                "lean_stack_size_kb",
+                "policy_tags",
+                "project_dir",
+                "request",
+                "timeout_ms"
+            ],
+            "the wire names are the contract both sides share"
+        );
+        let back: crate::zygote::McpForwardBody =
+            serde_json::from_slice(&wire).expect("the server-side deserialize");
+        assert_eq!(back.carry.caller_cwd, PathBuf::from("/x"));
+        assert_eq!(back.carry.lean_path.as_deref(), Some("lp"));
+        assert_eq!(back.carry.ld_library_path.as_deref(), Some("ld"));
+        assert_eq!(back.carry.lean_stack_size_kb.as_deref(), Some("1"));
+        assert_eq!(back.request, req);
+        assert_eq!(back.project_dir.as_deref(), Some(Path::new("/p")));
+        assert_eq!(back.cache_dir, PathBuf::from("/c"));
+        assert_eq!(back.timeout_ms, Some(7));
+        // Serde default tolerance: a body holding only the required fields deserializes
+        // with every optional one None, `policy_tags` included (absent reads as empty, the
+        // leniency the server's own raw-body peek and the raw-request handler promise).
+        let min: crate::zygote::McpForwardBody =
+            serde_json::from_str(r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c"}"#)
+                .expect("the options default");
+        assert!(
+            min.policy_tags.is_empty(),
+            "an absent policy_tags must default to empty"
+        );
+        assert!(
+            min.carry.lean_path.is_none()
+                && min.carry.ld_library_path.is_none()
+                && min.carry.lean_stack_size_kb.is_none()
+                && min.project_dir.is_none()
+                && min.timeout_ms.is_none(),
+            "absent optional fields default to None (serde default tolerance)"
+        );
+        // The LENIENT half, past `default`'s reach: `"policy_tags": null` and a
+        // wrong-typed `timeout_ms` are PRESENT keys the raw-body peek reads as their
+        // defaults, so the typed field must too: `default` alone covers only a MISSING
+        // key and would 400 both shapes.
+        let nulled: crate::zygote::McpForwardBody = serde_json::from_str(
+            r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":null,"timeout_ms":"5000"}"#,
+        )
+        .expect("a null policy_tags and a string timeout_ms must deserialize leniently");
+        assert!(
+            nulled.policy_tags.is_empty(),
+            "a null policy_tags must read as the empty default, not 400"
+        );
+        assert!(
+            nulled.timeout_ms.is_none(),
+            "a wrong-typed timeout_ms must read as None (the env-derived default applies)"
+        );
+        // ALL-OR-NOTHING, the exact peek agreement: a MIXED map (one good entry, one
+        // wrong-typed value) reads as EMPTY — never as its valid half — because the
+        // raw-body peek and this field each run ONE `from_value` over the whole map.
+        let mixed: crate::zygote::McpForwardBody = serde_json::from_str(
+            r#"{"caller_cwd":"/x","request":{},"cache_dir":"/c","policy_tags":{"trust":"untrusted","depth":3}}"#,
+        )
+        .expect("a mixed policy_tags must deserialize leniently");
+        assert!(
+            mixed.policy_tags.is_empty(),
+            "a mixed map must read EMPTY (the peek's own all-or-nothing), never its valid half"
+        );
+    }

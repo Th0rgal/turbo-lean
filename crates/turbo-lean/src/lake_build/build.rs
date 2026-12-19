@@ -1891,7 +1891,7 @@ pub(super) fn publish_linked_executable(
     let (outputs, reg_blobs) = stage_lake_build_outputs(store, canon_dir, Some(cfg), None, Some(&paths), trusted_audit, None)?;
     let staged: std::collections::BTreeSet<PathBuf> = outputs.iter().map(|o| canon_dir.join(&o.rel_path)).collect();
     anyhow::ensure!(outputs.len() == paths.len() && paths.iter().all(|p| staged.contains(p)), "incomplete executable staging for `{}`", target.lake_spec);
-    store.publish_ingested_worktree_action(None, key, toolchain, "exe_link", canon_dir, project_name, &reg_blobs, &outputs, 0, domain, pin_level, None, None)?;
+    store.publish_ingested_worktree_action(None, key, toolchain, "exe_link", canon_dir, project_name, &reg_blobs, &outputs, 0, domain, pin_level, None)?;
     Ok(true)
 }
 
@@ -2214,6 +2214,61 @@ impl BuildCoverage {
     }
 }
 
+/// Resolve (and thereby persist) the project's Lake env after a build, then
+/// best-effort warm the local zygote daemon from it.
+///
+/// The resolve runs on every publishing build, NOT only when the daemon is
+/// enabled: `resolve_or_share_lake_env` is what writes the project's env row
+/// into the cache, so a daemon-disabled build with a RESOLVABLE CALLER ENV
+/// still leaves that row for the readers that resolve from the cache instead
+/// of spawning Lake (a bad caller `LEAN_PATH` refuses before any side effect,
+/// the write included — the wrappers' refuse-before-mutate contract — so that
+/// one failure shape leaves no row, by design). Only the warm itself is
+/// daemon-gated. Both halves are best-effort and run after the action's
+/// recorded duration (the cone arm calls this after its prints, the leader
+/// arm before its own, timing it separately as the profile's `env=`), so a
+/// resolve failure never aborts a finished build and never skews the recorded
+/// duration. The failure is NAMED without guessing what persisted: an `Err`
+/// can follow the persist (the serve half fails after the fresh arm's write,
+/// or on a pre-existing SQLite hit), so the warning claims only what it
+/// knows, and its warm clause appears only when a warm was actually owed
+/// (the daemon enabled).
+pub(crate) fn resolve_and_warm_after_build(store: &mut TurboStore, project_dir: &Path) {
+    // The resolver's derivation rule (`absolute_project_dir`) runs HERE, not at the
+    // build's entry: this dir feeds the cache key, where a raw relative spelling kept on
+    // canonicalize failure would share one key across every cwd that builds it — and a
+    // refusal here (a separator-carrying project path, an unreadable cwd) is this
+    // helper's to absorb, per the doc above: the resolve never aborts a finished build.
+    // The warm clause tells the reader only what was really lost: with the daemon
+    // disabled no warm was owed, so claiming one was "skipped" would read as a second
+    // failure. Stderr is the whole record here — the build already printed its result,
+    // so no JSON field changes shape over a best-effort cache warm.
+    let warm_note = if crate::zygote::daemon_disabled() {
+        ""
+    } else {
+        "; the zygote warm was skipped"
+    };
+    let canon_dir = match absolute_project_dir(project_dir) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[turbo-lean] warning: the post-build Lake env resolve failed{warm_note}: {e:#}");
+            return;
+        }
+    };
+    let canon_dir = canon_dir.as_path();
+    let env_key = TurboStore::compute_lake_env_key(canon_dir);
+    match resolve_or_share_lake_env(store, canon_dir, &env_key) {
+        Ok(ev) => {
+            if !crate::zygote::daemon_disabled() {
+                pack::warm_local_zygote_daemon_nonblocking(store, &ev);
+            }
+        }
+        Err(e) => eprintln!(
+            "[turbo-lean] warning: the post-build Lake env resolve failed{warm_note}: {e:#}"
+        ),
+    }
+}
+
 /// Builds `targets`; returns the native module builder's report when it settled them.
 #[allow(clippy::too_many_arguments)]
 fn run_build(
@@ -2223,7 +2278,16 @@ fn run_build(
     let _ = ensure_materialized_outputs_replayed_in_store;
     anyhow::ensure!(!seed_shards || audit, "`turbo-lean build --seed-shards` requires `--audit` so seeded theorem shards carry full kernel replay attestation");
     crate::module_builder::reset_lake_inputs_tag_memo();
-    let (t0, canon_dir) = (Instant::now(), project_dir.canonicalize().unwrap_or_else(|_| project_dir.clone()));
+    // The build's own dir only needs a usable path (config reads, telemetry, the worktree
+    // link), so it derives NON-fatally: a cache-hit or preserve build that never resolves
+    // an env must finish whatever the spelling. The cache-KEY derivation — the one place
+    // the absolute rule is load-bearing — runs inside `resolve_and_warm_after_build`,
+    // which absorbs its own failure into the post-build warning instead of aborting a
+    // finished build.
+    let (t0, canon_dir) = (
+        Instant::now(),
+        project_dir.canonicalize().unwrap_or_else(|_| project_dir.clone()),
+    );
     let project_name = canon_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lean-project".to_string());
     let toolchain = detect_toolchain(&canon_dir);
     let emit_build_telemetry = |ev: serde_json::Value| {
@@ -2263,20 +2327,12 @@ fn run_build(
             )?;
             let mut audited = effective_audit && build_report.modules_total > 0 && build_report.modules_outside_publication_gate.is_empty();
             let mut seeded_shards = 0;
-            if !is_untrusted {
+            if !is_untrusted && audited {
+                let cov = planned.as_ref().context("missing trusted audit plan")?;
+                audited = cov.prepared(&build_report);
                 if audited {
-                    let cov = planned.as_ref().context("missing trusted audit plan")?;
-                    audited = cov.prepared(&build_report);
-                    if audited {
-                        cov.verify(store, &cfg)?;
-                        seeded_shards = cov.seed(store, &cfg, &toolchain, &effective_trust_domain, seed_shards, audited)?;
-                    }
-                }
-                let env_key = TurboStore::compute_lake_env_key(&canon_dir);
-                let resolved_env = if preserve { None } else { resolve_or_share_lake_env(store, &canon_dir, &env_key)? };
-                if let Some((ref env_vars, is_new)) = resolved_env {
-                    if is_new { let _ = store.put_lake_env(&env_key, env_vars); }
-                    if !crate::zygote::daemon_disabled() { pack::warm_local_zygote_daemon_nonblocking(store, env_vars); }
+                    cov.verify(store, &cfg)?;
+                    seeded_shards = cov.seed(store, &cfg, &toolchain, &effective_trust_domain, seed_shards, audited)?;
                 }
             }
             let dur_ms = t0.elapsed().as_millis() as i64;
@@ -2308,6 +2364,9 @@ fn run_build(
                     project_name, build_report.modules_total, build_report.modules_up_to_date_reused,
                     build_report.modules_cached, build_report.modules_compiled, dur_ms);
             }
+            if !is_untrusted && !preserve {
+                resolve_and_warm_after_build(store, &canon_dir);
+            }
             return Ok(Some(build_report));
         }
         if !targets.is_empty() {
@@ -2326,8 +2385,16 @@ fn run_build(
     let unbound = scoped.is_none();
     let action_key = scoped.unwrap_or_else(|| base_key.clone());
     let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
+    // A degrade-marked action key joins the local-only set for ORPHAN PREVENTION:
+    // the publisher's own gate (`publish_ingested_worktree_action`) refuses such a
+    // key after blobs are staged, so staging first and publishing never would strand
+    // CAS bytes on disk with no row, skip the supersede/installation bookkeeping, and
+    // still report `artifacts_stored = N` to the caller. The local-only path stages
+    // nothing (`break 'stage` with empty outputs), so the publisher's early return
+    // stays a backstop instead of an orphan factory.
     let mut local_only = preserve || has_external_dep_build || coverage.unsupported || coverage.oleans.is_empty()
-        || unbound || (!is_untrusted && !crate::module_builder::try_trusted_lean_path_dirs(cfg)?.is_empty());
+        || unbound || (!is_untrusted && !crate::module_builder::try_trusted_lean_path_dirs(cfg)?.is_empty())
+        || crate::lake_build::key_carries_degrade(&action_key);
     let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
     if !resolved_exe_targets.is_empty() {
         local_only |= packages().any(|p| !p.extern_libs.is_empty() || p.link_unsupported.is_some() || p.libs.iter().any(|l| l.link_unsupported.is_some()))
@@ -2505,11 +2572,6 @@ fn run_build(
                 }
             }
 
-            let t_env = std::time::Instant::now();
-            let env_key = TurboStore::compute_lake_env_key(&canon_dir);
-            let resolved_env = if preserve { None } else { resolve_or_share_lake_env(store, &canon_dir, &env_key)? };
-            let env_ms = t_env.elapsed().as_millis();
-
             let t_stage = std::time::Instant::now();
             let dur_ms = t0.elapsed().as_millis() as i64;
             let (outputs, manifest_hash, linked) = 'stage: {
@@ -2530,19 +2592,22 @@ fn run_build(
                 if !coverage.matches(&canon_dir, &outputs) {
                     break 'stage (Vec::new(), String::new(), 0usize);
                 }
-                let lake_env_to_put = resolved_env.as_ref().filter(|(_, is_new)| *is_new).map(|(m, _)| (env_key.as_str(), m));
+                // The resolver persists the raw env itself; publishing the SERVED map here
+                // would cache the caller's merged LEAN_PATH under the project's own key.
                 let (manifest_hash, linked) = store.publish_ingested_worktree_action(
                     lease_opt.as_ref(), &action_key, &toolchain, "module_full", &canon_dir, &project_name,
-                    &reg_blobs, &outputs, dur_ms, &effective_trust_domain, pin_level, lake_env_to_put, None,
+                    &reg_blobs, &outputs, dur_ms, &effective_trust_domain, pin_level, None,
                 )?;
                 drop(_pub_guard);
                 (outputs, manifest_hash, linked)
             };
             let stage_ms = t_stage.elapsed().as_millis();
 
-            if !crate::zygote::daemon_disabled() {
-                if let Some((ref env_vars, _)) = resolved_env { pack::warm_local_zygote_daemon_nonblocking(store, env_vars); }
+            let t_env = std::time::Instant::now();
+            if !preserve {
+                resolve_and_warm_after_build(store, &canon_dir);
             }
+            let env_ms = t_env.elapsed().as_millis();
             let t_shards = std::time::Instant::now();
             let seeded_shards = coverage.seed(store, cfg, &toolchain, &effective_trust_domain, seed_shards, audited)?;
             let shards_ms = t_shards.elapsed().as_millis();
@@ -3120,7 +3185,12 @@ fn lean_path_whitespace_is_never_trimmed_across_planners_and_search_paths() -> R
             for bad in ["missing/../rogue", "app/App.lean/../rogue", "sym_file/../rogue", "sym_broken/../rogue"] {
                 assert_eq!(anchor_lean_path_entry_with_base(PathBuf::from(bad), Some(&base))?, base.join(bad));
             }
-            let _sc = crate::module_builder::ScopedCallerEnvGuard::new(Some("missing/../rogue:app/App.lean/../rogue:sym_file/../rogue".into()), Some(base.clone()));
+            let _sc = crate::module_builder::ScopedCallerEnvGuard::new(crate::module_builder::ScopedCallerEnv {
+                lean_path: Some("missing/../rogue:app/App.lean/../rogue:sym_file/../rogue".into()),
+                ld_library_path: None,
+                lean_stack_size_kb: None,
+                caller_cwd: Some(base.clone()),
+            });
             assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty() && matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && BuildCoverage::plan(&cfg, &[], true, true).is_ok());
             drop(_sc);
         }
@@ -3130,8 +3200,18 @@ fn lean_path_whitespace_is_never_trimmed_across_planners_and_search_paths() -> R
         let dirs: Vec<_> = split_lean_path_entries(std::ffi::OsStr::new(&lp)).collect();
         assert!(!dirs.contains(&shadow) && resolve_olean_along_search_dirs(&dirs, "Std") == Some(cfg.toolchain_lib_lean.join("Std.olean")));
         assert!(!split_lean_path_entries(std::ffi::OsStr::new(&resolve_remote_lean_path(&root, None))).any(|p| p == shadow));
-        let mut ev = std::collections::HashMap::from([("LEAN_PATH".into(), String::new())]);
-        merge_caller_lean_path(&mut ev);
+        // A map whose LEAN_PATH entry is valid and absolute, so the serve succeeds and the
+        // shadow-exclusion assert reads a really-served value (an entry the serve's own
+        // validation rejects would error the serve through `?`, and only LEAN_PATH is
+        // checked by this call — the other keys ride along unchecked here).
+        let mut ev = std::collections::HashMap::from([
+            ("LEAN_PATH".to_string(), cfg.toolchain_lib_lean.display().to_string()),
+            ("LEAN_SRC_PATH".to_string(), root.display().to_string()),
+            ("LD_LIBRARY_PATH".to_string(), cfg.toolchain_lib.display().to_string()),
+        ]);
+        let ev_caller = crate::module_builder::caller_lean_path_utf8()?;
+        let ev_pairs = crate::lake_build::validate_project_lean_path_entries(&ev)?;
+        crate::lake_build::finish_serve_untied(&mut ev, &ev_pairs, ev_caller.as_deref())?;
         assert!(!split_lean_path_entries(std::ffi::OsStr::new(&ev["LEAN_PATH"])).any(|p| p == shadow));
         std::env::set_var("LEAN_PATH", &lit);
         assert_eq!(try_trusted_lean_path_dirs(&cfg)?, vec![lit.clone()]);

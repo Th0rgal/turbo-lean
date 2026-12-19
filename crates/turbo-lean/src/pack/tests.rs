@@ -32,7 +32,9 @@ fn publish_test_trusted_module_unit(
     {
         let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
         let guard = store.native_ingest_guard()?;
-        let entries = store.stage_blob_batch(&staged, "trusted", 0, Some((&guard, &mut lease)))?;
+        let entries = store
+            .stage_blob_batch(&staged, "trusted", 0, Some((&guard, &mut lease)))?
+            .expect("fixture keys are unmarked, so the stager's degrade refusal cannot fire");
         store.publish_action(&lease, &entries, duration_ms, 0, heartbeats, "trusted")?;
     }
     Ok(())
@@ -149,6 +151,173 @@ pub(crate) fn session_fixture_root() -> &'static Path {
         root
     })
     .as_path()
+}
+
+/// Sets or unsets one environment variable and restores its previous value on drop, so a
+/// panicking assert cannot leak the change into the tests that recover the poisoned
+/// `env_test_lock()` and run after it. Construct it under that lock.
+pub(crate) struct ScopedEnvVar {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl ScopedEnvVar {
+    pub(crate) fn set(key: &'static str, val: &str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, val);
+        Self { key, prev }
+    }
+
+    pub(crate) fn unset(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, prev }
+    }
+}
+
+impl Drop for ScopedEnvVar {
+    fn drop(&mut self) {
+        match self.prev.take() {
+            Some(p) => std::env::set_var(self.key, p),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+/// Captures the current directory and restores it on drop (panicking asserts included).
+/// Construct it under `env_test_lock()`, like `ScopedEnvVar`.
+pub(crate) struct ScopedCwd(std::path::PathBuf);
+
+impl ScopedCwd {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        Ok(Self(std::env::current_dir()?))
+    }
+
+    pub(crate) fn original(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedCwd {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+/// Removes a test's fixture directory on drop (panicking asserts included), so one failing
+/// assert does not leave the per-session fixture root growing across runs.
+pub(crate) struct RemoveOnDrop(pub(crate) std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `RemoveOnDrop` for a single FILE (`remove_dir_all` fails silently on one): for cleaning a
+/// path outside the fixture dir, such as a staging copy in the shared staging dir, even when
+/// an assert panics first.
+pub(crate) struct RemoveFileOnDrop(pub(crate) std::path::PathBuf);
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Returns false (after printing the runner-visible `SKIP:` line) when the fixture dir's
+/// toolchain cannot be resolved on this host, so tests that need a real Lean toolchain skip
+/// instead of failing on machines without one. The caller returns `Ok(())` on false.
+pub(crate) fn skip_unless_toolchain(dir: &Path) -> bool {
+    let toolchain = crate::lake_build::detect_toolchain(dir);
+    match crate::module_builder::ToolchainExecutables::resolve(dir, &toolchain) {
+        Ok(_) => true,
+        Err(e) => {
+            // A direct write, not eprintln!: libtest captures the macros and shows them
+            // only for failing tests, so an eprintln! skip is invisible in default output
+            // and a toolchain-broken host reports these tests as plain `ok`.
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "SKIP: toolchain {toolchain} is not resolvable: {e:#}"
+            );
+            false
+        }
+    }
+}
+
+/// The message carried by a `catch_unwind` payload (`panic!` sends `&str` for a literal
+/// and `String` for a formatted message), empty for any other payload type.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn scoped_env_var_restores_on_panic() {
+    let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let before = std::env::var_os("TURBO_LEAN_GUARD_PROBE");
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _env = ScopedEnvVar::set("TURBO_LEAN_GUARD_PROBE", "leaked");
+        panic!("planted panic: the guard must restore the variable");
+    }))
+    .expect_err("the planted panic must unwind");
+    let msg = panic_message(&*payload);
+    assert!(msg.contains("planted panic"), "{msg}");
+    assert_eq!(std::env::var_os("TURBO_LEAN_GUARD_PROBE"), before);
+    // The originally-SET branch: the drop must restore the captured VALUE, not just remove
+    // the variable — the branch above started from absent, so it alone would pass a Drop
+    // that always unsets. The outer value rides its own guard (it captured the state the
+    // first branch restored), so the test's own cleanup is the mechanism under test, not
+    // a hand-rolled copy of it.
+    let _outer = ScopedEnvVar::set("TURBO_LEAN_GUARD_PROBE", "original");
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _env = ScopedEnvVar::unset("TURBO_LEAN_GUARD_PROBE");
+        assert_eq!(
+            std::env::var_os("TURBO_LEAN_GUARD_PROBE"),
+            None,
+            "the guard must unset the variable inside the scope"
+        );
+        panic!("planted panic: the guard must restore the original value");
+    }))
+    .expect_err("the planted panic must unwind");
+    let msg = panic_message(&*payload);
+    assert!(msg.contains("planted panic"), "{msg}");
+    assert_eq!(
+        std::env::var_os("TURBO_LEAN_GUARD_PROBE"),
+        Some("original".into()),
+        "the guard must restore the original value, not leave the variable unset"
+    );
+}
+
+/// The cwd excursion stays inside the per-test fixture root, under `env_test_lock()`.
+#[test]
+fn scoped_cwd_restores_on_panic() {
+    let fixture_root = session_fixture_root();
+    let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let before = std::env::current_dir().expect("read the cwd");
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _cwd = ScopedCwd::new().expect("capture the cwd");
+        std::env::set_current_dir(fixture_root).expect("enter the fixture root");
+        assert_ne!(
+            std::env::current_dir().expect("read the cwd"),
+            before,
+            "the excursion must change the cwd"
+        );
+        panic!("planted panic: the guard must restore the cwd");
+    }))
+    .expect_err("the planted panic must unwind");
+    let msg = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    assert!(msg.contains("planted panic"), "{msg}");
+    assert_eq!(std::env::current_dir().expect("read the cwd"), before);
 }
 
 struct ScopedEnvClear(&'static [&'static str]);

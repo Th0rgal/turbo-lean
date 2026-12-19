@@ -657,12 +657,11 @@ fn compile_overlay_module(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
     node: &ModuleNode,
-    lp: &str,
-    ld: &str,
+    env: &crate::module_builder::ModuleCompileEnv,
     root: &Path,
 ) -> Result<()> {
     let staged = compile_single_module_staged_with_priority(
-        cfg, dag, node, root, lp, ld, false, None, true, 1, false,
+        cfg, dag, node, root, env, None, true, 1, false,
     )?;
     // Publication and rollback both constrain filesystem operations to
     // pkg_root. Never feed this storage-only copy back into the DAG or Lean.
@@ -670,6 +669,51 @@ fn compile_overlay_module(
     publication.pkg_root = root.to_path_buf();
     publish_staged_module_compile_output(&publication, staged)?;
     Ok(())
+}
+
+/// The posture overlay's two search-path strings, each dir through the module-compile
+/// builder's own entry rules: a hand `format!` over `.display()` would silently corrupt
+/// a non-UTF-8 dir into its lossy spelling, split a `:`-carrying one into two bogus
+/// lookups, and emit an empty entry (the cwd to the loader) for an unset toolchain dir.
+/// The LEAN_PATH dispositions split by WHOSE dir it is: `lib` is this overlay's OWN
+/// product, so it takes the bare hard arm (`checked_lean_path_entry`: a failing name
+/// fails even while the dir is absent, never skipped as a not-yet-built dependency),
+/// while `toolchain_lib_lean` takes the named absent-skip wrapper the main builder uses
+/// for the SAME dir, so an absent failing toolchain dir skips in both and fails hard
+/// the moment it exists. The LD side keeps the builders' best-effort
+/// disposition (`checked_declared_ld_entry` / `checked_ld_dir_entry`, the once-per-path
+/// drop warning): a dropped library dir degrades the search path, never the build.
+pub(crate) fn posture_overlay_env(
+    lib: &Path,
+    toolchain_lib_lean: &Path,
+    toolchain_lib: &Path,
+) -> Result<(String, String)> {
+    let mut lp_parts: Vec<String> = Vec::new();
+    let mut ld_parts: Vec<String> = Vec::new();
+    for (dir, entry) in [
+        (lib, crate::module_builder::checked_lean_path_entry(lib)?),
+        (
+            toolchain_lib_lean,
+            crate::module_builder::checked_lean_path_entry_or_absent_skip(toolchain_lib_lean)?,
+        ),
+    ] {
+        let Some(s) = entry else {
+            continue;
+        };
+        if let Some(ld) = checked_declared_ld_entry(s.clone(), dir, "the posture overlay") {
+            ld_parts.push(ld);
+        }
+        lp_parts.push(s);
+    }
+    // The one shared best-effort LD arm (conversion-or-warn, an empty conversion is
+    // nothing to push, then the declared-dir rule) — a hand `match` here would re-roll
+    // exactly its body and drift from it.
+    if let Some(ld) =
+        crate::module_builder::checked_ld_dir_entry(toolchain_lib, "the posture overlay")
+    {
+        ld_parts.push(ld);
+    }
+    Ok((lp_parts.join(":"), ld_parts.join(":")))
 }
 
 pub(crate) fn compile_posture_overlay(
@@ -739,8 +783,11 @@ pub(crate) fn compile_posture_overlay(
             .with_context(|| format!("Unbound native input {}", p.display()))
     };
     let mapped = |ps: Vec<PathBuf>| ps.iter().map(relocate).collect::<Result<Vec<_>>>();
-    let lp = format!("{}:{}", lib.display(), cfg.toolchain_lib_lean.display());
-    let ld = format!("{lp}:{}", cfg.toolchain_lib.display());
+    let (lp, ld) = posture_overlay_env(&lib, &cfg.toolchain_lib_lean, &cfg.toolchain_lib)?;
+    // The posture search paths are this overlay's own products, so the struct builds from
+    // them through `from_paths`, whose one rule resolves the stack on this (request)
+    // thread — posture compiles run trusted.
+    let compile_env = crate::module_builder::ModuleCompileEnv::from_paths(lp, ld, false);
     let mut built = BTreeSet::new();
     let mut objects = BTreeMap::new();
     for name in &source.topological_order {
@@ -816,7 +863,7 @@ pub(crate) fn compile_posture_overlay(
             build_shared_object(cfg, &private, dst, &objs, &private_links)?;
             built.insert(dst.clone());
         }
-        compile_overlay_module(cfg, &private, node, &lp, &ld, root)?;
+        compile_overlay_module(cfg, &private, node, &compile_env, root)?;
         if node.needs_co_export {
             objects.insert(name.clone(), build_module_co_export(cfg, node)?);
         }
@@ -902,8 +949,28 @@ fn compile_overlay_modules(
         seeded_node.ilean_path = overlay_lib_dir.join(format!("{rel_slash}.ilean"));
         overlay_dag.nodes.insert(mod_name.clone(), seeded_node);
     }
-    let (base_lp, ld_lp) = build_lean_search_path(cfg, true);
-    let overlay_lp = format!("{}:{}", overlay_lib_dir.display(), base_lp);
+    // Propagate the lake-entry rule's named error (the sentinel wrapper would drop it).
+    // The caller-free search paths (`true`): an overlay compiles against the project's own
+    // tree. The stack still resolves — overlay compiles run trusted.
+    let (base_lp, ld_lp) = crate::module_builder::try_build_lean_search_path(cfg, true)?;
+    // The overlay dir takes the same hard gate as every other overlay LEAN_PATH product
+    // (`posture_overlay_env`'s doc). The empty-entry arm below is unreachable here
+    // (`overlay_root.join("lib/lean")` never prints empty) and stays fail-closed so this
+    // gate is the shared helper whole. The bare helper, not the absent-skip wrapper: this
+    // dir is the overlay step's own product, so a failing name fails even while it is
+    // absent.
+    let overlay_entry = crate::module_builder::checked_lean_path_entry(&overlay_lib_dir)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "overlay lib dir `{}` resolved to an empty LEAN_PATH entry",
+            overlay_lib_dir.display()
+        )
+    })?;
+    let overlay_lp = if base_lp.is_empty() {
+        overlay_entry
+    } else {
+        format!("{overlay_entry}:{base_lp}")
+    };
+    let compile_env = crate::module_builder::ModuleCompileEnv::from_paths(overlay_lp, ld_lp, false);
     for mod_name in dirty_mods {
         let orig_node = overlay_dag
             .nodes
@@ -918,7 +985,7 @@ fn compile_overlay_modules(
         node.olean_path = overlay_lib_dir.join(format!("{}.olean", rel_slash));
         node.ilean_path = overlay_lib_dir.join(format!("{}.ilean", rel_slash));
         node.c_path = overlay_ir_dir.join(format!("{}.c", rel_slash));
-        compile_overlay_module(cfg, &overlay_dag, &node, &overlay_lp, &ld_lp, overlay_root)?;
+        compile_overlay_module(cfg, &overlay_dag, &node, &compile_env, overlay_root)?;
         overlay_dag.nodes.insert(mod_name.clone(), node);
     }
     Ok(overlay_lib_dir)
@@ -932,7 +999,16 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
     let (root_lib_lean, root_ir_dir) = root_output_dirs(cfg);
     fs::create_dir_all(&root_lib_lean)?;
     fs::create_dir_all(&root_ir_dir)?;
-    let (lean_lp, ld_lp) = build_lean_search_path(cfg, false);
+    // Nothing dirty = nothing to compile: return before resolving the compile env, so an
+    // empty snapshot is a no-op (output dirs ensured, `Ok(())`) and a rejected caller
+    // LEAN_PATH cannot fail a call that compiles nothing.
+    if dirty_mods.is_empty() {
+        return Ok(());
+    }
+    // Propagate the lake-entry rule's named error (the sentinel wrapper would drop it).
+    // The incremental caller in pr_verify prints it before falling back to the full
+    // rebuild; the snapshot-materialize caller fails its whole step with it.
+    let compile_env = crate::module_builder::ModuleCompileEnv::resolve(cfg, false)?;
     for mod_name in dirty_mods {
         let node = dag
             .nodes
@@ -951,8 +1027,9 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
                 let _ = fs::remove_file(&p);
             }
         }
-        let staged =
-            compile_single_module_staged(cfg, dag, node, &lean_lp, &ld_lp, false, None, true, 1)?;
+        let staged = compile_single_module_staged(
+            cfg, dag, node, &compile_env, None, true, 1,
+        )?;
         let _ = publish_staged_module_compile_output(node, staged)?;
     }
     Ok(())
@@ -5256,11 +5333,24 @@ pub(super) fn commit_staged_module_cas_entry(
 ) -> Result<Vec<BlobEntry>> {
     match store.acquire_singleflight(mod_action_key, toolchain, "module_unit", trust_domain)? {
         SingleflightOutcome::Leader(mut lease) => {
+            // The degraded-persist gate at the CALLER, both trust domains: the
+            // untrusted arm passes `stage_blob_batch` no lease (its belt cannot
+            // fire), and staging ahead of a publish whose gate answers None would
+            // leave registered, pinned blobs with no action row. Empty entries are
+            // the convention's "nothing persisted" shape.
+            if crate::lake_build::key_carries_degrade(&lease.action_key) {
+                return Ok(Vec::new());
+            }
             let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
             let ingest = (trust_domain == "trusted")
                 .then(|| store.native_ingest_guard())
                 .transpose()?;
-            let entries = store.stage_blob_batch(&blob_items, trust_domain, pin_level, ingest.as_ref().map(|g| (g, &mut lease)))?;
+            // The stager's None is its own refusal of a marked lease — unreachable
+            // past the caller gate above, kept as belt agreement: a refusal reads as
+            // the same nothing-persisted shape, never as an empty success.
+            let Some(entries) = store.stage_blob_batch(&blob_items, trust_domain, pin_level, ingest.as_ref().map(|g| (g, &mut lease)))? else {
+                return Ok(Vec::new());
+            };
             if let Err(e) = store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
                 store.remove_singleflight_done(&lease.action_key);
                 drop(lease);
@@ -6005,7 +6095,17 @@ fn build_project_modules_native_inner(
             fs::create_dir_all(pkg.build_root().join(&pkg.ir_dir))?;
         }
     }
-    let (lean_path_env, ld_library_path_env) = build_lean_search_path(&cfg, is_untrusted);
+    // A `:`-carrying source dir fails HERE with the dir named; the infallible wrapper
+    // would sentinel the whole LEAN_PATH and surface only a generic per-module spawn
+    // failure — or none at all, when every module is a CAS hit. ONE request-thread
+    // resolve carries all three per-request values down the compile chain
+    // (`ModuleCompileEnv`'s doc holds the pool-thread rule and the untrusted stack pin).
+    let compile_env = crate::module_builder::ModuleCompileEnv::resolve(&cfg, is_untrusted)?;
+    // From here on, trust is read back off the ENV (`compile_env.is_untrusted()`, the one
+    // field the compile chain reads): the SHADOW makes every later use of the name read
+    // that value, so the sandbox gate, the job cap and each worker arm key on what the
+    // workers actually compile under — no second name a later edit could pick instead.
+    let is_untrusted = compile_env.is_untrusted();
     let bwrap_bin = if is_untrusted {
         probe_bwrap_sandbox(&canon_dir)
     } else {
@@ -6122,7 +6222,7 @@ fn build_project_modules_native_inner(
             tier_digests.insert(ext_mod.clone(), td);
         }
     }
-    let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &lean_path_env);
+    let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, compile_env.lean_path());
     let mut checked_ext_replay: HashSet<(String, PathBuf)> = HashSet::new();
     let mut unverified_external_audit_deps: HashSet<String> = HashSet::new();
     // The scheduler accepts a module only through `verify_fast_store_authority`, which re-checks
@@ -6141,12 +6241,12 @@ fn build_project_modules_native_inner(
                     {
                         unverified_external_deps.remove(ext_mod);
                         if !replay_batch
-                            .is_audited_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
+                            .is_audited_in_store(store, &cfg, compile_env.lean_path(), ext_mod, ext_path)
                         {
                             unverified_external_audit_deps.insert(ext_mod.clone());
                         }
                     } else if !replay_batch
-                        .is_replayed_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
+                        .is_replayed_in_store(store, &cfg, compile_env.lean_path(), ext_mod, ext_path)
                     {
                         unverified_external_deps.insert(ext_mod.clone());
                     }
@@ -6206,7 +6306,7 @@ fn build_project_modules_native_inner(
         if ext_mods.is_empty() || !cfg.lean_bin.is_file() {
             return Ok(BTreeMap::new());
         }
-        let snap = crate::zygote::materialize_bound_audit_closure(&cfg, ext_mods, &lean_path_env)?;
+        let snap = crate::zygote::materialize_bound_audit_closure(&cfg, ext_mods, compile_env.lean_path())?;
         let (snap_lp, _) =
             crate::zygote::ensure_bound_audit_closure(&snap, "ext_csimp_dump_before")?;
         let pinned_fd = crate::zygote::snapshot_pinned_dir_raw_fd(&snap);
@@ -6294,7 +6394,7 @@ fn build_project_modules_native_inner(
                     &cfg,
                     &audit_vec,
                     &replay_vec,
-                    &lean_path_env,
+                    compile_env.lean_path(),
                     None,
                 )
                 .map(|_| ())
@@ -6304,7 +6404,7 @@ fn build_project_modules_native_inner(
                     store,
                     &cfg,
                     &replay_vec,
-                    &lean_path_env,
+                    compile_env.lean_path(),
                 )
                 .context("External dependency `.olean` failed independent kernel replay")
             };
@@ -6478,8 +6578,7 @@ fn build_project_modules_native_inner(
     let store_root_buf = store.root.clone();
     let cfg_ref = &cfg;
     let dag_ref = &dag;
-    let lp_ref = lean_path_env.as_str();
-    let ld_ref = ld_library_path_env.as_str();
+    let env_ref = &compile_env;
     let bwrap_ref = bwrap_bin.as_deref();
     let store_root_ref = store_root_buf.as_path();
     let rbe_endpoint_opt = if !is_untrusted {
@@ -6646,7 +6745,9 @@ fn build_project_modules_native_inner(
                 let mut rbe_res: Option<Result<StagedModuleCompileOutput>> = None;
                 let mut used_rbe_fallback = false;
                 if let Some(rbe_ep) = rbe_endpoint_ref {
-                    if !is_untrusted && !preserve_lake && !tainted_effects_ref.contains(&mod_name) {
+                    // The RBE path is offered only to trusted compiles; trust is read off the
+                    // env (`ModuleCompileEnv::is_untrusted`).
+                    if !env_ref.is_untrusted() && !preserve_lake && !tainted_effects_ref.contains(&mod_name) {
                         match crate::rbe::try_compile_module_via_rbe(
                             rbe_ep,
                             store_root_ref,
@@ -6704,9 +6805,7 @@ fn build_project_modules_native_inner(
                             dag_ref,
                             node,
                             &node.pkg_root,
-                            lp_ref,
-                            ld_ref,
-                            is_untrusted,
+                            env_ref,
                             bwrap_ref,
                             preserve_lake,
                             eff_workers,
@@ -6783,8 +6882,11 @@ fn build_project_modules_native_inner(
                                     cfg_ref,
                                     dag_ref,
                                     &batch_names,
-                                    lp_ref,
-                                    is_untrusted,
+                                    env_ref.lean_path(),
+                                    // Trust rides the SAME env as the path beside it, so
+                                    // the worker cannot see one env's path under another
+                                    // trust value.
+                                    env_ref.is_untrusted(),
                                     &mut epoch_closure,
                                 )
                             });
@@ -6810,7 +6912,7 @@ fn build_project_modules_native_inner(
                                 cfg_ref,
                                 &audit_vec,
                                 &replay_vec,
-                                lp_ref,
+                                env_ref.lean_path(),
                                 None,
                             )
                             .map(|_| ())
@@ -6820,7 +6922,7 @@ fn build_project_modules_native_inner(
                                 &mut bg_store,
                                 cfg_ref,
                                 &replay_vec,
-                                lp_ref,
+                                env_ref.lean_path(),
                             )
                             .context("External dependency `.olean` failed independent kernel replay")?;
                         }
@@ -6828,7 +6930,7 @@ fn build_project_modules_native_inner(
                             return Ok(BTreeMap::new());
                         }
                         let snap = crate::zygote::materialize_bound_audit_closure(
-                            cfg_ref, &dump_vec, lp_ref,
+                            cfg_ref, &dump_vec, env_ref.lean_path(),
                         )?;
                         let (snap_lp, _) = crate::zygote::ensure_bound_audit_closure(
                             &snap,
@@ -8793,7 +8895,7 @@ fn build_project_modules_native_inner(
                                 &snap,
                                 &rep_mods,
                                 &aud_mods,
-                                &lean_path_env,
+                                compile_env.lean_path(),
                                 None,
                             ) {
                                 fatal_err = Some(e);

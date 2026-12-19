@@ -3291,9 +3291,12 @@ pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &st
     lib.lib_name = Some(raw.to_string());
     Ok(())
 }
+/// Every caller is a parse/unknown-shape refusal — a construct the static model cannot
+/// represent — so this funnel states `CantModel`; a soundness refusal calls
+/// [`unsupported_lake_field`] itself with `RefusalClass::Soundness`, or bails untagged.
 pub(super) fn reject_pkg_decl(pkg: &mut PackageConfig, is_root: bool, why: String) -> Result<()> {
     pkg.output_ownership_known = false;
-    unsupported_lake_field(&mut pkg.unsupported, is_root, why)
+    unsupported_lake_field(&mut pkg.unsupported, is_root, RefusalClass::CantModel, why)
 }
 /// The lakefile scope a field belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3371,11 +3374,33 @@ pub(super) fn classify_lake_field(scope: LakeScope, key: &str, val: &str) -> Lak
         _ => LakeField::Unknown,
     }
 }
+/// How a fail-closed refusal through [`unsupported_lake_field`] classes for the trusted
+/// stock-lake fallback, as the caller states it. `CantModel` is a shape the static model
+/// cannot represent (an unknown field, a dynamic construct), the class the fallback exists
+/// for, and carries the opt-in [`UnmodeledLakeConfig`] marker. `Soundness` is a config the
+/// model read fine and refuses to vouch for (a TOML `needs` naming a target, whose input
+/// nothing hashes), and stays unmarked. A separate class is needed because the TOML
+/// `needs` sites force `is_root_pkg` to fail closed for every package.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefusalClass {
+    CantModel,
+    Soundness,
+}
+
 /// A field turbo-lean cannot build like Lake: the root package fails closed now; a dependency
 /// records `why` in `slot`, so only building one of its modules fails closed.
-pub(super) fn unsupported_lake_field(slot: &mut Option<String>, is_root_pkg: bool, why: String) -> Result<()> {
+/// The shared funnel for fields and constructs the parser does not read; a caller may force
+/// `is_root_pkg`, and `class` decides the marker on the refusal.
+pub(super) fn unsupported_lake_field(slot: &mut Option<String>, is_root_pkg: bool, class: RefusalClass, why: String) -> Result<()> {
     if is_root_pkg && !c_abi::verify_static_lake_config(true, true, false, false) {
-        anyhow::bail!("{}: fail-closed static Lake config gate", why);
+        // The marker is the error, carrying the refusal message in its Display, so
+        // `downcast_ref` finds the type at the root and `{}` and `{:#}` both read only
+        // the specific text.
+        let msg = format!("{}: fail-closed static Lake config gate", why);
+        return Err(match class {
+            RefusalClass::CantModel => anyhow::Error::new(UnmodeledLakeConfig(msg)),
+            RefusalClass::Soundness => anyhow::anyhow!(msg),
+        });
     }
     slot.get_or_insert(why);
     Ok(())
@@ -3405,7 +3430,10 @@ pub(super) fn dep_declared_target_names(pkg: &PackageConfig) -> Vec<String> {
 /// A `needs := [...]` in a `lakefile.toml` that actually names a target.
 ///
 /// Such a `needs` fails closed for *every* package, so its call sites pass `is_root_pkg = true`
-/// to [`unsupported_lake_field`]. Recording it in `unsupported` would only fail once one of the
+/// to [`unsupported_lake_field`] — with [`RefusalClass::Soundness`], because this is a refusal
+/// of a config the model read fine, never a can't-model (marked, the trusted stock-lake guard
+/// would warn and run real lake on exactly the config whose inputs nothing hashed).
+/// Recording it in `unsupported` would only fail once one of the
 /// package's own modules is built, but this parser reads no `input_file` / `input_dir`
 /// declarations out of TOML (`[[input_dir]]` / `[[input_file]]` fail closed), so the named input
 /// is one that nothing hashes: the digest and staleness callers that merely resolve the config
@@ -3426,14 +3454,22 @@ pub(super) fn check_lake_field(
     val: &str,
     location: impl FnOnce() -> String,
 ) -> Result<()> {
-    let (what, passive) = match classify_lake_field(scope, key, val) {
-        LakeField::Passive => ("", true),
-        LakeField::Unsupported => ("Unsupported value for", false),
-        LakeField::Unknown => { *output_ownership_known = false; ("Unsupported", false) }
+    // The class derives from `classify_lake_field`'s verdict, never from key names:
+    // `Unsupported` is a known field at a value the model refuses (`precompileImports :=
+    // true`, a non-default `backend`), Soundness, so the fallback never re-enacts it;
+    // `Unknown` is a key the model cannot represent, the class the fallback exists for.
+    // (`Passive`'s class is never read: the passive arm returns before any refusal.)
+    let (what, passive, class) = match classify_lake_field(scope, key, val) {
+        LakeField::Passive => ("", true, RefusalClass::Soundness),
+        LakeField::Unsupported => ("Unsupported value for", false, RefusalClass::Soundness),
+        LakeField::Unknown => {
+            *output_ownership_known = false;
+            ("Unsupported", false, RefusalClass::CantModel)
+        }
     };
     if c_abi::verify_static_lake_config(true, !passive, false, false) { return Ok(()); }
     let scope_name = match scope { LakeScope::Package => "package", LakeScope::Lib => "lean_lib", LakeScope::Exe => "lean_exe" };
-    unsupported_lake_field(slot, is_root_pkg, format!("{} {} field `{}` in {}", what, scope_name, key, location()))
+    unsupported_lake_field(slot, is_root_pkg, class, format!("{} {} field `{}` in {}", what, scope_name, key, location()))
 }
 /// Check whether a passive field becomes unsupported for C object compilation vs shared/dynlib linking.
 pub(super) fn classify_native_unsupported_field(scope: LakeScope, key: &str, val: &str, location: &dyn Fn() -> String) -> (Option<String>, Option<String>) {
@@ -4005,6 +4041,7 @@ pub(super) fn parse_lakefile_toml_inner(
                     "needs" if toml_needs_names_a_target(&val_accum) => unsupported_lake_field(
                         &mut pkg.unsupported,
                         true,
+                        RefusalClass::Soundness,
                         format!("Unsupported `needs` in {}", location()),
                     )?,
                     other => {
@@ -4111,9 +4148,15 @@ pub(super) fn parse_lakefile_toml_inner(
                             ) {
                                 let _ = c_abi::verify_static_lake_config(true, false, false, true);
                                 pkg.output_ownership_known = false;
+                                // Soundness, not CantModel: TOML cannot declare custom
+                                // facets, so an unlisted name is a known field at a refused
+                                // value (the `classify_lake_field` rule). The ownership
+                                // clear above stays: a facet choice changes which outputs
+                                // lake builds. The lakefile.lean arm keeps CantModel.
                                 unsupported_lake_field(
                                     &mut lib.unsupported,
                                     is_root_pkg,
+                                    RefusalClass::Soundness,
                                     format!(
                                         "Unsupported defaultFacet `{}` on library `{}` in {}",
                                         f,
@@ -4128,6 +4171,7 @@ pub(super) fn parse_lakefile_toml_inner(
                     "needs" if toml_needs_names_a_target(&val_accum) => unsupported_lake_field(
                         &mut lib.unsupported,
                         true,
+                        RefusalClass::Soundness,
                         format!(
                             "Unsupported `needs` on library `{}` in {}",
                             lib.name,
@@ -4195,6 +4239,7 @@ pub(super) fn parse_lakefile_toml_inner(
                     "needs" if toml_needs_names_a_target(&val_accum) => unsupported_lake_field(
                         &mut exe.unsupported,
                         true,
+                        RefusalClass::Soundness,
                         format!(
                             "Unsupported `needs` on executable `{}` in {}",
                             exe.name,
@@ -5895,7 +5940,26 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         Ok(g) => g,
         Err(e) => {
             let more = dynamic_lake_constructs(&splitter::strip_string_literals(&raw), is_root_pkg, lean_path);
-            anyhow::bail!("Unsupported Lean syntax in {}: {}{}: fail-closed static Lake config gate", lean_path.display(), lexical_guard_errors(&raw, is_root_pkg, e), more.iter().map(|m| format!(";\n  {m}")).collect::<String>());
+            let listing = lexical_guard_errors(&raw, is_root_pkg, e);
+            let msg = format!(
+                "Unsupported Lean syntax in {}: {}{}: fail-closed static Lake config gate",
+                lean_path.display(),
+                listing,
+                more.iter().map(|m| format!(";\n  {m}")).collect::<String>()
+            );
+            // The wrap is split by refusal class. `buildType` is the FORBIDDEN_IDENTS member
+            // refused by class (the TOML arm classes it Soundness), so a guard refusal naming
+            // it stays unmarked and fatal in the trusted stock-lake guard. The listing is the
+            // guard's own composed refusals (it quotes no source span), so this test fires
+            // exactly when the guard refused on it, whatever else the file carries.
+            if listing.contains("`buildType`") {
+                anyhow::bail!("{msg}");
+            }
+            // The opt-in can't-model marker's second site: Lean syntax the static lexer
+            // cannot read is the model's limitation, and real lake loads it. The marker
+            // carries the composed message, so the guard's downcast classes the refusal
+            // while a human reads the same text.
+            return Err(anyhow::Error::new(UnmodeledLakeConfig(msg)));
         }
     };
     if guarded != splitter::strip_lean_comments(&raw) {
@@ -5919,7 +5983,14 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
     }
     let mut pkg_unsupported = None;
     if let Some(first) = hits.first() {
-        unsupported_lake_field(&mut pkg_unsupported, is_root_pkg, if is_root_pkg { hits.join(";\n  ") } else { first.clone() })?;
+        // The one drain of the dynamic-construct hits: the scan only collects, and the
+        // can't-model class is stated once here.
+        unsupported_lake_field(
+            &mut pkg_unsupported,
+            is_root_pkg,
+            RefusalClass::CantModel,
+            if is_root_pkg { hits.join(";\n  ") } else { first.clone() },
+        )?;
     }
     let default_pkg_name = pkg_root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lean-pkg".to_string());
     let mut pkg = PackageConfig { recipes_deferred: None,
@@ -6118,7 +6189,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     let _ = scope.on_scope_cmd(trimmed);
                     let slot = match &current_block { &DeclBlock::LeanLib { idx, .. } => &mut pkg.libs[idx].unsupported, &DeclBlock::LeanExe { idx, .. } => &mut pkg.exes[idx].unsupported, _ => &mut pkg.unsupported };
                     pkg.output_ownership_known = false;
-                    unsupported_lake_field(slot, is_root_pkg, format!("Unsupported statement `{trimmed}` inside declaration block in {} at line {line_no}", lean_path.display()))?;
+                    unsupported_lake_field(slot, is_root_pkg, RefusalClass::CantModel, format!("Unsupported statement `{trimmed}` inside declaration block in {} at line {line_no}", lean_path.display()))?;
                     continue;
                 };
                 let key = k_raw.trim();
@@ -6170,9 +6241,11 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                         } else if !is_root_pkg && decl_tgts.iter().any(|t| *t == n) {
                             let kind = if custom_tgts.contains(&n) { "custom target" } else { "sibling target" };
                             cust_needs.push(n.clone());
-                            unsupported_lake_field(u, is_root_pkg, format!("Unsupported `needs` {kind} `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no}", lean_path.display()))?;
+                            unsupported_lake_field(u, is_root_pkg, RefusalClass::Soundness, format!("Unsupported `needs` {kind} `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no}", lean_path.display()))?;
                         } else {
                             if is_root_pkg { let _ = c_abi::verify_static_lake_config(true, true, false, false); }
+                            // A refusal, not a can't-model: unmarked, so the trusted
+                            // stock-lake guard stays fatal (the marker is opt-in).
                             anyhow::bail!("Unsupported `needs` entry `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no} (not a previously declared `input_file` / `input_dir` of the package): fail-closed static Lake config gate", lean_path.display());
                         }
                     }
@@ -6224,7 +6297,11 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                                     if !matches!(f.as_str(), "leanArts" | "LeanLib.leanArtsFacet" | "olean" | "ilean" | "c" | "static" | "LeanLib.staticFacet" | "shared" | "LeanLib.sharedFacet" | "default" | "modules") {
                                         let _ = c_abi::verify_static_lake_config(true, false, false, true);
                                         pkg.output_ownership_known = false;
-                                        unsupported_lake_field(&mut lib.unsupported, is_root_pkg, format!("Unsupported defaultFacet `{f}` on library `{}` in {}", lib.name, lean_path.display()))?;
+                                        // CantModel on purpose, unlike the TOML arm: a
+                                        // lakefile.lean can DECLARE custom facets, so an
+                                        // unlisted name may reference one the static
+                                        // model cannot represent at all.
+                                        unsupported_lake_field(&mut lib.unsupported, is_root_pkg, RefusalClass::CantModel, format!("Unsupported defaultFacet `{f}` on library `{}` in {}", lib.name, lean_path.display()))?;
                                     }
                                 }
                                 lib.default_facets = facets;
@@ -6259,8 +6336,15 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                             "text" => input.text = parse_toml_bool(&val_accum)?,
                             "filter" if ext.is_some() => (input.extension, input.extensions) = ext.unwrap(),
                             other => {
+                                // CantModel reaches no stock-lake fallback here. On the ROOT the
+                                // refusal is fatal before any trusted stock-lake run: every such
+                                // caller in `pr_verify` parses the root config first and propagates
+                                // its error, so the guard's warn-and-run arm never sees it. On a
+                                // dependency it is recorded on the input, where the workspace
+                                // inputs digest refuses it, and the ownership clear below leaves
+                                // the package's outputs unowned.
                                 pkg.output_ownership_known = false;
-                                unsupported_lake_field(&mut input.unsupported, is_root_pkg, format!("Unsupported `{}` field `{} := {}` in {} at line {} (only `path`, `text` and `filter := .extension \"<ext>\"`)", if input.is_dir { "input_dir" } else { "input_file" }, other, val_accum, lean_path.display(), line_no))?;
+                                unsupported_lake_field(&mut input.unsupported, is_root_pkg, RefusalClass::CantModel, format!("Unsupported `{}` field `{} := {}` in {} at line {} (only `path`, `text` and `filter := .extension \"<ext>\"`)", if input.is_dir { "input_dir" } else { "input_file" }, other, val_accum, lean_path.display(), line_no))?;
                             }
                         }
                     }
@@ -7959,6 +8043,9 @@ where
 
 /// A declared Lake input that cannot be hashed. Workspace-wide input digests fold every
 /// package's inputs, so this never counts as an unimported dependency's refused config.
+/// Minted as the root error with the I/O cause stringified into its message; fatal in the
+/// trusted stock-lake guard like every unclassified error (`UnmodeledLakeConfig`), and
+/// typed so a reader can tell it from a parse refusal by downcast.
 #[derive(Debug)]
 pub(super) struct UnreadableLakeInput(String);
 impl std::fmt::Display for UnreadableLakeInput {
@@ -8045,6 +8132,7 @@ pub(super) fn finalize_package_config(
         if is_root_pkg {
             let _ = c_abi::verify_static_lake_config(true, true, false, false);
         }
+        // A refusal, not a can't-model: unmarked (`UnmodeledLakeConfig`).
         anyhow::bail!(
             "Unsupported `needs` entry `{}` on {} `{}` in {} (not an `input_file` / `input_dir` of the package): fail-closed static Lake config gate",
             need,
@@ -8114,6 +8202,7 @@ pub(super) fn finalize_package_config(
         }
     }
     let check_allowed_args = |args: &[String], scope: &str| -> Result<()> {
+        // A refusal, not a can't-model, like the option gate below: unmarked.
         validate_lean_args(args.iter().map(|a| verification_lake_arg(a))).map_err(|error| {
             anyhow::anyhow!(
                 "{} of {} ({}): {error:#}",
@@ -8134,6 +8223,8 @@ pub(super) fn finalize_package_config(
                     }
                     _ => String::new(),
                 };
+                // A refusal, not a can't-model: the option allowlist is a soundness gate,
+                // so this stays unmarked and fatal (`UnmodeledLakeConfig`).
                 anyhow::bail!(
                     "Unsupported or unsafe Lean option `{}={}` in {} of {} ({}){hint}: fail-closed static Lake config gate",
                     k.to_lean_string(),
@@ -8202,6 +8293,26 @@ pub(crate) fn resolve_package_lean_lib_dir(pkg_root: &Path, config_file: Option<
         .map(|cfg| cfg.build_root().join(cfg.lean_lib_dir))
         .unwrap_or_else(|_| pkg_root.join(".lake/build/lib/lean"))
 }
+/// The static Lake model cannot represent a config it could read: the typed marker the
+/// trusted stock-lake guard downcasts for, so only this class takes its warn-and-run
+/// fallback. The marker is opt-in, minted with its refusal message at exactly the
+/// can't-model sites (`unsupported_lake_field` under `RefusalClass::CantModel`, which
+/// `reject_pkg_decl` and every unknown-field path funnel through, and the lexical guard's
+/// wrap), so every unclassified error stays fatal by default: I/O and permission failures,
+/// soundness refusals, and any bail nobody classified. The cost is that a can't-model bail
+/// outside those sites fails a trusted project loudly until it is tagged.
+/// It displays as exactly its message: the type is the classification (`downcast_ref` at
+/// the root), the string is the cause, and `{:#}` prints no generic line beside it, which
+/// suffix-shaped matchers over the rendered chain (`target_src_dir`) rely on.
+#[derive(Debug)]
+pub(crate) struct UnmodeledLakeConfig(String);
+impl std::fmt::Display for UnmodeledLakeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for UnmodeledLakeConfig {}
+
 pub(super) fn resolve_package_config_file(
     pkg_root: &Path,
     is_root_pkg: bool,
@@ -8213,8 +8324,14 @@ pub(super) fn resolve_package_config_file(
         .and_then(|p| p.extension())
         .and_then(|e| e.to_str())
     {
-        Some("lean") => return parse_lakefile_lean(pkg_root, path.as_ref().unwrap(), is_root_pkg),
-        Some("toml") => return parse_lakefile_toml(pkg_root, path.as_ref().unwrap(), is_root_pkg),
+        // No default wrap here: the `UnmodeledLakeConfig` marker is opt-in at the
+        // can't-model sites, so an unclassified parse error stays fatal.
+        Some("lean") => {
+            return parse_lakefile_lean(pkg_root, path.as_ref().unwrap(), is_root_pkg)
+        }
+        Some("toml") => {
+            return parse_lakefile_toml(pkg_root, path.as_ref().unwrap(), is_root_pkg)
+        }
         _ => {}
     }
     let _ = c_abi::verify_static_lake_config(false, false, false, false);
@@ -8554,12 +8671,14 @@ pub(crate) fn snapshot_import_config(project_dir: &Path) -> Result<ProjectConfig
 
 /// Calls `f(file, names)` for every `.lean`/`.olean` file under `dir` (following symlinks, skipping
 /// `.git` and `.lake/packages`), with `names` the file stem and every directory between. Returns
-/// false if a directory could not be read (a missing `dir` reads as empty).
+/// false if a directory could not be read (a missing `dir` reads as empty, and so does a dangling
+/// symlink whose name is no `.lean`/`.olean` file, such as a stale build-output link).
 pub(super) fn walk_lean_names(dir: &Path, f: &mut dyn FnMut(&Path, &[String])) -> bool {
     walk_lean_names_watched(dir, f, &mut None)
 }
 
-/// `walk_lean_names`, also recording every directory it reads into `dirs`.
+/// `walk_lean_names`, also recording into `dirs` every directory it reads and every dangling
+/// symlink it reads as empty (a watcher must see its target appear).
 pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
     fn go(d: &Path, names: &mut Vec<String>, seen: &mut HashSet<PathBuf>, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
         // Only a confirmed absence reads as "nothing here" (B02-02); any other canonicalization,
@@ -8576,8 +8695,20 @@ pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[Str
             let Ok(p) = p else { ok = false; continue };
             let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if n == ".git" || (n == "packages" && names.last().is_some_and(|l| l == ".lake")) { continue; }
-            // A listed entry that cannot be inspected (dangling symlink, race, permission) is unknown.
-            let Ok(meta) = fs::metadata(&p) else { ok = false; continue };
+            // A listed entry that cannot be inspected (race, permission, a dangling link named like a
+            // module file) is unknown. A dangling symlink with any other name holds nothing now: it
+            // is recorded so the memo watches for its target.
+            let meta = match fs::metadata(&p) {
+                Ok(meta) => meta,
+                Err(e) if not_found(&e)
+                    && !p.extension().is_some_and(|x| x == "lean" || x == "olean")
+                    && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) =>
+                {
+                    if let Some(dirs) = dirs { dirs.push(p); }
+                    continue;
+                }
+                Err(_) => { ok = false; continue }
+            };
             let is_dir = meta.is_dir();
             if is_dir { names.push(n); ok &= go(&p, names, seen, f, dirs); names.pop(); }
             else if p.extension().is_some_and(|e| e == "lean" || e == "olean") {
@@ -8613,18 +8744,21 @@ impl SourceImports {
     /// and every source it parsed to keep its stat signature (dev, inode, size, mtime, ctime: an
     /// added, removed, renamed or rewritten file changes one of them). A result whose inputs are
     /// newer than the stat trust window, or on a filesystem without subsecond timestamps, or that
-    /// could not read everything, is never memoized.
+    /// could not read everything, is never memoized. A dangling symlink the walk read as empty is
+    /// watched as absent: its target appearing is a miss.
     pub(super) fn of_packages<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
-        type Memo = HashMap<Vec<PathBuf>, (Vec<(PathBuf, crate::zygote::OleanFileStatSig)>, SourceImports)>;
+        type Memo = HashMap<Vec<PathBuf>, (Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>, SourceImports)>;
         static MEMO: std::sync::OnceLock<std::sync::Mutex<Memo>> = std::sync::OnceLock::new();
         let sig = |p: &Path| fs::metadata(p).ok().map(|m| crate::zygote::OleanFileStatSig::from_meta(&m));
         let roots: Vec<PathBuf> = roots.into_iter().map(Path::to_path_buf).collect();
         let memo = MEMO.get_or_init(Default::default);
         if let Some((watch, hit)) = memo.lock().ok().and_then(|m| m.get(&roots).cloned()) {
-            if watch.iter().all(|(p, s)| sig(p) == Some(*s)) { return hit; }
+            if watch.iter().all(|(p, s)| sig(p) == *s) { return hit; }
         }
         #[cfg(test)]
         SOURCE_IMPORT_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.set(c.get() + 1));
         let (mut out, mut watched) = (SourceImports { read_all: true, ..Default::default() }, Vec::new());
         let started = crate::zygote::wall_clock_ns();
         for root in &roots {
@@ -8633,8 +8767,14 @@ impl SourceImports {
             out.read_all &= ok;
             watched.extend(dirs.into_iter().chain(files));
         }
-        let watch: Option<Vec<_>> = watched.into_iter().map(|p| sig(&p).map(|s| (p, s))).collect();
-        if let Some(watch) = watch.filter(|w| out.read_all && w.iter().all(|(_, s)| crate::module_builder::olean_stat_sig_trusted_at(s, started))) {
+        // A path without a signature is kept (as absent) only when it is a symlink the walk could
+        // have read as empty; any other input that vanished under the walk is never memoized.
+        let watch: Option<Vec<_>> = watched.into_iter().map(|p| match sig(&p) {
+            Some(s) => Some((p, Some(s))),
+            None => (!p.extension().is_some_and(|x| x == "lean" || x == "olean")
+                && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())).then_some((p, None)),
+        }).collect();
+        if let Some(watch) = watch.filter(|w| out.read_all && w.iter().all(|(_, s)| s.as_ref().is_none_or(|s| crate::module_builder::olean_stat_sig_trusted_at(s, started)))) {
             if let Ok(mut m) = memo.lock() { if m.len() >= 64 { m.clear(); } m.insert(roots, (watch, out.clone())); }
         }
         out
@@ -8716,6 +8856,13 @@ thread_local! {
 
 #[cfg(test)]
 pub(super) static SOURCE_IMPORT_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// The walks `SourceImports::of_packages` ran on this thread: exact while other tests walk in
+    /// parallel, which the process-wide count is not.
+    pub(super) static SOURCE_IMPORT_WALKS_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// One library name claim of `LeanLib.isLocalModule`, by module path components.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12187,18 +12334,14 @@ pub fn build_module_dag_with_trust(
     is_untrusted: bool,
 ) -> Result<ModuleDag> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
-    let dag = build_module_dag_inner(cfg, targets, is_untrusted, false, false)?;
-    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
-    Ok(dag)
+    build_module_dag_inner(cfg, targets, is_untrusted, false, false)
 }
 
 pub(crate) fn build_module_dag_for_trusted_statement(
     cfg: &ProjectConfig,
     targets: &[String],
 ) -> Result<ModuleDag> {
-    let dag = build_module_dag_inner(cfg, targets, false, true, false)?;
-    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
-    Ok(dag)
+    build_module_dag_inner(cfg, targets, false, true, false)
 }
 
 /// The DAG `export --cone` selects trusted actions from: dependency-package modules are expanded
@@ -12223,17 +12366,31 @@ pub(crate) fn build_module_dag_for_cone_export(
         "Cone export needs a trusted configuration with materialized Lake recipes"
     );
     let _untrusted_shm_guard = crate::shm_cache::enter_untrusted_shm_bypass();
-    let dag = build_module_dag_inner(cfg, targets, true, false, true)?;
-    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
-    Ok(dag)
+    build_module_dag_inner(cfg, targets, true, false, true)
 }
 
-/// H-B10's backstop: a DAG may not reach a package whose Lake recipes were deferred (one of its
-/// modules as a node, or as a prebuilt import), whether through an import or a requested target.
+/// H-B10's backstop, run by `finish_module_dag` so every DAG takes it: a DAG may not reach a package
+/// whose Lake recipes were deferred (one of its modules as a node, or as a prebuilt import), whether
+/// through an import or a requested target. Paths compare canonically as well as as spelled, so a
+/// symlinked spelling of the package is still that package.
 fn ensure_no_deferred_recipe_nodes(cfg: &ProjectConfig, dag: &ModuleDag) -> Result<()> {
+    // A prebuilt import resolves through its directory (each one once, memoized), or through the
+    // file itself when that is a symlink.
+    let canon_file = |p: &Path| -> Option<PathBuf> {
+        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) { return fs::canonicalize(p).ok(); }
+        Some(canonicalize_dir_cached(p.parent()?)?.join(p.file_name()?))
+    };
+    let mut canon_externals: HashMap<&Path, Option<PathBuf>> = HashMap::new();
     for pkg in cfg.dep_pkgs.iter().filter(|p| p.recipes_deferred.is_some()) {
-        let reached = dag.nodes.values().find(|n| n.pkg_root == pkg.pkg_root).map(|n| n.module_name.clone()).or_else(|| {
-            dag.nodes.values().flat_map(|n| n.external_olean_deps.iter()).find(|(_, p)| p.starts_with(&pkg.pkg_root)).map(|(m, _)| m.clone())
+        let root = canonicalize_dir_cached(&pkg.pkg_root);
+        let is_pkg_root = |r: &Path| r == pkg.pkg_root || (root.is_some() && canonicalize_dir_cached(r) == root);
+        let reached = dag.nodes.values().find(|n| is_pkg_root(n.pkg_root.as_path())).map(|n| n.module_name.clone()).or_else(|| {
+            dag.nodes.values().flat_map(|n| n.external_olean_deps.iter()).find(|(_, p)| {
+                p.starts_with(&pkg.pkg_root)
+                    || root.as_ref().is_some_and(|r| {
+                        canon_externals.entry(p.as_path()).or_insert_with(|| canon_file(p)).as_ref().is_some_and(|c| c.starts_with(r))
+                    })
+            }).map(|(m, _)| m.clone())
         });
         if let Some(module) = reached {
             anyhow::bail!("{} (module `{module}` needs it): fail-closed static Lake config gate", pkg.recipes_deferred.as_deref().unwrap_or_default());
@@ -12257,7 +12414,14 @@ pub(super) fn build_module_dag_inner(
         admit_materialized_recipes,
         false,
     )?;
+    finish_module_dag(cfg, dag)
+}
+
+/// The checks every DAG ends with, whichever builder made it: waived test and negative-control
+/// modules keep to listed importers, and no node or prebuilt import reaches a deferred package.
+fn finish_module_dag(cfg: &ProjectConfig, dag: ModuleDag) -> Result<ModuleDag> {
     reject_non_test_importers_of_waived_modules(&dag)?;
+    ensure_no_deferred_recipe_nodes(cfg, &dag)?;
     Ok(dag)
 }
 
@@ -12302,11 +12466,11 @@ fn reject_non_test_importers_of_waived_modules(dag: &ModuleDag) -> Result<()> {
 }
 
 /// Keep trusted native planning, including shared-library scheduling, but
-/// require a source node for every non-toolchain import.
+/// require a source node for every non-toolchain import. The posture overlay compiles these
+/// source nodes, so a deferred package is refused here as in every other DAG.
 pub(super) fn build_posture_source_dag(cfg: &ProjectConfig) -> Result<ModuleDag> {
     let dag = build_module_dag_inner_unchecked(cfg, &[], false, false, false, true)?;
-    reject_non_test_importers_of_waived_modules(&dag)?;
-    Ok(dag)
+    finish_module_dag(cfg, dag)
 }
 
 fn build_module_dag_inner_unchecked(
@@ -12912,7 +13076,10 @@ fn build_module_dag_inner_unchecked(
     let external_lean_path_dirs = if is_untrusted {
         Vec::new()
     } else {
-        trusted_lean_path_dirs(cfg)
+        // Propagate the caller-read error (a non-UTF-8 caller LEAN_PATH): an infallible
+        // wrapper here would swallow it into "no trusted dirs", silently dropping every
+        // prebuilt external olean lookup.
+        try_trusted_lean_path_dirs(cfg)?
     };
     let mut nodes: BTreeMap<String, ModuleNode> = BTreeMap::new();
     let mut root_modules: Vec<_> = initial_specs.iter().map(|(s, _)| s.module_name.clone()).collect();
@@ -14647,6 +14814,36 @@ pub(crate) fn workspace_may_declare_lake_inputs(project_dir: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// `imports` and `import_specs` fill in ONE loop (the first occurrence pushes both,
+    /// and the non-prelude Init injection fills both or neither), so emptiness of one is
+    /// emptiness of the other — the import-free gate in `lake_build/cache.rs` reads
+    /// `imports` while the module interface walk reads `import_specs`, and this pin is
+    /// what lets the two gates key on different fields without drifting. One cell per
+    /// module header form.
+    #[test]
+    fn header_imports_and_import_specs_agree_on_emptiness() {
+        for (label, src) in [
+            ("plain import", "import Foo\n"),
+            ("public import", "public import Foo\n"),
+            ("meta import", "meta import Foo\n"),
+            ("module with import", "module\nimport Foo\n"),
+            ("module-less no imports", "def x : Nat := 1\n"),
+            ("module no imports", "module\ndef x : Nat := 1\n"),
+            ("prelude no imports", "prelude\ndef x : Nat := 1\n"),
+            ("prelude module", "module\nprelude\ndef x : Nat := 1\n"),
+            ("import all", "import all Foo\n"),
+        ] {
+            let h = parse_header_info(src);
+            assert_eq!(
+                h.imports.is_empty(),
+                h.import_specs.is_empty(),
+                "{label}: imports={:?} import_specs.len()={}",
+                h.imports,
+                h.import_specs.len()
+            );
+        }
+    }
+
     fn mk_test_pkg(pkg_root: PathBuf) -> PackageConfig {
         PackageConfig { recipes_deferred: None,
             name: "demo".to_string(),
@@ -15906,6 +16103,43 @@ mod tests {
         Ok(())
     }
 
+    /// A dangling symlink under a walked root (a stale build-output link) reads as empty, not as an
+    /// incomplete walk, unless its name is a module file's; and the memo watches it, so a target
+    /// that appears later is seen.
+    #[test]
+    fn source_imports_dangling_symlink_reads_as_empty_and_stays_watched() -> Result<()> {
+        let base = TempDirGuard(std::env::temp_dir().join(format!("tl-srcimp-dangle-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let (root, outside) = (base.0.join("root"), base.0.join("outside"));
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&outside)?;
+        fs::write(root.join("A.lean"), "import Foo\n")?;
+        std::os::unix::fs::symlink(outside.join("gone"), root.join("result"))?;
+        assert!(fs::symlink_metadata(root.join("result"))?.file_type().is_symlink() && !root.join("result").exists(), "control: a dangling link");
+        let rels = |si: &SourceImports| { let mut v: Vec<String> = si.rels.iter().filter(|r| *r != "Init").cloned().collect(); v.sort(); v };
+        // Aged, so the walk below is memoized.
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        let walks = || SOURCE_IMPORT_WALKS_ON_THREAD.with(|c| c.get());
+        let w0 = walks();
+        let si = SourceImports::of_packages([root.as_path()]);
+        assert!(si.read_all, "a dangling non-module link must not make the walk incomplete");
+        assert_eq!(rels(&si), ["Foo"]);
+        SourceImports::of_packages([root.as_path()]);
+        assert_eq!(walks() - w0, 1, "control: the aged walk is memoized, so the next miss is the watch's doing");
+        assert!(!si.may_import_package(&base.0.join("nonexistent-dep"), None), "resolution stays precise");
+        // The link's target appears outside the root (the root's own directory does not change).
+        fs::create_dir_all(outside.join("gone"))?;
+        fs::write(outside.join("gone/T.lean"), "import Bar\n")?;
+        assert_eq!(rels(&SourceImports::of_packages([root.as_path()])), ["Bar", "Foo"], "the memo must see the target appear");
+        assert_eq!(walks() - w0, 2, "the appeared target is a memo miss");
+        // A dangling link named like a module file stays unknown.
+        let modular = base.0.join("modular");
+        fs::create_dir_all(&modular)?;
+        fs::write(modular.join("A.lean"), "import Foo\n")?;
+        std::os::unix::fs::symlink(outside.join("missing.lean"), modular.join("B.lean"))?;
+        assert!(!SourceImports::of_packages([modular.as_path()]).read_all, "a dangling module file is unknown");
+        Ok(())
+    }
+
     /// B02-01: the literal namespace reader returns `None` (fail closed) for any declaration body it
     /// cannot positively read field by field, including a field split before `:=` that Lake 4.36
     /// accepts (`roots\n  := #[`Hidden]` builds `Hidden`).
@@ -15947,6 +16181,86 @@ mod tests {
             assert!(si.may_import_package(&dir.join("nonexistent-dep"), None), "incomplete imports fail closed");
         }
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// teorth/analysis' H-B10 shape: a refused, unimported `verso` and the deferred `leansqlite`
+    /// only verso uses.
+    fn deferred_recipe_fixture(tag: &str) -> Result<(TempDirGuard, ProjectConfig)> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let verso = dir.0.join(".lake/packages/verso");
+        fs::create_dir_all(verso.join("src/Verso"))?;
+        fs::write(verso.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage verso\ndef «x» := 1\nlean_lib Verso where\n  srcDir := \"src\"\n")?;
+        fs::write(verso.join("src/Verso.lean"), "import Sqlite\n")?;
+        let sql = dir.0.join(".lake/packages/leansqlite");
+        fs::create_dir_all(&sql)?;
+        fs::write(sql.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage leansqlite\nlean_lib Sqlite\nextern_lib libsqlite pkg := do\n  pure (Job.pure (pkg.buildDir / \"libsqlite.a\"))\n")?;
+        fs::write(sql.join("Sqlite.lean"), "def s := 1\n")?;
+        fs::write(dir.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.0.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        let entry = |n: &str| format!(r#"{{"type": "path", "scope": "", "name": "{n}", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/{n}", "configFile": "lakefile.lean"}}"#);
+        fs::write(dir.0.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{}, {}]}}"#, entry("verso"), entry("leansqlite")))?;
+        fs::write(dir.0.join("App.lean"), "import Lean\ndef a := 1\n")?;
+        let cfg = resolve_project_config(&dir.0).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        anyhow::ensure!(cfg.dep_pkgs.iter().any(|p| p.name == "leansqlite" && p.recipes_deferred.is_some()), "control: leansqlite's recipes are deferred");
+        Ok((dir, cfg))
+    }
+
+    /// A root importing dependency `dep`, whose recipes are then marked deferred by hand (resolution
+    /// never defers a package the root imports, so only a hand-built config reaches this shape).
+    fn imported_deferred_fixture(tag: &str) -> Result<(TempDirGuard, ProjectConfig)> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("tl-{tag}-{}-{}", std::process::id(), crate::pack::next_tmp_id())));
+        let dep = dir.0.join(".lake/packages/dep");
+        fs::create_dir_all(&dep)?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(dep.join("Dep.lean"), "def d := 1\n")?;
+        fs::write(dir.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.0.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(dir.0.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "dep", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/dep", "configFile": "lakefile.toml"}]}"#)?;
+        fs::write(dir.0.join("App.lean"), "import Dep\n")?;
+        let mut cfg = resolve_project_config(&dir.0).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        cfg.dep_pkgs.iter_mut().find(|p| p.name == "dep").context("dep")?.recipes_deferred =
+            Some("Lake recipes of dependency `dep` were not materialized".to_string());
+        Ok((dir, cfg))
+    }
+
+    /// H-B10's backstop is one finish step every DAG builder takes: the inner builder behind the
+    /// public wrappers, called with no check of its own, and the posture source DAG.
+    #[test]
+    fn deferred_recipe_backstop_covers_every_dag_builder_hb10() -> Result<()> {
+        // Only the backstop's own refusal carries this text; the deferral reason and the trailing
+        // gate name are shared with other refusals.
+        let refused = |what: &str, r: Result<ModuleDag>| -> Result<String> {
+            let err = format!("{:#}", r.err().with_context(|| format!("{what} must refuse"))?);
+            anyhow::ensure!(err.contains(" needs it): fail-closed static Lake config gate"), "{what}: {err}");
+            Ok(err)
+        };
+        let (_analysis, cfg) = deferred_recipe_fixture("hb10-inner")?;
+        assert!(build_module_dag_inner(&cfg, &[], false, false, false)?.nodes.contains_key("App"), "control: the root's DAG builds");
+        refused("the inner builder, a deferred target", build_module_dag_inner(&cfg, &["@leansqlite/Sqlite".to_string()], false, false, false))?;
+        let (_imported, cfg) = imported_deferred_fixture("hb10-posture")?;
+        let err = refused("the posture source DAG", build_posture_source_dag(&cfg))?;
+        assert!(err.contains("(module `Dep` needs it)"), "{err}");
+        Ok(())
+    }
+
+    /// H-B10's backstop compares package roots canonically: a prebuilt import spelled through a
+    /// symlink to a deferred package still reaches that package.
+    #[test]
+    fn deferred_recipe_backstop_compares_canonical_paths_hb10() -> Result<()> {
+        let (dir, cfg) = deferred_recipe_fixture("hb10-canon")?;
+        let sql = cfg.dep_pkgs.iter().find(|p| p.name == "leansqlite").context("leansqlite")?;
+        let mut dag = build_module_dag_inner(&cfg, &[], false, false, false)?;
+        let lib = sql.pkg_root.join(".lake/build/lib/lean");
+        fs::create_dir_all(&lib)?;
+        fs::write(lib.join("Sqlite.olean"), b"")?;
+        let alias = dir.0.join("sql-alias");
+        std::os::unix::fs::symlink(&sql.pkg_root, &alias)?;
+        let spelled = alias.join(".lake/build/lib/lean/Sqlite.olean");
+        assert!(spelled.is_file() && !spelled.starts_with(&sql.pkg_root), "control: another spelling of the same file");
+        dag.nodes.get_mut("App").context("App")?.external_olean_deps.push(("Sqlite".to_string(), spelled));
+        let err = format!("{:#}", ensure_no_deferred_recipe_nodes(&cfg, &dag).expect_err("a symlinked spelling must still reach the package"));
+        assert!(err.contains("(module `Sqlite` needs it): fail-closed static Lake config gate"), "{err}");
         Ok(())
     }
 }

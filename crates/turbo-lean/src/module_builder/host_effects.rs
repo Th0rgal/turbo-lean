@@ -447,7 +447,8 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
 /// manifest-pinned revision (`git cat-file blob <rev>:<path>`: exact path, byte-for-byte); the module
 /// source must not itself contain those bytes; the `.olean` (a regular file) must hold them as a
 /// persistent Lean string object ([`olean_embeds_lean_string`]); and the file must be no newer than
-/// the `.olean`. `false` (fail closed) otherwise, including when Mechanism A/B is disabled.
+/// the `.olean`. An empty file is no evidence (every text contains it). `false` (fail closed)
+/// otherwise, including in untrusted mode (as for Mechanism B) and when Mechanism A/B is disabled.
 pub(crate) fn pinned_includes_embedded_in_lake_olean(
     cfg: &ProjectConfig,
     canon_pkg_root: &Path,
@@ -455,7 +456,7 @@ pub(crate) fn pinned_includes_embedded_in_lake_olean(
     src_path: &Path,
     src_raw: &str,
 ) -> bool {
-    if host_effect_audits_disabled() { return false; }
+    if cfg.is_untrusted || host_effect_audits_disabled() { return false; }
     let Some(rels) = crate::splitter::extract_include_str_paths_strict(src_raw) else { return false };
     let [rel] = rels.as_slice() else { return false };
     if !pkg_root_is_clean_git_pinned_dep(cfg, canon_pkg_root) { return false; }
@@ -493,10 +494,11 @@ pub(crate) fn pinned_includes_embedded_in_lake_olean(
     if fs::canonicalize(&target).ok().as_ref() != Some(&target) || mtime > olean_mtime { return false; }
     let Ok(content) = fs::read(&target) else { return false };
     // The module's own text may not produce those bytes: neither raw nor in any decoded string literal
-    // (`"…\n…"` decodes to bytes its source does not contain verbatim).
-    if src_raw.as_bytes().windows(content.len().max(1)).any(|w| w == content.as_slice()) { return false; }
+    // (`"…\n…"` decodes to bytes its source does not contain verbatim). Empty content is in every
+    // text, so it refuses here.
+    if bytes_contain(src_raw.as_bytes(), &content) { return false; }
     let Some(literals) = decoded_lean_string_literals(&crate::splitter::strip_lean_comments(src_raw)) else { return false };
-    if literals.iter().any(|l| l.as_bytes().windows(content.len().max(1)).any(|w| w == content.as_slice())) { return false; }
+    if literals.iter().any(|l| bytes_contain(l.as_bytes(), &content)) { return false; }
     if !olean_embeds_lean_string(&olean_bytes, &content) { return false; }
     // Byte-for-byte the blob of that exact path at the pinned revision (no pathspec interpretation).
     let Some(rel_str) = rel_to_pkg.to_str().map(|s| s.replace('\\', "/")) else { return false };
@@ -505,54 +507,121 @@ pub(crate) fn pinned_includes_embedded_in_lake_olean(
     git.output().is_ok_and(|o| o.status.success() && o.stdout == content)
 }
 
-/// Every `"…"` string literal of comment-free Lean source, decoded (`\\n`, `\\t`, `\\r`, `\\\\`, `\\"`,
-/// `\\'`, `\\xHH`, `\\uHHHH`, `\\u{…}`; interpolation braces kept verbatim). `None` on any escape or
-/// literal it cannot decode (fail closed). A `'"'` character literal is skipped.
+/// Whether `needle` occurs in `hay`. An empty needle occurs everywhere, so a check that refuses on a
+/// match refuses it: it proves nothing.
+fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Every string literal of comment-free Lean source, decoded: a `"…"` literal's escapes (`\\n`,
+/// `\\t`, `\\r`, `\\\\`, `\\"`, `\\'`, `\\xHH`, `\\uHHHH`, `\\u{…}`; interpolation braces kept
+/// verbatim), and a raw string's content as written. Literal boundaries are the splitter lexer's
+/// ([`crate::splitter::skip_lean_lexeme`]), so a quote inside a char literal (`'"'`, `'\"'`), a
+/// `«…»` name or a raw string never opens or closes a literal here. `None` (fail closed) on an escape
+/// it cannot decode, an unterminated literal, a literal whose decoded end is not the lexer's (an
+/// interpolation holding a nested literal), or a literal kind it does not know.
 pub(crate) fn decoded_lean_string_literals(code: &str) -> Option<Vec<String>> {
+    let bytes = code.as_bytes();
     let mut out = Vec::new();
-    let mut chars = code.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c == '\'' && code[i..].starts_with("'\"'") {
-            chars.next();
-            chars.next();
+    let mut i = 0;
+    while i < code.len() {
+        let Some(span) = crate::splitter::skip_lean_lexeme(code, i) else {
+            i += code[i..].chars().next()?.len_utf8();
             continue;
-        }
-        if c != '"' { continue; }
-        let mut lit = String::new();
-        loop {
-            let (_, c) = chars.next()?;
-            match c {
-                '"' => break,
-                '\\' => {
-                    let (_, e) = chars.next()?;
-                    match e {
-                        'n' => lit.push('\n'), 't' => lit.push('\t'), 'r' => lit.push('\r'),
-                        '\\' | '"' | '\'' | '{' | '}' => lit.push(e),
-                        'x' => {
-                            let h: String = (0..2).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?;
-                            lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
-                        }
-                        'u' => {
-                            let h: String = if chars.peek().is_some_and(|(_, c)| *c == '{') {
-                                chars.next();
-                                let mut h = String::new();
-                                loop { let (_, c) = chars.next()?; if c == '}' { break; } h.push(c); }
-                                h
-                            } else {
-                                (0..4).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?
-                            };
-                            lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
-                        }
-                        '\n' => { while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) { chars.next(); } }
-                        _ => return None,
-                    }
-                }
-                c => lit.push(c),
+        };
+        let start = std::mem::replace(&mut i, span.end);
+        if !span.is_literal { continue; }
+        match bytes[start] {
+            b'"' => {
+                let (lit, end) = decode_lean_string_body(code, start + 1)?;
+                if end != span.end { return None; }
+                out.push(lit);
             }
+            b'r' => {
+                let hashes = bytes[start + 1..].iter().take_while(|&&b| b == b'#').count();
+                let open = start + hashes + 2;
+                let close = span.end.checked_sub(hashes + 1).filter(|&c| {
+                    c >= open && bytes[c] == b'"' && bytes[c + 1..span.end].iter().all(|&b| b == b'#')
+                })?;
+                out.push(code[open..close].to_string());
+            }
+            b'\'' => {} // a char literal holds no string content
+            _ => return None, // a literal kind this decoder does not know
         }
-        out.push(lit);
     }
     Some(out)
+}
+
+/// The decoded body of the `"…"` literal whose text starts at byte `from` (just past its opening
+/// quote), with the byte offset just past its closing quote. `None` when it is unterminated or holds
+/// an escape this decoder cannot read.
+fn decode_lean_string_body(code: &str, from: usize) -> Option<(String, usize)> {
+    let mut lit = String::new();
+    let mut chars = code[from..].char_indices().peekable();
+    loop {
+        let (at, c) = chars.next()?;
+        match c {
+            '"' => return Some((lit, from + at + 1)),
+            '\\' => {
+                let (_, e) = chars.next()?;
+                match e {
+                    'n' => lit.push('\n'), 't' => lit.push('\t'), 'r' => lit.push('\r'),
+                    '\\' | '"' | '\'' | '{' | '}' => lit.push(e),
+                    'x' => {
+                        let h: String = (0..2).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?;
+                        lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
+                    }
+                    'u' => {
+                        let h: String = if chars.peek().is_some_and(|(_, c)| *c == '{') {
+                            chars.next();
+                            let mut h = String::new();
+                            loop { let (_, c) = chars.next()?; if c == '}' { break; } h.push(c); }
+                            h
+                        } else {
+                            (0..4).map(|_| chars.next().map(|(_, c)| c)).collect::<Option<_>>()?
+                        };
+                        lit.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
+                    }
+                    '\n' => { while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) { chars.next(); } }
+                    _ => return None,
+                }
+            }
+            c => lit.push(c),
+        }
+    }
+}
+
+/// The literal decoder takes its boundaries from the splitter lexer: a quote inside a char literal,
+/// a `«…»` name or a raw string neither hides a real literal nor invents one, and every shape it
+/// cannot align with the lexer fails closed.
+#[cfg(test)]
+#[test]
+fn decoded_lean_string_literals_follow_the_splitter_lexer() {
+    let one = |s: &str| Some(vec![s.to_string()]);
+    // An escaped-quote char literal opens nothing: the literal after it is decoded, and the plain
+    // `'"'` char literal later closes nothing.
+    assert_eq!(
+        decoded_lean_string_literals("def q : Char := '\\\"'\ndef s : String := \"a\\nb\"\ndef r : Char := '\"'\n"),
+        one("a\nb")
+    );
+    assert_eq!(decoded_lean_string_literals("def «a\"b» := \"c\\nd\"\n"), one("c\nd"));
+    assert_eq!(
+        decoded_lean_string_literals("def r := r#\"x\"y\"#\ndef s := \"e\\nf\"\n"),
+        Some(vec!["x\"y".to_string(), "e\nf".to_string()])
+    );
+    // A plain quote char literal, a prime after a name and an interpolation with no nested literal
+    // (braces kept) decode as written.
+    assert_eq!(decoded_lean_string_literals("def q : Char := '\"'\ndef s := \"a\\tb\"\n"), one("a\tb"));
+    assert_eq!(decoded_lean_string_literals("def x' := \"p\\nq\"\n"), one("p\nq"));
+    assert_eq!(decoded_lean_string_literals("def s := s!\"n={n}\\n\"\n"), one("n={n}\n"));
+    for code in [
+        "def s := s!\"a{f \"b\\nc\"}d\"\n",
+        "def s := \"open\n",
+        "def s := \"\\q\"\n",
+        "def r := r#\"open\"\n",
+    ] {
+        assert_eq!(decoded_lean_string_literals(code), None, "{code}");
+    }
 }
 
 /// Whether `olean` holds `content` as a persistent Lean string object: header rc 0, `m_cs_sz` 1,
@@ -586,15 +655,66 @@ thread_local! {
 
 fn host_effect_audits_disabled() -> bool { HOST_EFFECT_AUDITS_DISABLED.with(|c| c.get()) }
 
+/// Turns Mechanisms A and B off on this thread until dropped, then restores the state it found, so a
+/// panic inside the probe cannot leave a pooled thread with them off (the shape of
+/// `ScopedTestBwrapOverride`).
+struct HostEffectAuditsOff(bool);
+
+impl HostEffectAuditsOff {
+    fn new() -> Self { Self(HOST_EFFECT_AUDITS_DISABLED.with(|c| c.replace(true))) }
+}
+
+impl Drop for HostEffectAuditsOff {
+    fn drop(&mut self) { HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(self.0)); }
+}
+
 /// Whether reusing this clean pinned module's Lake `.olean` relies on Mechanism A or B (it is eligible,
 /// but would not be without them). Such an `.olean` is reused locally only, never flattened into a
 /// trusted publication (review B04-p2a item 6).
 pub(crate) fn reuse_relies_on_host_effect_audits(cfg: &ProjectConfig, pkg_root: &Path, module_name: &str, src_path: &Path, src_raw: &str) -> bool {
     if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) { return false; }
-    HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(true));
-    let without = source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw);
-    HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(false));
-    without
+    let _off = HostEffectAuditsOff::new();
+    source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw)
+}
+
+/// The audits-off probe restores the thread's previous state instead of resetting it.
+#[cfg(test)]
+#[test]
+fn host_effect_audits_probe_restores_the_thread_state() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("tl-audits-off-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+    fs::create_dir_all(&dir)?;
+    let res = (|| -> Result<()> {
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"M\"\n")?;
+        fs::write(dir.join("M.lean"), "def m := 1\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let src = dir.join("M.lean");
+        let raw = fs::read_to_string(&src)?;
+        assert!(!source_ineligible_for_stamp_reuse(&cfg, &dir, "M", &src, &raw), "control: an eligible module runs the probe");
+        HOST_EFFECT_AUDITS_DISABLED.with(|c| c.set(true));
+        let _ = reuse_relies_on_host_effect_audits(&cfg, &dir, "M", &src, &raw);
+        let kept = HOST_EFFECT_AUDITS_DISABLED.with(|c| c.replace(false));
+        assert!(kept, "the probe must restore a caller's audits-off state, not reset it");
+        assert!(!reuse_relies_on_host_effect_audits(&cfg, &dir, "M", &src, &raw));
+        assert!(!host_effect_audits_disabled(), "the probe leaves the audits on when it found them on");
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+/// A probe that unwinds while the audits are off still turns them back on for the thread.
+#[cfg(test)]
+#[test]
+fn host_effect_audits_off_restores_on_unwind() {
+    assert!(!host_effect_audits_disabled());
+    let unwound = std::panic::catch_unwind(|| {
+        let _off = HostEffectAuditsOff::new();
+        assert!(host_effect_audits_disabled());
+        panic!("a probe that unwinds");
+    });
+    assert!(unwound.is_err());
+    assert!(!host_effect_audits_disabled(), "an unwinding probe must leave the audits on");
 }
 
 pub(crate) fn source_ineligible_for_stamp_reuse(
@@ -930,25 +1050,79 @@ pub(crate) fn try_build_lean_search_path(
             vec.push(s);
         }
     };
+    // The three pushes below mirror the Lake-env spawn's dispositions through the SAME
+    // shared helpers, so the wrapper copies cannot drift: LEAN_PATH is this builder's own
+    // product and takes the hard arm, while LD entries are best-effort — dropped with the
+    // once-per-path warning rather than fragmenting the loader's search path or failing
+    // the build over a variable whose own rule drops. The caller-anchored entries below
+    // keep `push_unique`: they are the caller's values, not this builder's products, and
+    // the anchor already shaped them.
+    //
+    // The hard arm (`checked_lean_path_entry`): an EXISTING `:`-carrying dep lib dir
+    // fails the build instead of splitting into two bogus lookups, and empties skip inside
+    // the helper (an unset toolchain dir is nothing to push). An ABSENT failing DEP dir
+    // takes the declared-dir skip (`checked_lean_path_entry_or_absent_skip`), so an
+    // unbuilt `:`-named dep does not refuse a compile `lake env` accepts; the ROOT
+    // package's own lib dir does not (below).
+    let push_lp = |vec: &mut Vec<String>, dir: &Path| -> Result<Option<String>> {
+        let Some(s) = checked_lean_path_entry_or_absent_skip(dir)? else {
+            return Ok(None);
+        };
+        if !vec.contains(&s) {
+            vec.push(s.clone());
+        }
+        Ok(Some(s))
+    };
+    // The declared-LD gate (`checked_declared_ld_entry`). No empty case: every call site
+    // feeds this from `push_lp`'s `Some`, non-empty by construction, and `toolchain_lib`
+    // rides `push_ld_dir`'s arm instead.
+    let push_ld = |vec: &mut Vec<String>, s: String, dir: &Path| {
+        if let Some(s) = checked_declared_ld_entry(s, dir, "a module-compile") {
+            if !vec.contains(&s) {
+                vec.push(s);
+            }
+        }
+    };
+    // The LD-ONLY arm (`checked_ld_dir_entry`): a dir that cannot become a UTF-8 entry,
+    // or an entry the rule rejects, is dropped, never a hard failure; dirs that also feed
+    // LEAN_PATH keep the hard conversion there, where the rule IS hard.
+    let push_ld_dir = |vec: &mut Vec<String>, dir: &Path| {
+        if let Some(s) = crate::module_builder::checked_ld_dir_entry(dir, "a module-compile") {
+            if !vec.contains(&s) {
+                vec.push(s);
+            }
+        }
+    };
     let root_build = cfg.root_pkg.build_root();
     let root_lib_lean = root_build.join(&cfg.root_pkg.lean_lib_dir);
     let root_native_lib = root_build.join(&cfg.root_pkg.native_lib_dir);
     let root_lib = root_build.join("lib");
-    let root_lp = path_to_utf8_lean_path_entry(&root_lib_lean)?;
-    push_unique(&mut lp_parts, root_lp.clone());
-    push_unique(&mut ld_parts, root_native_lib.to_string_lossy().to_string());
-    push_unique(&mut ld_parts, root_lib.to_string_lossy().to_string());
-    push_unique(&mut ld_parts, root_lp);
+    // Own product, so the bare hard arm: the ROOT lib dir is absent only because the build
+    // has not made it yet (or `preserve_project` kept it away), so a failing NAME fails
+    // now instead of surfacing later as an unknown-module compile failure. The `dep_pkgs`
+    // and toolchain pushes below keep the absent skip.
+    let root_lp = crate::module_builder::checked_lean_path_entry(&root_lib_lean)?;
+    if let Some(ref s) = root_lp {
+        if !lp_parts.contains(s) {
+            lp_parts.push(s.clone());
+        }
+    }
+    push_ld_dir(&mut ld_parts, &root_native_lib);
+    push_ld_dir(&mut ld_parts, &root_lib);
+    if let Some(s) = root_lp {
+        push_ld(&mut ld_parts, s, &root_lib_lean);
+    }
     for dp in &cfg.dep_pkgs {
         let dep_build = dp.build_root();
         let dep_lib_lean = dep_build.join(&dp.lean_lib_dir);
         let dep_native_lib = dep_build.join(&dp.native_lib_dir);
         let dep_lib = dep_build.join("lib");
-        let dep_lp = path_to_utf8_lean_path_entry(&dep_lib_lean)?;
-        push_unique(&mut lp_parts, dep_lp.clone());
-        push_unique(&mut ld_parts, dep_native_lib.to_string_lossy().to_string());
-        push_unique(&mut ld_parts, dep_lib.to_string_lossy().to_string());
-        push_unique(&mut ld_parts, dep_lp);
+        let dep_lp = push_lp(&mut lp_parts, &dep_lib_lean)?;
+        push_ld_dir(&mut ld_parts, &dep_native_lib);
+        push_ld_dir(&mut ld_parts, &dep_lib);
+        if let Some(s) = dep_lp {
+            push_ld(&mut ld_parts, s, &dep_lib_lean);
+        }
     }
     if !is_untrusted {
         if let Some(caller_lp) = caller_lean_path_utf8()? {
@@ -958,25 +1132,41 @@ pub(crate) fn try_build_lean_search_path(
             }
         }
     }
-    let tc_lp = path_to_utf8_lean_path_entry(&cfg.toolchain_lib_lean)?;
-    if !lp_parts.contains(&tc_lp) {
-        lp_parts.push(tc_lp.clone());
+    let tc_lp = push_lp(&mut lp_parts, &cfg.toolchain_lib_lean)?;
+    if let Some(s) = tc_lp {
+        push_ld(&mut ld_parts, s, &cfg.toolchain_lib_lean);
     }
-    ld_parts.push(tc_lp);
-    ld_parts.push(cfg.toolchain_lib.to_string_lossy().to_string());
+    push_ld_dir(&mut ld_parts, &cfg.toolchain_lib);
     if !is_untrusted {
-        if let Ok(orig_ld) = std::env::var("LD_LIBRARY_PATH") {
-            if !orig_ld.trim().is_empty() {
-                ld_parts.push(orig_ld);
-            }
+        // One decision for both builders: under a scoped caller env this reads the SERVED
+        // client's carried value (the request travels with it), in the daemon outside any
+        // request scope it reads None, so a daemon-served module compile honors the library
+        // path of the caller being served and never the one of whichever client started the
+        // daemon (the serve-time append reads the same decision).
+        if let Some(orig_ld) = crate::module_builder::inherited_ld_library_path() {
+            ld_parts.extend(split_inherited_utf8_env_entries(&orig_ld, "LD_LIBRARY_PATH"));
         }
     }
     Ok((lp_parts.join(":"), ld_parts.join(":")))
 }
 
 pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) -> (String, String) {
-    try_build_lean_search_path(cfg, is_untrusted)
-        .unwrap_or_else(|_| (INVALID_LEAN_PATH_SENTINEL.to_string(), String::new()))
+    try_build_lean_search_path(cfg, is_untrusted).unwrap_or_else(|e| {
+        // The sentinel swallows the error object, so the dir name prints HERE, once per
+        // DISTINCT error (the sibling warnings' shape): the probe- and verify-shaped
+        // callers that stay on this wrapper otherwise surface only a generic failure
+        // later, with no word about the source dir — and a daemon's probe paths call this
+        // per request, so an unconditional print would repeat the same line forever.
+        let msg = format!("{e:#}");
+        // BOUNDED (`WarnOnce`): a daemon fed ever-new failing dirs must not grow the set
+        // without limit. The key is the full rendered message because the failing dir
+        // rides in it: two dirs, or two causes on one dir, each get their one line.
+        static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
+        if WARNED.first_time(msg.clone(), "module-search-path-failure") {
+            eprintln!("[turbo-lean] warning: the module search path did not build: {msg}");
+        }
+        (INVALID_LEAN_PATH_SENTINEL.to_string(), String::new())
+    })
 }
 pub(crate) fn scrub_untrusted_env(cmd: &mut Command) {
     for (k, _) in std::env::vars() {
@@ -1305,14 +1495,22 @@ impl Drop for ScopedTestBwrapOverride {
 
 pub(crate) fn is_test_bwrap_override_active() -> bool {
     #[cfg(test)]
-    if TEST_BWRAP_BIN_OVERRIDE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some()
     {
-        return true;
+        if TEST_BWRAP_BIN_OVERRIDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return true;
+        }
+        std::env::var_os("TURBO_LEAN_TEST_BWRAP_BIN").is_some()
     }
-    std::env::var_os("TURBO_LEAN_TEST_BWRAP_BIN").is_some()
+    // The env override is a TEST hook, read in test builds only (the gate
+    // `probe_bwrap_sandbox` puts on it): in a release build an inherited
+    // TURBO_LEAN_TEST_BWRAP_BIN would turn the landlock layer off (`use_landlock` defaults
+    // to this predicate's negation) while bwrap stayed real.
+    #[cfg(not(test))]
+    false
 }
 
 pub(crate) fn probe_bwrap_sandbox(project: &Path) -> Option<PathBuf> {
@@ -1647,6 +1845,35 @@ pub(crate) fn per_worker_lean_num_threads(
     }
 }
 
+/// A dir this builder would put on LEAN_PATH that is ABSENT and whose entry fails the
+/// lake-entry rule: skipped with this once-per-path warning instead of failing the
+/// build — the Lake-env collector's declared-dir disposition, mirrored. The dir serves
+/// no consumer until it exists, and the hard arm really fires once it does.
+fn warn_absent_lean_path_skip_once(dir: &Path, e: &anyhow::Error) {
+    static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
+    if WARNED.first_time(format!("{:?}", dir.as_os_str()), "module-lp-absent-skip") {
+        eprintln!(
+            "[turbo-lean] warning: skipping a module-compile search dir that is absent and cannot be a LEAN_PATH entry: `{}`: {e:#} (it fails the build hard once it exists)",
+            dir.display()
+        );
+    }
+}
+
+/// `checked_lean_path_entry` with the builders' ONE absent disposition, named so no site
+/// hand-rolls its own copy of the match: an ABSENT dir whose entry fails the rule is
+/// skipped (warned once above) instead of failing the build, an EXISTING dir's failure
+/// stays the caller's hard error, and a dir the helper filters reads `None`.
+pub(crate) fn checked_lean_path_entry_or_absent_skip(dir: &Path) -> Result<Option<String>> {
+    match crate::module_builder::checked_lean_path_entry(dir) {
+        Ok(v) => Ok(v),
+        Err(e) if !dir.is_dir() => {
+            warn_absent_lean_path_skip_once(dir, &e);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Fair-share per-worker `LEAN_NUM_THREADS` / `-j` budget.
 ///
 /// Prevents `pool * configured` thread oversubscription on both trusted and untrusted
@@ -1672,6 +1899,94 @@ pub(crate) fn per_worker_lean_num_threads_with_slack(
     configured.map_or(budget, |c| c.min(budget)).max(1)
 }
 
+/// The three per-request env values a module compile carries, resolved ONCE on the REQUEST
+/// thread and passed through the staged-compile chain as one value: the scheduler compiles
+/// on POOL threads, where the scoped caller env (a thread-local) is absent, so a later read
+/// would fall through to the daemon arm and drop a daemon-served caller's carried override.
+/// Named fields, not three positional `&str`s, so no call site can swap two of them.
+/// `is_untrusted` rides IN the struct because the stack pin keys on it at construction:
+/// one field, so no consumer can drive an env under a trust it was not built for.
+/// `LEAN_NUM_THREADS` is NOT a fourth field: the per-worker thread budget is the SERVER's
+/// resource decision, fair-shared over this process's cores and pool, so its read stays
+/// process-wide beside `available_parallelism`.
+pub(crate) struct ModuleCompileEnv {
+    lean_path: String,
+    ld_library_path: String,
+    lean_stack_size_kb: String,
+    is_untrusted: bool,
+}
+
+impl ModuleCompileEnv {
+    /// The request-thread resolve: the two search paths through the fallible builder (the
+    /// lake-entry rule's named error propagates; the sentinel wrapper would drop it), and
+    /// the stack size through `from_paths`'s one rule. Callers whose search paths come
+    /// from elsewhere (the overlay builders) use `from_paths` with their own products.
+    pub(crate) fn resolve(cfg: &ProjectConfig, is_untrusted: bool) -> Result<Self> {
+        let (lean_path, ld_library_path) = try_build_lean_search_path(cfg, is_untrusted)?;
+        Ok(Self::from_paths(lean_path, ld_library_path, is_untrusted))
+    }
+
+    /// The ONE stack-size rule, applied wherever the struct is built: pinned to the
+    /// DEFAULT for an untrusted compile without resolving the carried value (the
+    /// sandboxed spawn forces the default whatever travels down, and resolving would only
+    /// warn about a caller value no spawn reads), the chokepoint-resolved value
+    /// otherwise. The fields are module-private so no site can hand-apply (or skip) the
+    /// rule by building the struct from a raw string.
+    pub(crate) fn from_paths(
+        lean_path: String,
+        ld_library_path: String,
+        is_untrusted: bool,
+    ) -> Self {
+        let lean_stack_size_kb = if is_untrusted {
+            crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB.to_string()
+        } else {
+            crate::module_builder::resolved_lean_stack_size_kb()
+        };
+        Self {
+            lean_path,
+            ld_library_path,
+            lean_stack_size_kb,
+            is_untrusted,
+        }
+    }
+
+    /// Read access for consumers (the fields are module-private so no site can BUILD the
+    /// struct around the stack rule; reading is free).
+    pub(crate) fn lean_path(&self) -> &str {
+        &self.lean_path
+    }
+
+    /// The trust the env was BUILT under: consumers key their sandbox, thread and timeout
+    /// decisions on this, never on a second positional flag that could disagree with the
+    /// stack pin above.
+    pub(crate) fn is_untrusted(&self) -> bool {
+        self.is_untrusted
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lean_stack_size_kb_for_tests(&self) -> &str {
+        &self.lean_stack_size_kb
+    }
+
+    /// Test-only raw constructor: production goes through `resolve`/`from_paths`, so no
+    /// site can hand-apply (or skip) the stack rule — but the field-routing pin needs
+    /// three DISTINCT sentinels, which the rule would never mint.
+    #[cfg(test)]
+    pub(crate) fn from_raw_parts_for_tests(
+        lean_path: String,
+        ld_library_path: String,
+        lean_stack_size_kb: String,
+        is_untrusted: bool,
+    ) -> Self {
+        Self {
+            lean_path,
+            ld_library_path,
+            lean_stack_size_kb,
+            is_untrusted,
+        }
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_module_compile_command(
@@ -1682,9 +1997,7 @@ pub(super) fn build_module_compile_command(
     tmp_ilean: &Path,
     tmp_c: &Path,
     tmp_setup: &Path,
-    lean_path_env: &str,
-    ld_library_path_env: &str,
-    is_untrusted: bool,
+    env: &ModuleCompileEnv,
     bwrap_bin: Option<&Path>,
     compile_pool_size: usize,
 ) -> Result<Command> {
@@ -1696,9 +2009,7 @@ pub(super) fn build_module_compile_command(
         tmp_ilean,
         tmp_c,
         tmp_setup,
-        lean_path_env,
-        ld_library_path_env,
-        is_untrusted,
+        env,
         bwrap_bin,
         compile_pool_size,
         false,
@@ -1714,17 +2025,20 @@ pub(super) fn build_module_compile_command_with_priority(
     tmp_ilean: &Path,
     tmp_c: &Path,
     tmp_setup: &Path,
-    lean_path_env: &str,
-    ld_library_path_env: &str,
-    is_untrusted: bool,
+    env: &ModuleCompileEnv,
     bwrap_bin: Option<&Path>,
     active_workers: usize,
     is_critical_path: bool,
 ) -> Result<Command> {
+    // The trust flag rides IN the env (one field, one truth): no second positional flag
+    // can disagree with the construction the stack pin keyed on.
+    let is_untrusted = env.is_untrusted();
+    // The enforcement belt behind `ModuleCompileEnv::from_paths`'s untrusted pin: whatever
+    // value traveled down, a sandboxed compile runs the default.
     let stack_kb = if is_untrusted {
-        "262144".to_string()
+        crate::module_builder::DEFAULT_LEAN_STACK_SIZE_KB.to_string()
     } else {
-        std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".to_string())
+        env.lean_stack_size_kb.clone()
     };
     let host_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1733,6 +2047,9 @@ pub(super) fn build_module_compile_command_with_priority(
         if is_untrusted {
             None
         } else {
+            // Deliberately process-wide, NOT one of the env's carried per-request values
+            // (`ModuleCompileEnv`'s doc): the thread budget is this server's resource
+            // knob, read beside its own `available_parallelism`.
             std::env::var("LEAN_NUM_THREADS").ok()
         }
         .as_deref(),
@@ -1744,7 +2061,7 @@ pub(super) fn build_module_compile_command_with_priority(
     let lean_threads_str = lean_threads.to_string();
     let mut plugin_boot_env = HashMap::new();
     plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
-    plugin_boot_env.insert("LD_LIBRARY_PATH".to_string(), ld_library_path_env.to_string());
+    plugin_boot_env.insert("LD_LIBRARY_PATH".to_string(), env.ld_library_path.clone());
     // Trust model (Position (a)): in `--mode untrusted`, `--allow-macro-cmd` is forcibly disabled
     // and compilation runs inside `bwrap`; in trusted mode, clean git-pinned manifest packages
     // (`node_is_git_pinned_manifest_package`) are trusted code (their `initialize` / `elab` code
@@ -1799,8 +2116,8 @@ pub(super) fn build_module_compile_command_with_priority(
         validate_untrusted_sandbox_search_paths(
             cfg,
             tc_prefix,
-            lean_path_env,
-            ld_library_path_env,
+            &env.lean_path,
+            &env.ld_library_path,
         )?;
         let mut c = Command::new(bwrap_path);
         c.args([
@@ -1813,7 +2130,7 @@ pub(super) fn build_module_compile_command_with_priority(
             "/usr/bin:/bin",
             "--setenv",
             "LEAN_PATH",
-            lean_path_env,
+            &env.lean_path,
             "--setenv",
             "LEAN_NUM_THREADS",
             &lean_threads_str,
@@ -1825,8 +2142,10 @@ pub(super) fn build_module_compile_command_with_priority(
         let landlock = crate::zygote::use_landlock();
         #[cfg(not(target_os = "linux"))]
         let landlock = false;
-        if !landlock && !ld_library_path_env.is_empty() {
-            c.args(["--setenv", "LD_LIBRARY_PATH", ld_library_path_env]);
+        // Under landlock the launcher (below) owns LD_LIBRARY_PATH, so the bwrap --setenv is
+        // skipped.
+        if !landlock && !env.ld_library_path.is_empty() {
+            c.args(["--setenv", "LD_LIBRARY_PATH", &env.ld_library_path]);
         }
         c.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
         for sys_p in [
@@ -1866,7 +2185,7 @@ pub(super) fn build_module_compile_command_with_priority(
                 tc_prefix, cfg.root_pkg.pkg_root.as_path()];
             ro.extend(cfg.dep_pkgs.iter().map(|dp| dp.pkg_root.as_path()));
             ro.extend(poison_plugin.as_ref().and_then(|p| p.parent()));
-            crate::zygote::append_landlock_launcher(&mut c, &ro, Some(tmp_dir), ld_library_path_env)?;
+            crate::zygote::append_landlock_launcher(&mut c, &ro, Some(tmp_dir), &env.ld_library_path)?;
             c.arg("--");
         }
         c.arg(&cfg.lean_bin);
@@ -1876,8 +2195,8 @@ pub(super) fn build_module_compile_command_with_priority(
         let mut c = Command::new(&cfg.lean_bin);
         c.current_dir(&node.pkg_root)
             .env("PATH", verifier_path(&cfg.lean_bin))
-            .env("LEAN_PATH", lean_path_env)
-            .env("LD_LIBRARY_PATH", ld_library_path_env)
+            .env("LEAN_PATH", &env.lean_path)
+            .env("LD_LIBRARY_PATH", &env.ld_library_path)
             .env("LEAN_STACK_SIZE_KB", &stack_kb)
             .env("LEAN_NUM_THREADS", &lean_threads_str);
         c
@@ -1951,9 +2270,7 @@ pub(super) fn compile_single_module_staged(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
     node: &ModuleNode,
-    lean_path_env: &str,
-    ld_library_path_env: &str,
-    is_untrusted: bool,
+    env: &ModuleCompileEnv,
     bwrap_bin: Option<&Path>,
     preserve_lake: bool,
     compile_pool_size: usize,
@@ -1963,9 +2280,7 @@ pub(super) fn compile_single_module_staged(
         dag,
         node,
         &node.pkg_root,
-        lean_path_env,
-        ld_library_path_env,
-        is_untrusted,
+        env,
         bwrap_bin,
         preserve_lake,
         compile_pool_size,
@@ -1979,14 +2294,15 @@ pub(super) fn compile_single_module_staged_with_priority(
     dag: &ModuleDag,
     node: &ModuleNode,
     stage_root: &Path,
-    lean_path_env: &str,
-    ld_library_path_env: &str,
-    is_untrusted: bool,
+    env: &ModuleCompileEnv,
     bwrap_bin: Option<&Path>,
     preserve_lake: bool,
     active_workers: usize,
     is_critical_path: bool,
 ) -> Result<StagedModuleCompileOutput> {
+    // One truth: the trust the env was built under drives the sandbox, timeout and
+    // thread decisions below.
+    let is_untrusted = env.is_untrusted();
     let t0 = Instant::now();
     record_scheduler_test_event(
         "compile_subprocess_start",
@@ -2027,9 +2343,7 @@ pub(super) fn compile_single_module_staged_with_priority(
         &tmp_ilean,
         &tmp_c,
         &tmp_setup,
-        lean_path_env,
-        ld_library_path_env,
-        is_untrusted,
+        env,
         bwrap_bin,
         active_workers,
         is_critical_path,
@@ -2153,7 +2467,7 @@ fn verify_package_module_source_hygiene(
                 (cfg.toolchain_lib_lean.as_os_str().is_empty()
                     || !dir_claims_module_prefix(&cfg.toolchain_lib_lean, pkg_head))
                     && !other_pkg_shadows_exe_prefix(cfg, &cfg.root_pkg.pkg_root, pkg_head)
-                    && trusted_lean_path_dirs(cfg)
+                    && try_trusted_lean_path_dirs(cfg)?
                         .iter()
                         .all(|d| !dir_claims_module_prefix(d, pkg_head)),
                 "Non-importable executable root `{mod_name}` in `{}` shadows module prefix `{pkg_head}`: fail-closed",
@@ -4474,7 +4788,6 @@ pub(super) fn run_audit_or_replay_batch_worker(
     .map(|r| r.outcomes)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     store_root: &Path,

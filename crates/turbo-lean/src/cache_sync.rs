@@ -644,8 +644,16 @@ pub fn parse_cache_config_toml(toml_str: &str) -> Result<CacheConfig> {
     }
     let parsed: toml::Value =
         toml::from_str(toml_str).context("Failed to parse `turbo-lean.toml`")?;
-    let Some(table) = parsed.get("cache").and_then(|v| v.as_table()) else {
+    let Some(cache_val) = parsed.get("cache") else {
         return Ok(CacheConfig::default());
+    };
+    // Present-but-non-table FAILS CLOSED: `cache = true` or a `[[cache]]` array is a
+    // config the defaults would silently ignore.
+    let Some(table) = cache_val.as_table() else {
+        anyhow::bail!(
+            "`cache` must be a `[cache]` table in `turbo-lean.toml`; a non-table value \
+             would silently fall back to the defaults"
+        );
     };
     let opt_bool = |key: &str| -> Result<bool> {
         match table.get(key) {
@@ -701,8 +709,18 @@ pub fn parse_verify_config_toml(toml_str: &str) -> Result<VerifyConfig> {
     }
     let parsed: toml::Value =
         toml::from_str(toml_str).context("Failed to parse `turbo-lean.toml`")?;
-    let Some(table) = parsed.get("verify").and_then(|v| v.as_table()) else {
+    let Some(verify_val) = parsed.get("verify") else {
         return Ok(VerifyConfig::default());
+    };
+    // Present-but-non-table FAILS CLOSED: pr-verify reads `[verify]` strictly from
+    // --base's config, and falling back to the defaults on `verify = true` or a
+    // `[[verify]]` array would drop the configured protected paths and the mechanical
+    // limits (the implicit protected paths survive).
+    let Some(table) = verify_val.as_table() else {
+        anyhow::bail!(
+            "`verify` must be a `[verify]` table in `turbo-lean.toml`; a non-table \
+             value would silently disable protected-path enforcement"
+        );
     };
     let protected_paths = match table.get("protected_paths") {
         None => Vec::new(),
@@ -6266,6 +6284,17 @@ protected_paths = [
         assert_eq!(custom.max_mechanical_net_loc, 250);
         assert_eq!(custom.max_mechanical_files, 6);
         assert!(parse_verify_config_toml("[verify]\nmax_mechanical_net_loc = -1\n").is_err());
+        // Fail CLOSED on a present-but-non-table `verify` (`verify = 3`, `[[verify]]`):
+        // never read as absent.
+        for bad in ["verify = 3\n", "[[verify]]\nprotected_paths = [\"x\"]\n"] {
+            let msg = format!(
+                "{:#}",
+                parse_verify_config_toml(bad).expect_err("a non-table `verify` must refuse")
+            );
+            assert!(msg.contains("must be a `[verify]` table"), "{bad:?}: {msg}");
+        }
+        // An ABSENT `verify` still defaults: the fail-closed arm is for present-but-wrong.
+        assert!(parse_verify_config_toml("[cache]\nauto_pull = true\n").is_ok());
     }
 
     #[test]
@@ -6447,6 +6476,17 @@ protected_paths = [
         assert_eq!(cfg.branch.as_deref(), Some("master"));
         assert!(parse_cache_config_toml("[cache]\nurl = \"file:///etc\"\n").is_err());
         assert!(parse_cache_config_toml("[cache]\nbranch = 3\n").is_err());
+        // Fail CLOSED on a present-but-non-table `cache` (`cache = true`, `[[cache]]`):
+        // never read as absent.
+        for bad in ["cache = true\n", "[[cache]]\nauto_pull = true\n"] {
+            let msg = format!(
+                "{:#}",
+                parse_cache_config_toml(bad).expect_err("a non-table `cache` must refuse")
+            );
+            assert!(msg.contains("must be a `[cache]` table"), "{bad:?}: {msg}");
+        }
+        // An ABSENT `cache` still defaults: the fail-closed arm is for present-but-wrong.
+        assert!(parse_cache_config_toml("[verify]\n").is_ok());
     }
 
     #[test]

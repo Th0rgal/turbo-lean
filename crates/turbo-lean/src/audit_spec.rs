@@ -6483,7 +6483,9 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
                 panic!("parse_config_str silently ignored a typo key in [audit_spec]")
             }
             Err(payload) => {
-                let msg = panic_message(&payload);
+                // &*payload, not &payload: a `&Box<dyn Any>` UNSIZES into a trait object
+                // wrapping the BOX, whose downcasts all miss, so the message reads "".
+                let msg = panic_message(&*payload);
                 assert!(
                     msg.contains("reject_identity_stub"),
                     "fail-closed error must name the typo key, got: {msg}"
@@ -6518,14 +6520,9 @@ theorem ten_hop_vacuous (x : Nat) (h : h9 x) : x = x + 1 := by
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
-        payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("")
-            .to_string()
-    }
+    // One payload-message reader for the whole crate's tests; the guard-restore tests in
+    // `pack::tests` read their planted panics through the same fn.
+    use crate::pack::tests::panic_message;
 
     #[test]
     fn audit_spec_project_toml_near_miss_table_name_fails_closed() {

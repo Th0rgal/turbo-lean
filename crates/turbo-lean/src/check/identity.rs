@@ -84,12 +84,12 @@ fn compile_and_read_probe_identities(
     is_untrusted: bool,
     lean_args: &[String],
     env: Option<&HashMap<String, String>>,
-    extra_ro_olean_dirs: &[PathBuf],
+    extras: &[CheckedExtraDir],
     min_line: usize,
     max_line: usize,
     probe_started: Instant,
 ) -> Result<Vec<OleanDeclEntry>> {
-    let cache_path = (!is_untrusted && extra_ro_olean_dirs.is_empty())
+    let cache_path = (!is_untrusted && extras.is_empty())
         .then(|| identity_cache_path(probe, project_dir, lean_args, env?, min_line, max_line))
         .flatten();
     if let Some(entries) = cache_path.as_ref().and_then(|path| {
@@ -143,9 +143,9 @@ fn compile_and_read_probe_identities(
             poison_eval,
             poison_eval || crate::splitter::allow_macro_cmd_enabled(),
         )?;
-        let mut ro_binds: Vec<&Path> = Vec::with_capacity(1 + extra_ro_olean_dirs.len());
+        let mut ro_binds: Vec<&Path> = Vec::with_capacity(1 + extras.len());
         ro_binds.push(&src_scratch.path);
-        for d in extra_ro_olean_dirs {
+        for (d, _) in extras {
             ro_binds.push(d.as_path());
         }
         let mut extra_ro_mounts: Vec<&Path> = Vec::new();
@@ -204,7 +204,7 @@ fn compile_and_read_probe_identities(
             min_line,
             max_line,
             env,
-            extra_ro_olean_dirs,
+            extras,
             is_untrusted,
             Some(probe_started),
         )
@@ -443,7 +443,16 @@ fn identity_cache_path(
     Some(root.join(format!("{}.json", blake3::hash(&bytes).to_hex())))
 }
 
-type IdentityProbeContext = (Vec<String>, Option<HashMap<String, String>>);
+/// One extra read-only olean dir that passed the entry rule: the dir as granted (what a
+/// sandbox binds) beside its checked LEAN_PATH entry (what a join spells).
+type CheckedExtraDir = (PathBuf, String);
+
+/// `(lean args, served env, checked extras)`: the third member is the ONE checked form of
+/// `extra_ro_olean_dirs`, in order, with empty dirs left out. Everything downstream reads
+/// it and never the raw list: the sandbox binds, the cache gates (an extra disables the
+/// identity caches) and every LEAN_PATH join (the served prefix and both readers), so an
+/// empty dir is absent from all of them alike.
+type IdentityProbeContext = (Vec<String>, Option<HashMap<String, String>>, Vec<CheckedExtraDir>);
 
 fn resolve_identity_probe_context(
     project_dir: &Path,
@@ -455,17 +464,34 @@ fn resolve_identity_probe_context(
     let lean_args = crate::module_builder::optional_package_config(project_dir)
         .context("Failed to resolve Lean options for declaration identity")?
         .map_or_else(Vec::new, |pkg| crate::module_builder::resolve_file_lean_args_in_package(&pkg, file));
+    // The extras are checked ONCE, here, for BOTH trust modes, and everything downstream
+    // reads this list (see `IdentityProbeContext`). The checked-entry arm every builder
+    // that mints entries shares names a `:`-carrying dir (a join would split it into
+    // entries nobody granted), a non-UTF-8 one (a display join would spell it as U+FFFD
+    // text naming no dir) or a relative one (a join would resolve it against the reader's
+    // cwd) instead of letting any reach a spawn; an empty dir is nothing to bind or join.
+    // The untrusted compile's sandbox probe holds the same dirs to the same arm before any
+    // reader runs (`probe_lean_ro_bwrap_command`), so neither trust mode admits such a dir
+    // anywhere; checking here puts the refusal ahead of the Lake env serve, so a bad grant
+    // fails without a spawn. The callers grant canonical overlay dirs, which pass.
+    let mut extras: Vec<CheckedExtraDir> = Vec::with_capacity(extra_ro_olean_dirs.len());
+    for d in extra_ro_olean_dirs {
+        if let Some(s) = crate::module_builder::checked_lean_path_entry(d)? {
+            extras.push((d.clone(), s));
+        }
+    }
     let env = if is_untrusted {
         None
     } else {
-        let mut ev = crate::lake_build::spawn_lake_env(project_dir)?;
-        crate::lake_build::merge_caller_lean_path(&mut ev);
-        if !extra_ro_olean_dirs.is_empty() {
-            let prefix = extra_ro_olean_dirs
-                .iter()
-                .map(|d| d.to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join(":");
+        // One spawn-and-serve step, fed by the spawn's own validated pairs (no re-walk of
+        // the dirs the construction just checked). This path can propagate, so a bad
+        // caller LEAN_PATH names itself here instead of becoming the NUL sentinel and
+        // dying much later at the Command spawn as Rust's generic "nul byte found in
+        // provided data".
+        let mut ev = crate::lake_build::spawn_and_serve_lake_env(project_dir)
+            .context("Failed to serve the Lake env for declaration identity")?;
+        if !extras.is_empty() {
+            let prefix = extras.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(":");
             let combined = match ev.get("LEAN_PATH").filter(|s| !s.is_empty()) {
                 Some(existing) => format!("{prefix}:{existing}"),
                 None => prefix,
@@ -474,7 +500,74 @@ fn resolve_identity_probe_context(
         }
         Some(ev)
     };
-    Ok((lean_args, env))
+    Ok((lean_args, env, extras))
+}
+
+/// The identity reader's LEAN_PATH: every part split on `:` and joined in order, with its
+/// empty elements dropped. An empty element would make a module lookup through it a
+/// relative path against the reader's cwd (the project dir), so the joined value carries
+/// none whatever a part spells: an empty part, or a served value such as `/x:` or
+/// `/a::/b`. Splitting is exact here: the entries were checked to carry no `:`, and a
+/// served value is itself a `:`-joined list.
+fn identity_reader_lean_path(parts: impl IntoIterator<Item = String>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        out.extend(part.split(':').filter(|e| !e.is_empty()).map(str::to_owned));
+    }
+    out.join(":")
+}
+
+/// The untrusted identity reader's LEAN_PATH: the frozen scratch dir, the checked extras,
+/// then the static project search path. The scratch dir is an entry like any other, so it
+/// takes the shared hard arm (`checked_lean_path_entry`): a `:` in it (one the temp root
+/// carries) is refused with the dir named instead of splitting the joined value.
+fn untrusted_reader_lean_path(
+    scratch: &Path,
+    extras: &[CheckedExtraDir],
+    base_lp: String,
+) -> Result<String> {
+    Ok(identity_reader_lean_path(
+        crate::module_builder::checked_lean_path_entry(scratch)?
+            .into_iter()
+            .chain(extras.iter().map(|(_, s)| s.clone()))
+            .chain(std::iter::once(base_lp)),
+    ))
+}
+
+/// The trusted identity reader's `(LEAN_PATH, LD_LIBRARY_PATH)`, from the toolchain prefix
+/// `lean --print-prefix` printed: the search path is the frozen scratch dir, the checked
+/// extras, the served value and the toolchain's `lib/lean`; the library path is the
+/// toolchain's `lib/lean` and `lib`. Every dir this function joins takes the rule its
+/// variable's builders share. The scratch and `lib/lean` dirs take the hard LEAN_PATH arm
+/// (`checked_lean_path_entry`): a `:`-carrying prefix fails with the dir named instead of
+/// splitting the search path into a relative piece that would resolve against the
+/// reader's cwd. The two library dirs take the best-effort arm (`checked_ld_dir_entry`),
+/// which drops a dir the loader would split (a `;` in it) with its warning. A non-UTF-8
+/// prefix is refused outright: a lossy read would name no dir at all.
+fn trusted_reader_search_paths(
+    scratch: &Path,
+    extras: &[CheckedExtraDir],
+    served_lean_path: Option<&str>,
+    prefix_stdout: &[u8],
+) -> Result<(String, String)> {
+    let prefix = std::str::from_utf8(prefix_stdout)
+        .context("`lean --print-prefix` printed a non-UTF-8 toolchain prefix")?
+        .trim();
+    let prefix = Path::new(prefix);
+    let tc_lib_lean = prefix.join("lib/lean");
+    let lean_path = identity_reader_lean_path(
+        crate::module_builder::checked_lean_path_entry(scratch)?
+            .into_iter()
+            .chain(extras.iter().map(|(_, s)| s.clone()))
+            .chain(served_lean_path.map(str::to_owned))
+            .chain(crate::module_builder::checked_lean_path_entry(&tc_lib_lean)?),
+    );
+    let ld_library_path = [tc_lib_lean.clone(), prefix.join("lib")]
+        .iter()
+        .filter_map(|d| crate::module_builder::checked_ld_dir_entry(d, "the identity reader"))
+        .collect::<Vec<_>>()
+        .join(":");
+    Ok((lean_path, ld_library_path))
 }
 
 /// Build the local zygote on the local miss path while preserving the caller's command start `t0`
@@ -577,11 +670,11 @@ fn decl_identity_coarse_lookup(
     coarse_prefix: &str,
     expected: &str,
     is_untrusted: bool,
-    extra_ro_olean_dirs: &[PathBuf],
+    extras: &[CheckedExtraDir],
     lean_args: &[String],
     env: Option<&HashMap<String, String>>,
 ) -> Option<DeclIdentityCoarseLookup> {
-    if is_untrusted || !extra_ro_olean_dirs.is_empty() {
+    if is_untrusted || !extras.is_empty() {
         return None;
     }
     let env = env?;
@@ -691,7 +784,7 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
     let probe_start_line = before.matches('\n').count() + 1;
     let stub_end_line = probe_start_line + signature.matches('\n').count();
     let stub_probe = format!("{before}{signature}\n:= by sorry\n");
-    let (lean_args, env) =
+    let (lean_args, env, extras) =
         resolve_identity_probe_context(project_dir, file, is_untrusted, extra_ro_olean_dirs)?;
     crate::module_builder::reject_imported_macro_trigger_invocations(
         project_dir,
@@ -710,7 +803,7 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
         &format!("{before}{signature}"),
         expected,
         is_untrusted,
-        extra_ro_olean_dirs,
+        &extras,
         &lean_args,
         env.as_ref(),
     );
@@ -722,7 +815,7 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
             is_untrusted,
             &lean_args,
             env.as_ref(),
-            extra_ro_olean_dirs,
+            &extras,
             probe_start_line,
             stub_end_line,
             probe_started,
@@ -752,7 +845,7 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
                     is_untrusted,
                     &lean_args,
                     env.as_ref(),
-                    extra_ro_olean_dirs,
+                    &extras,
                     probe_start_line,
                     full_end_line,
                     probe_started,
@@ -815,7 +908,7 @@ pub(crate) fn confirm_file_decl_identities_with_extra_dirs(
         )?]);
     }
     let probe_started = request_started.unwrap_or_else(Instant::now);
-    let (lean_args, env) =
+    let (lean_args, env, extras) =
         resolve_identity_probe_context(project_dir, file, is_untrusted, extra_ro_olean_dirs)?;
     crate::module_builder::reject_imported_macro_trigger_invocations(
         project_dir,
@@ -832,7 +925,7 @@ pub(crate) fn confirm_file_decl_identities_with_extra_dirs(
         is_untrusted,
         &lean_args,
         env.as_ref(),
-        extra_ro_olean_dirs,
+        &extras,
         1,
         max_probe_line,
         probe_started,
@@ -906,7 +999,8 @@ pub(crate) fn resolve_scope_identities(
         return Ok(Vec::new());
     }
     let start = started.unwrap_or_else(Instant::now);
-    let (mut args, env) = resolve_identity_probe_context(project_dir, file, is_untrusted, extra_dirs)?;
+    let (mut args, env, extras) =
+        resolve_identity_probe_context(project_dir, file, is_untrusted, extra_dirs)?;
     if allow_sorry {
         anyhow::ensure!(!is_untrusted, "Sketch mode is trusted-only");
         args.push("-DwarningAsError=false".into());
@@ -916,7 +1010,7 @@ pub(crate) fn resolve_scope_identities(
         env.as_ref().and_then(|e| e.get("LEAN_PATH").map(String::as_str)),
     )?;
     let entries = compile_and_read_probe_identities(
-        src, project_dir, is_untrusted, &args, env.as_ref(), extra_dirs,
+        src, project_dir, is_untrusted, &args, env.as_ref(), &extras,
         1, src.lines().count().max(1), start,
     )?;
     let ids = resolve_scope_entries(shards, &entries)?;
@@ -937,7 +1031,7 @@ fn read_olean_theorem_identities(
     min_line: usize,
     max_line: usize,
     env: Option<&HashMap<String, String>>,
-    extra_ro_olean_dirs: &[PathBuf],
+    extras: &[CheckedExtraDir],
     is_untrusted: bool,
     request_started: Option<Instant>,
 ) -> Result<Vec<OleanDeclEntry>> {
@@ -954,18 +1048,10 @@ fn read_olean_theorem_identities(
     let mut reader = if is_untrusted {
         let cfg = crate::pr_verify::resolve_static_or_bare_project_config(project_dir, &toolchain)?;
         let (base_lp, _) = crate::module_builder::build_lean_search_path(&cfg, true);
-        let mut lp_parts = Vec::with_capacity(1 + extra_ro_olean_dirs.len() + 1);
-        lp_parts.push(scratch.display().to_string());
-        for d in extra_ro_olean_dirs {
-            lp_parts.push(d.display().to_string());
-        }
-        if !base_lp.is_empty() {
-            lp_parts.push(base_lp);
-        }
-        let lean_path = lp_parts.join(":");
-        let mut reader_ro_binds = Vec::with_capacity(1 + extra_ro_olean_dirs.len());
+        let lean_path = untrusted_reader_lean_path(scratch, extras, base_lp)?;
+        let mut reader_ro_binds = Vec::with_capacity(1 + extras.len());
         reader_ro_binds.push(scratch.to_path_buf());
-        reader_ro_binds.extend(extra_ro_olean_dirs.iter().cloned());
+        reader_ro_binds.extend(extras.iter().map(|(d, _)| d.clone()));
         match budget_left("the `.olean` declaration-identity reader was ready")? {
             None => {
                 crate::zygote::kernel_reader_command(
@@ -1043,30 +1129,26 @@ fn read_olean_theorem_identities(
             .context("Failed to query the Lean toolchain prefix for the identity reader")?,
         };
         anyhow::ensure!(prefix.status.success(), "`lean --print-prefix` failed");
-        let prefix = PathBuf::from(String::from_utf8_lossy(&prefix.stdout).trim());
-        let lean_path = std::iter::once(scratch.display().to_string())
-            .chain(extra_ro_olean_dirs.iter().map(|d| d.display().to_string()))
-            .chain(sanitized_env.get("LEAN_PATH").cloned())
-            .chain(std::iter::once(
-                prefix.join("lib/lean").display().to_string(),
-            ))
-            .collect::<Vec<_>>()
-            .join(":");
+        let (lean_path, ld_library_path) = trusted_reader_search_paths(
+            scratch,
+            extras,
+            sanitized_env.get("LEAN_PATH").map(String::as_str),
+            &prefix.stdout,
+        )?;
         let mut command = Command::new(zygote);
         command
             .current_dir(project_dir)
             .envs(&sanitized_env)
             .env("PATH", crate::module_builder::verifier_path(&lean_bin))
             .env("LEAN", &lean_bin)
-            .env("LEAN_PATH", lean_path)
-            .env(
-                "LD_LIBRARY_PATH",
-                format!(
-                    "{}:{}",
-                    prefix.join("lib/lean").display(),
-                    prefix.join("lib").display()
-                ),
-            );
+            .env("LEAN_PATH", lean_path);
+        // The reader's library path is the toolchain's own dirs and nothing served: with
+        // none left, the variable is removed rather than inherited from the served env.
+        if ld_library_path.is_empty() {
+            command.env_remove("LD_LIBRARY_PATH");
+        } else {
+            command.env("LD_LIBRARY_PATH", ld_library_path);
+        }
         command
     };
     reader
@@ -1574,6 +1656,233 @@ end Consumer
         Ok(())
     }
 
+    /// The probe context checks the extra olean dirs ONCE, before the trust branch and
+    /// before the Lake env serve: in BOTH trust modes a `:`-carrying or non-UTF-8 dir is
+    /// refused with the dir named, so no reader join ever spells it.
+    #[cfg(unix)]
+    #[test]
+    fn probe_context_checks_extra_dirs_in_both_trust_modes() {
+        use std::os::unix::ffi::OsStrExt;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_identity_extras_{}",
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        let file = dir.join("M.lean");
+        let colon = dir.join("ex:tra");
+        let mut raw = dir.as_os_str().as_bytes().to_vec();
+        raw.extend_from_slice(b"/ex_\xff");
+        let non_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+        let refusal = |is_untrusted: bool, bad: &PathBuf| -> String {
+            match resolve_identity_probe_context(&dir, &file, is_untrusted, std::slice::from_ref(bad)) {
+                Ok(_) => panic!(
+                    "extra dir `{}` was accepted (untrusted: {is_untrusted})",
+                    bad.display()
+                ),
+                Err(e) => format!("{e:#}"),
+            }
+        };
+        let colon_s = colon.display().to_string();
+        let sep = crate::module_builder::LakeEnvEntryError::Separator(':')
+            .describe(&colon_s, "LEAN_PATH");
+        for is_untrusted in [true, false] {
+            let msg = refusal(is_untrusted, &colon);
+            assert!(
+                msg.contains(&format!("`{colon_s}` cannot be a LEAN_PATH entry")) && msg.contains(&sep),
+                "{msg}"
+            );
+            assert!(!msg.contains("Failed to serve the Lake env"), "checked after the serve: {msg}");
+            let msg = refusal(is_untrusted, &non_utf8);
+            assert!(
+                msg.contains(&format!("`{}` cannot be a LEAN_PATH entry", non_utf8.display()))
+                    && msg.contains("non-UTF8 LEAN_PATH is unsupported"),
+                "{msg}"
+            );
+            assert!(!msg.contains("Failed to serve the Lake env"), "checked after the serve: {msg}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An EMPTY extra dir is nothing to join: the checked list leaves it out, and the
+    /// reader join keeps no empty element of any part (an empty element resolves against
+    /// the reader's cwd).
+    #[test]
+    fn empty_extra_dir_never_becomes_an_empty_reader_element() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_identity_empty_extra_{}",
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        let file = dir.join("M.lean");
+        let (_, env, extras) = resolve_identity_probe_context(&dir, &file, true, &[PathBuf::new()])
+            .expect("an empty extra dir is skipped, not refused");
+        assert!(env.is_none() && extras.is_empty(), "{extras:?}");
+        assert_eq!(
+            identity_reader_lean_path([
+                "/s".to_string(),
+                String::new(),
+                "/x".to_string(),
+                String::new(),
+                "/tc".to_string(),
+            ]),
+            "/s:/x:/tc"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Both readers hold the scratch dir and the toolchain dirs they join to the entry rule
+    /// every other entry passes: a `:`-carrying or non-UTF-8 prefix and a `:`-carrying
+    /// scratch dir are refused with the dir named, and a library dir the loader would
+    /// split is dropped from the library path.
+    #[test]
+    fn readers_check_the_scratch_and_toolchain_dirs_they_join() {
+        let sep = |entry: &str| {
+            crate::module_builder::LakeEnvEntryError::Separator(':').describe(entry, "LEAN_PATH")
+        };
+        let scratch = Path::new("/s/scratch");
+        // Control: clean dirs join in order, with the served value in place.
+        let (lp, ld) = trusted_reader_search_paths(scratch, &[], Some("/a:/b"), b"/opt/tc\n")
+            .expect("a clean prefix joins");
+        assert_eq!(lp, "/s/scratch:/a:/b:/opt/tc/lib/lean");
+        assert_eq!(ld, "/opt/tc/lib/lean:/opt/tc/lib");
+        assert_eq!(
+            untrusted_reader_lean_path(scratch, &[], "/p".to_string()).expect("a clean scratch joins"),
+            "/s/scratch:/p"
+        );
+        let bad_lib = "/opt/tc:4.36/lib/lean";
+        let msg = format!(
+            "{:#}",
+            trusted_reader_search_paths(scratch, &[], None, b"/opt/tc:4.36\n")
+                .expect_err("a `:`-carrying toolchain prefix was joined into LEAN_PATH")
+        );
+        assert!(
+            msg.contains(&format!("`{bad_lib}` cannot be a LEAN_PATH entry")) && msg.contains(&sep(bad_lib)),
+            "{msg}"
+        );
+        let msg = format!(
+            "{:#}",
+            trusted_reader_search_paths(scratch, &[], None, b"/opt/t\xffc\n")
+                .expect_err("a non-UTF-8 toolchain prefix was read")
+        );
+        assert!(msg.contains("non-UTF-8 toolchain prefix"), "{msg}");
+        let bad_scratch = Path::new("/t:x/scratch");
+        for msg in [
+            format!(
+                "{:#}",
+                trusted_reader_search_paths(bad_scratch, &[], None, b"/opt/tc\n")
+                    .expect_err("the trusted reader joined a `:`-carrying scratch dir")
+            ),
+            format!(
+                "{:#}",
+                untrusted_reader_lean_path(bad_scratch, &[], String::new())
+                    .expect_err("the untrusted reader joined a `:`-carrying scratch dir")
+            ),
+        ] {
+            assert!(
+                msg.contains("`/t:x/scratch` cannot be a LEAN_PATH entry") && msg.contains(&sep("/t:x/scratch")),
+                "{msg}"
+            );
+        }
+        // A `;` is a literal on LEAN_PATH but a loader separator, so both library dirs
+        // drop and the reader sets no library path at all.
+        let (lp, ld) = trusted_reader_search_paths(scratch, &[], None, b"/opt/t;c\n")
+            .expect("a `;` prefix still joins LEAN_PATH");
+        assert_eq!(lp, "/s/scratch:/opt/t;c/lib/lean");
+        assert!(ld.is_empty(), "{ld}");
+    }
+
+    /// The reader join carries no empty element, whether a part is empty or a part itself
+    /// spells one (a served value ending in `:` or holding `::`).
+    #[test]
+    fn reader_join_drops_empty_elements_inside_every_part() {
+        assert_eq!(
+            identity_reader_lean_path([
+                "/s".to_string(),
+                "/x:".to_string(),
+                String::new(),
+                "/a::/b".to_string(),
+                ":/c".to_string(),
+                "/tc".to_string(),
+            ]),
+            "/s:/x:/a:/b:/c:/tc"
+        );
+        assert_eq!(identity_reader_lean_path([String::new(), ":".to_string()]), "");
+    }
+
+    /// The checked extras pair each granted dir with its entry, in order, with empty dirs
+    /// left out: the binds, the cache gates and the joins all read this one list, so an
+    /// empty dir cannot reach a sandbox bind or switch a cache off while the joins skip it.
+    #[test]
+    fn probe_context_pairs_each_checked_dir_with_its_entry() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_identity_extra_pairs_{}",
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        let file = dir.join("M.lean");
+        let (good, other) = (dir.join("ov_a"), dir.join("ov_b"));
+        let (_, _, extras) = resolve_identity_probe_context(
+            &dir,
+            &file,
+            true,
+            &[PathBuf::new(), good.clone(), PathBuf::new(), other.clone()],
+        )
+        .expect("empty extra dirs are skipped, not refused");
+        assert_eq!(
+            extras,
+            [
+                (good.clone(), good.display().to_string()),
+                (other.clone(), other.display().to_string()),
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An empty extra dir confirms exactly like no extra dir through the whole compile and
+    /// reader path: it is absent from the binds, the cache gates and the joins.
+    #[test]
+    fn empty_extra_dir_confirms_like_no_extra_dir() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_identity_empty_extra_e2e_{}",
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        let file = dir.join("M.lean");
+        let src = "theorem target : True := trivial\n";
+        fs::write(&file, src).unwrap();
+        let split = splitter::split_lean_source(src, &[]);
+        let shard = &split.shards[0];
+        let plain = confirm_decl_identity(src, shard, &dir, &file).expect("plain confirmation");
+        let with_empty = confirm_decl_identity_with_extra_dirs(
+            src,
+            shard,
+            &dir,
+            &file,
+            false,
+            &[PathBuf::new()],
+            None,
+        )
+        .expect("an empty extra dir confirms like no extra dir");
+        assert_eq!(plain, with_empty);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The coarse cache must let a repeated confirmation of the same declaration resolve from
     /// the memo without compiling a probe: this is the `check --decl` loop that edits inside a
     /// proof body and re-runs the seconds-long stock-`lean` probe today. A sentinel identity is
@@ -1597,7 +1906,7 @@ end Consumer
         assert_eq!(shard.name, "target");
         let before = splitter::identity_probe_prefix(src, shard);
         let (signature, _) = splitter::extract_shard_stmt_and_proof(src, shard);
-        let (lean_args, env) =
+        let (lean_args, env, _) =
             resolve_identity_probe_context(&dir, &file, false, &[]).expect("probe context");
         let lookup = decl_identity_coarse_lookup(
             &dir,

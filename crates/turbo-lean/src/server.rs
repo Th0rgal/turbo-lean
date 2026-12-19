@@ -1070,7 +1070,19 @@ pub fn serve_cas_http_with_auth(
                     v.get("policy_tags")
                         .cloned()
                         .and_then(|p| {
+                            let is_null = p.is_null();
                             serde_json::from_value::<std::collections::BTreeMap<String, String>>(p)
+                                .map_err(|_| {
+                                    // PRESENT but not a string-to-string map: the empty
+                                    // (untrusted) posture applies below, named once per
+                                    // process. An explicit `null` stays silent — the
+                                    // tolerated nothing-to-send spelling.
+                                    if !is_null {
+                                        crate::zygote::warn_malformed_policy_tags_once(
+                                            "the raw-body peek",
+                                        );
+                                    }
+                                })
                                 .ok()
                         })
                         .or_else(|| {
@@ -1093,27 +1105,32 @@ pub fn serve_cas_http_with_auth(
 
             match (method, path) {
                 ("POST", "/mcp") if local_transport && token_verified => {
-                    #[derive(serde::Deserialize)]
-                    struct McpRequest {
-                        request: serde_json::Value,
-                        project_dir: Option<std::path::PathBuf>,
-                        cache_dir: std::path::PathBuf,
-                        caller_cwd: std::path::PathBuf,
-                        #[serde(default)]
-                        lean_path: Option<String>,
-                    }
-                    let handled = serde_json::from_slice::<McpRequest>(&body).map_err(anyhow::Error::from).and_then(|mut req| {
-                        anyhow::ensure!(req.caller_cwd.is_absolute(), "MCP caller_cwd must be absolute");
-                        crate::module_builder::path_to_utf8_lean_path_entry(&req.caller_cwd)?;
-                        let scoped_lp = req.lean_path.as_deref()
-                            .map(|lp| crate::module_builder::anchor_lean_path_str(lp, Some(&req.caller_cwd)))
+                    // The whole body comes through the ONE shared struct the client
+                    // serializes (`McpForwardBody`, the carry flattened inside it), so
+                    // none of the wire names can drift between the two sides. Its
+                    // `policy_tags` and `timeout_ms` are consumed by the raw-body peeks
+                    // above this match, which serve every POST path; the handler reads
+                    // the rest.
+                    let handled = serde_json::from_slice::<crate::zygote::McpForwardBody>(&body).map_err(anyhow::Error::from).and_then(|mut req| {
+                        anyhow::ensure!(req.carry.caller_cwd.is_absolute(), "MCP caller_cwd must be absolute");
+                        crate::module_builder::path_to_utf8_lean_path_entry(&req.carry.caller_cwd)?;
+                        let scoped_lp = req.carry.lean_path.as_deref()
+                            .map(|lp| crate::module_builder::anchor_lean_path_str(lp, Some(&req.carry.caller_cwd)))
                             .transpose()?;
-                        let _lp_guard = crate::module_builder::ScopedCallerEnvGuard::new(scoped_lp, Some(req.caller_cwd.clone()));
-                        let explicit_project_dir = normalize_mcp_workspace(&mut req.request, req.project_dir.as_deref(), &req.caller_cwd);
+                        let _lp_guard = crate::module_builder::ScopedCallerEnvGuard::new(crate::module_builder::ScopedCallerEnv {
+                            lean_path: scoped_lp,
+                            // Carried as sent: the serve-side consumers re-split the library
+                            // path through the same keep rule the client filtered with, so a
+                            // raw request from another client degrades to its valid subset.
+                            ld_library_path: req.carry.ld_library_path.take(),
+                            lean_stack_size_kb: req.carry.lean_stack_size_kb.take(),
+                            caller_cwd: Some(req.carry.caller_cwd.clone()),
+                        });
+                        let explicit_project_dir = normalize_mcp_workspace(&mut req.request, req.project_dir.as_deref(), &req.carry.caller_cwd);
                         apply_mcp_timeout(&mut req.request, request_timeout_ms);
                         Ok(crate::mcp::handle_mcp_jsonrpc_request(
                             &req.request,
-                            explicit_project_dir.as_deref().or(Some(&req.caller_cwd)),
+                            explicit_project_dir.as_deref().or(Some(&req.carry.caller_cwd)),
                             Some(&req.cache_dir),
                         ))
                     });
@@ -2879,20 +2896,10 @@ fn execute_check_shards_batch_payload_deferred(
 
     if !zygote_handled {
         if !req.lean_path.is_empty() {
-            let mut full_lean_path = crate::module_builder::anchor_lean_path_str(&req.lean_path, None)?;
-            if let Some(tc_lib_lean) = lean_bin
-                .parent()
-                .and_then(|b| b.parent())
-                .map(|tc| tc.join("lib").join("lean"))
-                .filter(|p| p.exists())
-            {
-                let tc_lib_str = crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)?;
-                if !crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&full_lean_path))
-                    .any(|e| e == tc_lib_lean)
-                {
-                    full_lean_path = format!("{}:{}", full_lean_path, tc_lib_str);
-                }
-            }
+            let full_lean_path = append_toolchain_lean_path(
+                crate::module_builder::anchor_lean_path_str(&req.lean_path, None)?,
+                &lean_bin,
+            )?;
             env_vars.insert("LEAN_PATH".to_string(), full_lean_path);
         }
 
@@ -3004,6 +3011,81 @@ fn execute_check_shards_batch_payload_deferred(
         )),
         hit_keys,
     ))
+}
+
+/// The fallback compile's LEAN_PATH: the anchored request path with the toolchain's own
+/// `lib/lean` dir appended, unless an entry already names it or the toolchain has none.
+/// The appended dir is an entry like any other, so it takes the shared hard arm
+/// (`checked_lean_path_entry`): a `:` in its text would split the joined value at a
+/// boundary nobody wrote, so it is refused with the dir named. Not resolved first: this
+/// path joins the SPELLED dir, so the spelled text is what must pass.
+fn append_toolchain_lean_path(full_lean_path: String, lean_bin: &Path) -> Result<String> {
+    let Some(tc_lib_lean) = lean_bin
+        .parent()
+        .and_then(|b| b.parent())
+        .map(|tc| tc.join("lib").join("lean"))
+        .filter(|p| p.exists())
+    else {
+        return Ok(full_lean_path);
+    };
+    // `None` is an empty conversion, which a joined `lib/lean` never is; total anyway.
+    let Some(tc_lib_str) = crate::module_builder::checked_lean_path_entry(&tc_lib_lean)? else {
+        return Ok(full_lean_path);
+    };
+    if crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&full_lean_path))
+        .any(|e| e == tc_lib_lean)
+    {
+        return Ok(full_lean_path);
+    }
+    Ok(format!("{}:{}", full_lean_path, tc_lib_str))
+}
+
+#[cfg(test)]
+mod toolchain_lean_path_tests {
+    use super::append_toolchain_lean_path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// A fake toolchain at `root/<name>`: a placeholder `bin/lean` (never run) and an
+    /// existing `lib/lean` dir, which is all the append derives from the compiler path.
+    fn fake_toolchain(root: &Path, name: &str) -> PathBuf {
+        let tc = root.join(name);
+        fs::create_dir_all(tc.join("bin")).unwrap();
+        fs::create_dir_all(tc.join("lib/lean")).unwrap();
+        fs::write(tc.join("bin/lean"), b"").unwrap();
+        tc.join("bin/lean")
+    }
+
+    /// The appended toolchain dir passes the entry rule like every other entry: a `:` in
+    /// its text is refused with the dir named instead of splitting the joined LEAN_PATH.
+    #[test]
+    fn toolchain_dir_with_a_separator_is_refused_not_appended() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_srv_tc_sep_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let head = "/req/lib".to_string();
+        // Control: a separator-free toolchain dir is appended once, and not again when an
+        // entry already names it.
+        let ok_bin = fake_toolchain(&root, "tc_ok");
+        let ok_dir = root.join("tc_ok/lib/lean");
+        let joined = format!("{head}:{}", ok_dir.display());
+        assert_eq!(append_toolchain_lean_path(head.clone(), &ok_bin).unwrap(), joined);
+        assert_eq!(append_toolchain_lean_path(joined.clone(), &ok_bin).unwrap(), joined);
+        let bad_bin = fake_toolchain(&root, "tc:sep");
+        let bad_dir = root.join("tc:sep/lib/lean").display().to_string();
+        let err = append_toolchain_lean_path(head.clone(), &bad_bin)
+            .expect_err("a `:`-carrying toolchain dir was appended to LEAN_PATH");
+        let msg = format!("{err:#}");
+        let needle = crate::module_builder::LakeEnvEntryError::Separator(':')
+            .describe(&bad_dir, "LEAN_PATH");
+        assert!(
+            msg.contains(&needle) && msg.contains(&format!("`{bad_dir}` cannot be a LEAN_PATH entry")),
+            "{msg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

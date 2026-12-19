@@ -1407,8 +1407,8 @@ mod tests {
             [("project_config", true), ("turbo_lean_toml", false)]
         );
         assert!(
-            checks[1].detail.contains("`[prebuilt]`")
-                && !checks[1].detail.contains("`[host_effects]`")
+            checks[1].detail.contains("table(s) `prebuilt`")
+                && !checks[1].detail.contains("`host_effects`")
         );
         assert!(crate::shm_cache::unknown_project_toml_warning("[cache]\n[zygote]\n").is_none());
         let _ = std::fs::remove_dir_all(&dir);
