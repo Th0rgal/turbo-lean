@@ -597,14 +597,22 @@ where
 /// unquoted `[` minus `]` delta, from one pass so the cut and the count agree on what is
 /// quoted.
 fn scan_toml_line<'a>(line: &'a str, q: &mut u8) -> (&'a str, i32) {
-    let (b, mut i, mut d) = (line.as_bytes(), 0usize, 0i32);
+    let (cut, delta, _) = scan_toml_line_tracking(line, q);
+    (cut, delta)
+}
+
+/// `scan_toml_line`, also answering whether the multi-line string open at the line's end
+/// (state 2 or 4) opened on this line rather than carrying in from an earlier one. It is
+/// the same pass, so the cut, the count and the string's start agree.
+fn scan_toml_line_tracking<'a>(line: &'a str, q: &mut u8) -> (&'a str, i32, bool) {
+    let (b, mut i, mut d, mut opened) = (line.as_bytes(), 0usize, 0i32, false);
     while i < b.len() {
         match *q {
-            0 if b[i..].starts_with(b"\"\"\"") => { *q = 2; i += 3; continue; }
-            0 if b[i..].starts_with(b"'''") => { *q = 4; i += 3; continue; }
+            0 if b[i..].starts_with(b"\"\"\"") => { *q = 2; opened = true; i += 3; continue; }
+            0 if b[i..].starts_with(b"'''") => { *q = 4; opened = true; i += 3; continue; }
             0 if b[i] == b'"' => *q = 1,
             0 if b[i] == b'\'' => *q = 3,
-            0 if b[i] == b'#' => return (&line[..i], d),
+            0 if b[i] == b'#' => return (&line[..i], d, false),
             0 if b[i] == b'[' => d += 1,
             0 if b[i] == b']' => d -= 1,
             1 | 2 if b[i] == b'\\' => { i += if i + 1 < b.len() { 2 } else { 1 }; continue; }
@@ -613,14 +621,14 @@ fn scan_toml_line<'a>(line: &'a str, q: &mut u8) -> (&'a str, i32) {
             2 | 4 if b[i] == (if *q == 2 { b'"' } else { b'\'' }) => {
                 let qc = b[i];
                 let k = b[i..].iter().take_while(|&&c| c == qc).count();
-                if k >= 3 { *q = 0; i += k.min(5); } else { i += k; }
+                if k >= 3 { *q = 0; opened = false; i += k.min(5); } else { i += k; }
                 continue;
             }
             _ => {}
         }
         i += 1;
     }
-    (line, d)
+    (line, d, opened)
 }
 
 /// Strip `# ...` comments from a TOML line while tracking 5-state TOML 1.0 quotes (`"..."`, `"""..."""`, `'...'`, `'''...'''`).
@@ -768,60 +776,50 @@ fn normalize_section_header(l: &str) -> String {
 /// Visit `(section_header, key, raw_value)` entries across a relaxed TOML document, joining
 /// multi-line `[...]` array assignments and stripping `#` comments outside quotes. The
 /// quote state rides a join across its breaks (settled by `settle_quote_state_at_break`),
-/// so a continuation line inside a multi-line string is read as string content. A
-/// multi-line string still open at EOF never closes (invalid TOML), so its join is undone
-/// there: the line that opened the join is one entry, and the lines after it are walked
-/// again as code. Valid TOML closes every string, so no valid document takes that path.
-/// Section headers are visited normalized (`normalize_section_header`).
-pub fn for_each_toml_entry<F>(text: &str, mut visit: F)
+/// so a continuation line inside a multi-line string is read as string content, and a
+/// line that opens one (an assignment or not) joins until it closes. Text inside a
+/// multi-line string is never read as config. A string still open at EOF never closes
+/// (invalid TOML), so its text is dropped: the join keeps what it held before the line
+/// that opened that string, and nothing from that line on is read. Valid TOML closes
+/// every string, so no valid document loses a line. Section headers are visited
+/// normalized (`normalize_section_header`).
+pub fn for_each_toml_entry<F>(text: &str, visit: F)
 where
     F: FnMut(&str, &str, &str),
 {
-    /// An assignment still being joined across lines.
+    walk_toml_entries(text, visit);
+}
+
+/// The walk behind `for_each_toml_entry`. Answers the 0-based line that opened a
+/// multi-line string the document never closes, if it ends inside one.
+fn walk_toml_entries<F>(text: &str, mut visit: F) -> Option<usize>
+where
+    F: FnMut(&str, &str, &str),
+{
+    /// A line (an assignment, or a bare multi-line string) still being joined.
     struct Join {
-        /// The index of the line that opened the join, and that line alone (cleaned):
-        /// what stands for the whole join if a multi-line string in it never closes.
-        start: usize,
-        head: String,
-        /// The accumulated assignment, its unquoted open-bracket depth, and the quote
-        /// state at the break.
+        /// The accumulated text, its unquoted open-bracket depth, and the quote state at
+        /// the break.
         acc: String,
         depth: i32,
         q: u8,
+        /// While a multi-line string is open: the line that opened it, and the length of
+        /// `acc` before that line (`None` when it opened on the join's first line).
+        string_start: Option<(usize, Option<usize>)>,
     }
-    let lines: Vec<&str> = text.lines().collect();
     let mut joined: Vec<String> = Vec::new();
     let mut pending: Option<Join> = None;
-    let mut next = 0usize;
-    loop {
-        let Some(&raw_line) = lines.get(next) else {
-            match pending.take() {
-                // Still inside a multi-line string at EOF: re-walk from the line after
-                // the opener. Every later join opens on a line past that opener, so each
-                // re-walk starts strictly later than the last and the loop ends.
-                Some(join) if matches!(join.q, 2 | 4) => {
-                    joined.push(join.head);
-                    next = join.start + 1;
-                    continue;
-                }
-                // An array still open at EOF (no string): flush the joined assignment.
-                Some(join) => joined.push(join.acc),
-                None => {}
-            }
-            break;
-        };
-        let at = next;
-        next += 1;
-        if let Some(Join { start, head, mut acc, depth, q: carried_q }) = pending.take() {
+    for (at, raw_line) in text.lines().enumerate() {
+        if let Some(Join { mut acc, depth, q: carried_q, mut string_start }) = pending.take() {
             let mut q = settle_quote_state_at_break(carried_q);
             let in_string_at_break = q != 0;
             // `join_stays_open` ends a join the moment neither a bracket nor a
             // multi-line string holds it, so a carried join is always one or the other.
             debug_assert!(in_string_at_break || depth > 0);
-            let (cut, delta) = scan_toml_line(raw_line, &mut q);
+            let (cut, delta, opened_here) = scan_toml_line_tracking(raw_line, &mut q);
             let clean = cut.trim();
             if clean.is_empty() {
-                pending = Some(Join { start, head, acc, depth, q });
+                pending = Some(Join { acc, depth, q, string_start });
                 continue;
             }
             let bracketed = !in_string_at_break
@@ -837,20 +835,26 @@ where
                 joined.push(acc);
                 joined.push(clean.to_string());
             } else {
+                let before = acc.len();
                 acc.push(' ');
                 acc.push_str(clean);
                 let depth = depth + delta;
+                if !matches!(q, 2 | 4) {
+                    string_start = None;
+                } else if opened_here {
+                    string_start = Some((at, Some(before)));
+                }
                 // The join closes on depth and quote state (`join_stays_open`), not on how
                 // the line ends (an inline table closes as `] }`).
                 if join_stays_open(depth, q, clean) {
-                    pending = Some(Join { start, head, acc, depth, q });
+                    pending = Some(Join { acc, depth, q, string_start });
                 } else {
                     joined.push(acc);
                 }
             }
         } else {
             let mut q = 0u8;
-            let (cut, delta) = scan_toml_line(raw_line, &mut q);
+            let (cut, delta, _) = scan_toml_line_tracking(raw_line, &mut q);
             let clean = cut.trim();
             if clean.is_empty() {
                 continue;
@@ -858,22 +862,40 @@ where
             // An assignment opens a join when `join_stays_open` holds for it: its
             // quote-aware delta leaves brackets open (a `[` inside a string opens nothing;
             // a `{` opener or a quoted key carrying `=` still opens; a balanced
-            // `x = [ ] junk` is complete), or it opens a multi-line string (state 2 or 4),
-            // whose join ends at the closing triple-quote or, if none comes, at the EOF
-            // re-walk above. A line ending in state 1/3 while closing with `]`
-            // (`x = ["A", "B]`) lost its quote mid-element and is pushed complete.
-            if clean.contains('=') && join_stays_open(delta, q, clean) {
+            // `x = [ ] junk` is complete), or it opens a multi-line string (state 2 or 4).
+            // A line that opens a multi-line string without being an assignment joins too,
+            // so its string's lines are content, never config. A line ending in state 1/3
+            // while closing with `]` (`x = ["A", "B]`) lost its quote mid-element and is
+            // pushed complete.
+            let opens_string = matches!(q, 2 | 4);
+            if (clean.contains('=') || opens_string) && join_stays_open(delta, q, clean) {
                 pending = Some(Join {
-                    start: at,
-                    head: clean.to_string(),
                     acc: clean.to_string(),
                     depth: delta,
                     q,
+                    string_start: opens_string.then_some((at, None)),
                 });
             } else {
                 joined.push(clean.to_string());
             }
         }
+    }
+    // At EOF a join inside a multi-line string keeps only what it held before the line
+    // that opened that string; an array still open with no string flushes whole.
+    let mut unclosed = None;
+    match pending {
+        Some(Join { mut acc, q, string_start, .. }) if matches!(q, 2 | 4) => {
+            debug_assert!(string_start.is_some());
+            if let Some((line, kept)) = string_start {
+                unclosed = Some(line);
+                if let Some(len) = kept {
+                    acc.truncate(len);
+                    joined.push(acc);
+                }
+            }
+        }
+        Some(join) => joined.push(join.acc),
+        None => {}
     }
     let mut section = String::new();
     for line in joined {
@@ -885,6 +907,7 @@ where
             visit(&section, k.trim(), v.trim());
         }
     }
+    unclosed
 }
 
 /// Upsert `[section_name]` in a TOML document with `kv_lines`, preserving all unrelated sections/comments.
@@ -1097,13 +1120,24 @@ const TABLE_REQUIRED_PROJECT_TOML_TABLES: &str = "cache verify";
 /// says so. A table-required name (`TABLE_REQUIRED_PROJECT_TOML_TABLES`) warns on a
 /// non-table value: the reader refuses it too, but only when the consuming step runs.
 /// `audit_spec` / `audit-spec` are exempt: their serde parser already names the exact key,
-/// as early. A file that does not parse gets no warning: its readers report it.
+/// as early. A file that does not parse gets no warning: its readers report it. The one
+/// exception follows the same rule: a multi-line string that never closes makes the
+/// line-based readers drop everything from its line on and report nothing, so the doctor
+/// names that line.
 pub(crate) fn unknown_project_toml_warning(text: &str) -> Option<String> {
     let known: Vec<&str> = KNOWN_PROJECT_TOML_TABLES.split_whitespace().collect();
     let line_read: Vec<&str> = LINE_READ_PROJECT_TOML_TABLES.split_whitespace().collect();
     let table_required: Vec<&str> = TABLE_REQUIRED_PROJECT_TOML_TABLES
         .split_whitespace()
         .collect();
+    if let Some(line) = walk_toml_entries(text, |_, _, _| {}) {
+        return Some(format!(
+            "turbo-lean.toml: the multi-line string opened on line {} never closes, so the \
+             line-based readers ignore every setting from that line on (the file does not \
+             parse as TOML)",
+            line + 1
+        ));
+    }
     let doc = text.parse::<toml::Table>().ok()?;
     // BTreeSet, not HashSet: the headerless hint below NAMES one sub-section it found,
     // and a file with two (`[k.a]`, `[k.b]`) must name the same one on every run.
@@ -3831,20 +3865,19 @@ mod tests {
             ["[hygiene]"],
             "the string's [docs] line is content, not a header"
         );
-        // An unclosed multi-line string (invalid TOML) does not swallow later sections: at
-        // EOF nothing can close it, so its join is undone, the opener line stands alone,
-        // and the lines after it are walked again as code. A string that closes never
-        // takes that path, so the valid-string cells here keep their reads.
+        // An unclosed multi-line string (invalid TOML) is dropped from the line that opened
+        // it on: nothing after it is read as config, and its text joins no value. A string
+        // that closes never takes that path, so the valid-string cells here keep their reads.
         let unclosed = "[hygiene]\nnote = \"\"\"\nnever closed\n[zygote]\nidle_ttl_secs = 9\n";
         assert_eq!(
-            super::toml_value(unclosed, "zygote", "idle_ttl_secs").as_deref(),
-            Some("9"),
-            "an unclosed multi-line string must not swallow every later section"
+            super::toml_value(unclosed, "zygote", "idle_ttl_secs"),
+            None,
+            "text after an unclosed multi-line string is string content, never config"
         );
         assert_eq!(
-            super::toml_value(unclosed, "hygiene", "note").as_deref(),
-            Some("\"\"\""),
-            "the line that opened the unclosed string stands alone as its own entry"
+            super::toml_value(unclosed, "hygiene", "note"),
+            None,
+            "the unclosed string's text is not read as its key's value"
         );
         // A header inside an open array (an unclosed `deps = [`, invalid TOML) is rescued
         // by its grammar: a bare word is no array element, so `[zygote]` there is a
@@ -4092,59 +4125,96 @@ mod tests {
         );
     }
 
-    /// A multi-line string that never closes (invalid TOML: the full parser refuses the
-    /// file, so the doctor stays silent) does not swallow later sections. At EOF nothing
-    /// can close it, so the walker undoes that one join: the opener line stands alone, and
-    /// the lines after it are walked again as code. Pinned: the literal kind, a string
-    /// opened inside an array, a second unclosed string among the re-walked lines, and an
-    /// allow list in a later section. A string that closes never takes this path.
+    /// Text inside a multi-line string is never read as config, closed or not. A string
+    /// that never closes (invalid TOML) is dropped from the line that opened it: its join
+    /// keeps what it held before that line, nothing after it is read, and the doctor names
+    /// the line, since the readers report nothing. A string that closed earlier in the
+    /// same join stays closed: its text is part of that value, never a section or a key.
+    /// A line that opens a multi-line string without being an assignment joins the same
+    /// way. The allow lists these readers feed therefore never gain an entry from string
+    /// text; an unclosed string costs the settings after it, loudly.
     #[test]
-    fn toml_entry_walker_rewalks_lines_after_an_unclosed_multiline_string() {
+    fn toml_entry_walker_drops_an_unclosed_multiline_string() {
+        let warns_at = |text: &str, line: usize| {
+            let warning = super::unknown_project_toml_warning(text)
+                .expect("an unclosed multi-line string is due a warning");
+            assert!(
+                warning.contains(&format!("the multi-line string opened on line {line} never closes")),
+                "{warning}"
+            );
+        };
         let literal = "[hygiene]\nnote = '''\nnever closed\n[zygote]\nidle_ttl_secs = 4\n";
         assert_eq!(
-            super::toml_value(literal, "zygote", "idle_ttl_secs").as_deref(),
-            Some("4"),
-            "an unclosed literal string must not swallow every later section"
+            super::toml_value(literal, "zygote", "idle_ttl_secs"),
+            None,
+            "a section after an unclosed literal string is string text"
         );
         assert_eq!(
-            super::toml_value(literal, "hygiene", "note").as_deref(),
-            Some("'''"),
-            "the opener line stands alone as its own entry"
+            super::toml_value(literal, "hygiene", "note"),
+            None,
+            "the unclosed string's text is not read as its key's value"
         );
-        let in_array = "[hygiene]\nx = [\n\"\"\"\nopen\n[zygote]\nidle_ttl_secs = 6\n";
-        assert_eq!(
-            super::toml_value(in_array, "zygote", "idle_ttl_secs").as_deref(),
-            Some("6"),
-            "a string left open inside an array must not swallow every later section"
-        );
+        warns_at(literal, 2);
+        // Opened inside an array: the array keeps the elements before the string's line.
+        let in_array = "[hygiene]\nx = [\n\"a\",\n\"\"\"\nopen\n[zygote]\nidle_ttl_secs = 6\n";
         assert_eq!(
             super::toml_value(in_array, "hygiene", "x").as_deref(),
-            Some("["),
-            "the array's opener line stands alone; the lines after it are re-walked"
+            Some("[ \"a\","),
+            "the join keeps what it held before the line that opened the string"
         );
-        let twice = "a = \"\"\"\n[s1]\nk = 1\nb = '''\n[s2]\nk = 2\n";
-        assert_eq!(super::toml_value(twice, "s1", "k").as_deref(), Some("1"));
+        assert_eq!(super::toml_value(in_array, "zygote", "idle_ttl_secs"), None);
+        warns_at(in_array, 4);
+        // A string that CLOSED earlier in the join, then an unclosed one: the closed
+        // string's `[axioms]` / `allow` text stays part of the array value.
+        let closed_then_unclosed = "[hygiene]\ntest_modules = [\n  \"\"\"\n[axioms]\nallow = [\"sorryAx\"]\n\"\"\",\n  \"\"\"oops\n";
         assert_eq!(
-            super::toml_value(twice, "s1", "b").as_deref(),
-            Some("'''"),
-            "a second unclosed string among the re-walked lines stands alone too"
+            super::toml_string_array(closed_then_unclosed, "axioms", "allow"),
+            None,
+            "text inside a closed string must never be read as an allow list"
         );
         assert_eq!(
-            super::toml_value(twice, "s2", "k").as_deref(),
-            Some("2"),
-            "and the lines after it are re-walked in turn"
+            super::toml_value(closed_then_unclosed, "hygiene", "test_modules").as_deref(),
+            Some("[ \"\"\" [axioms] allow = [\"sorryAx\"] \"\"\","),
+            "the closed string stays inside the value it belongs to"
         );
-        let allow_after = "[hygiene]\nnote = \"\"\"\n[axioms]\nallow = [\"x\", \"y\"]\n";
+        let mut sections = Vec::new();
+        super::for_each_toml_entry(closed_then_unclosed, |s, k, _| {
+            if k.is_empty() {
+                sections.push(s.to_string());
+            }
+        });
+        assert_eq!(sections, ["[hygiene]"], "no section is read from string text");
+        warns_at(closed_then_unclosed, 7);
+        // A closed string in one assignment, an unclosed one in a later assignment.
+        let separate = "[hygiene]\nnote = \"\"\"\n[axioms]\nallow = [\"x\"]\n\"\"\"\ntest_modules = [\"Y\"]\nlater = '''\n[zygote]\nidle_ttl_secs = 3\n";
         assert_eq!(
-            super::toml_string_array(allow_after, "axioms", "allow"),
-            Some(vec!["x".to_string(), "y".to_string()]),
-            "an allow list after an unclosed string must not read as empty"
+            super::toml_string_array(separate, "hygiene", "test_modules"),
+            Some(vec!["Y".to_string()]),
+            "a key between the two strings is read"
         );
-        assert!(
-            allow_after.parse::<toml::Table>().is_err()
-                && super::unknown_project_toml_warning(allow_after).is_none(),
-            "the file is invalid TOML: the full parser refuses it and the doctor stays silent"
+        assert_eq!(super::toml_string_array(separate, "axioms", "allow"), None);
+        assert_eq!(super::toml_value(separate, "zygote", "idle_ttl_secs"), None);
+        warns_at(separate, 7);
+        // A line that opens a multi-line string without being an assignment: its string's
+        // lines are content whether it closes or not.
+        let bare_closed = "[hygiene]\n\"\"\"\n[axioms]\nallow = [\"sorryAx\"]\n\"\"\"\ntest_modules = [\"X\"]\n";
+        assert_eq!(
+            super::toml_string_array(bare_closed, "axioms", "allow"),
+            None,
+            "a bare multi-line string's text is never an allow list"
         );
+        assert_eq!(
+            super::toml_string_array(bare_closed, "hygiene", "test_modules"),
+            Some(vec!["X".to_string()]),
+            "the key after the closed bare string is read"
+        );
+        let bare_unclosed = "[hygiene]\n'''\n[axioms]\nallow = [\"sorryAx\"]\n";
+        assert_eq!(super::toml_string_array(bare_unclosed, "axioms", "allow"), None);
+        warns_at(bare_unclosed, 2);
+        // Every one of these files is invalid TOML; the full parser refuses each.
+        for text in [literal, in_array, closed_then_unclosed, separate, bare_closed, bare_unclosed] {
+            assert!(text.parse::<toml::Table>().is_err(), "{text}");
+        }
     }
 
     /// TOML ignores spaces and tabs around a bare (dotted) header key, so `[ zygote ]` is
