@@ -15684,34 +15684,7 @@ root = "Main"
         Ok(())
     }
 
-    struct ScopedEnvVar {
-        key: &'static str,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl ScopedEnvVar {
-        fn set(key: &'static str, val: &str) -> Self {
-            let prev = std::env::var_os(key);
-            std::env::set_var(key, val);
-            Self { key, prev }
-        }
-
-        fn unset(key: &'static str) -> Self {
-            let prev = std::env::var_os(key);
-            std::env::remove_var(key);
-            Self { key, prev }
-        }
-    }
-
-    impl Drop for ScopedEnvVar {
-        fn drop(&mut self) {
-            if let Some(ref p) = self.prev {
-                std::env::set_var(self.key, p);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
+    use crate::pack::tests::ScopedEnvVar;
 
     struct ScopedSchedulerTrace {
         _active: (),

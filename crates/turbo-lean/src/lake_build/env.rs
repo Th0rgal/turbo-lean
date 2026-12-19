@@ -953,7 +953,12 @@ mod slice1b_leanpath_tests {
     fn end_to_end_lean_path_utf8_symlink_cwd_and_daemon_mcp_isolation() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let (prev_lp, prev_dm, prev_cwd) = (std::env::var_os("LEAN_PATH"), std::env::var_os("TURBO_LEAN_DAEMON"), std::env::current_dir()?);
+        // Drop guards, not trailing restore statements: a panicking assert inside the body
+        // must not leak LEAN_PATH, TURBO_LEAN_DAEMON or the cwd into the tests that recover
+        // the poisoned lock and run after this one.
+        let _restore_lp = crate::pack::tests::ScopedEnvVar::unset("LEAN_PATH");
+        let _restore_dm = crate::pack::tests::ScopedEnvVar::unset("TURBO_LEAN_DAEMON");
+        let cwd_guard = crate::pack::tests::ScopedCwd::new()?;
         let dir = std::env::temp_dir().join(format!("s1b-lp-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         fs::create_dir_all(dir.join("app/shadow"))?;
         fs::create_dir_all(dir.join("caller/ext"))?;
@@ -973,15 +978,18 @@ mod slice1b_leanpath_tests {
         std::os::unix::fs::symlink(&raw_pb, &link_bad)?;
         std::os::unix::fs::symlink(&link_bad, &hop2)?;
         let res = (|| -> Result<()> {
-            std::env::remove_var("TURBO_LEAN_DAEMON");
-            std::env::remove_var("LEAN_PATH");
             let cfg = resolve_project_config(&root)?;
             let mut store = TurboStore::open(Some(&base.join("store")))?;
             let sym_lp = std::ffi::OsString::from(format!("{}:{}", hop2.display(), shadow.display()));
             for bad_lp in [std::ffi::OsStr::from_bytes(&raw).to_os_string(), sym_lp] {
                 std::env::set_var("LEAN_PATH", &bad_lp);
-                assert!(try_trusted_lean_path_dirs(&cfg).is_err() && try_build_lean_search_path(&cfg, false).is_err());
-                assert!(try_resolve_remote_lean_path(&root, None).is_err());
+                for msg in [
+                    format!("{:#}", try_trusted_lean_path_dirs(&cfg).err().expect("a non-UTF-8 LEAN_PATH entry was accepted")),
+                    format!("{:#}", try_build_lean_search_path(&cfg, false).err().expect("a non-UTF-8 LEAN_PATH entry was accepted")),
+                    format!("{:#}", try_resolve_remote_lean_path(&root, None).err().expect("a non-UTF-8 LEAN_PATH entry was accepted")),
+                ] {
+                    assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
+                }
                 let mut ev = HashMap::from([("LEAN_PATH".into(), "keep".into())]);
                 merge_caller_lean_path(&mut ev);
                 assert!(ev["LEAN_PATH"].contains('\0') && resolve_remote_lean_path(&root, None).contains('\0'));
@@ -1014,7 +1022,7 @@ mod slice1b_leanpath_tests {
                 assert_eq!(try_trusted_lean_path_dirs(&cfg)?, vec![caller.join("ext")]);
             }
             std::env::remove_var("TURBO_LEAN_DAEMON");
-            std::env::set_current_dir(&prev_cwd)?;
+            std::env::set_current_dir(cwd_guard.original())?;
             // BF-W1: whitespace preservation
             std::env::set_var("LEAN_PATH", format!(" {} ", shadow.display()));
             assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty());
@@ -1030,9 +1038,7 @@ mod slice1b_leanpath_tests {
             assert!(try_resolve_remote_lean_path(&root, None)?.starts_with(&format!("{}:", root.join(".lake/build/lib/lean").display())));
             Ok(())
         })();
-        let _ = std::env::set_current_dir(&prev_cwd);
-        match prev_dm { Some(v) => std::env::set_var("TURBO_LEAN_DAEMON", v), None => std::env::remove_var("TURBO_LEAN_DAEMON") }
-        match prev_lp { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
+        drop(cwd_guard);
         let _ = fs::remove_dir_all(&base);
         res
     }

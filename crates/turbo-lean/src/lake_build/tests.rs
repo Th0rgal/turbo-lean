@@ -6130,10 +6130,14 @@ lean_lib «PrintAxioms» where
             let seeded_names: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
             assert_eq!(seeded_names, vec!["thm:app_thm".to_string()]); drop(stmt);
 
-            let prev_excl: Vec<_> = ["TURBO_LEAN_EXCLUDE", "TURBO_LEAN_CLI_EXCLUDE", "TURBO_LEAN_EXCLUDE_ROOT"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
-            let excl_res = (|| -> Result<()> {
-                for (k, v) in [("TURBO_LEAN_CLI_EXCLUDE", "Dep,ExcludedReal/**"), ("TURBO_LEAN_EXCLUDE", "src/**,lsrc/**,esrc/**,Dep/**")] { std::env::set_var(k, v); }
-                std::env::set_var("TURBO_LEAN_EXCLUDE_ROOT", &root);
+            {
+                // Drop guards: a panicking assert must not leak the exclude vars into the
+                // tests that recover the poisoned env lock and run after this one.
+                let _excl_guards = [
+                    crate::pack::tests::ScopedEnvVar::set("TURBO_LEAN_CLI_EXCLUDE", "Dep,ExcludedReal/**"),
+                    crate::pack::tests::ScopedEnvVar::set("TURBO_LEAN_EXCLUDE", "src/**,lsrc/**,esrc/**,Dep/**"),
+                    crate::pack::tests::ScopedEnvVar::set("TURBO_LEAN_EXCLUDE_ROOT", &root.display().to_string()),
+                ];
                 assert!(crate::splitter::rel_path_excluded("Dep/Leaf.lean") && crate::splitter::rel_path_excluded("lsrc/.hidden/DotMod.lean"));
                 let kx0 = keys_all(&store)?;
                 assert_eq!(run_tool(&mut store)?, "11|18");
@@ -6144,10 +6148,7 @@ lean_lib «PrintAxioms» where
                 fs::create_dir_all(root.join("ExcludedReal"))?; fs::write(root.join("ExcludedReal/RealMod.lean"), "theorem leaked_sym_thm : 4 = 4 := rfl\n")?;
                 fs::remove_file(root.join("ExtraLib.lean"))?; symlink(root.join("ExcludedReal/RealMod.lean"), root.join("ExtraLib.lean"))?;
                 assert_eq!(seed_project_theorem_shards_for_targets(&mut store, &root, tc, "trusted", &["ExtraLib".into()], false)?.1, 0);
-                Ok(())
-            })();
-            for (k, v) in prev_excl { match v { Some(val) => std::env::set_var(k, val), None => std::env::remove_var(k) } }
-            excl_res?;
+            }
 
             let (froot, fdep) = (base.join("flat_app"), base.join("flat_app/.lake/packages/Dep"));
             for sub in ["cmd_a", "cmd_b", ".lake/packages/Dep/.lake/build/c", ".lake/packages/Dep/.lake/build/lib"] { fs::create_dir_all(froot.join(sub))?; }
@@ -6221,8 +6222,9 @@ lean_lib «PrintAxioms» where
                 assert_eq!(super::build::clean_worktree_rel_path(&p, Path::new("."), &froot).as_deref(), Some("out/FApp.olean"));
             }
             assert!(super::build::clean_worktree_rel_path(Path::new("../escape.olean"), Path::new("."), &froot).is_none());
-            let prev_cwd = std::env::current_dir()?;
-            let rel_res = (|| -> Result<()> {
+            {
+                // Drop guard: a panicking assert must not leak the changed cwd.
+                let _cwd_guard = crate::pack::tests::ScopedCwd::new()?;
                 let (ws, rels) = (base.join("rel_ws"), [(".lake/packages/Dep/.lake/build/lib/lean/Dep.olean", 0xA5u8), (".lake/packages/Dep/.git/objects/pack/pack-1234.pack", 0x5Au8), (".lake/packages/Dep/.git/objects/pack/pack-1234.idx", 0x3Cu8)]);
                 for wt in ["wt1", "wt2"] {
                     for (rel, byte) in rels {
@@ -6245,10 +6247,7 @@ lean_lib «PrintAxioms» where
                 assert_eq!(fstore.restore_blob_to_path(&bh, Path::new("rel_dir/rel_dst.olean"))?, "hardlink");
                 let rm = fs::metadata(ws.join("rel_dir/rel_dst.olean"))?;
                 assert!(rm.ino() == fs::metadata(fstore.blob_path(&bh))?.ino() && rm.nlink() >= 2 && (rm.permissions().mode() & 0o777) == 0o444);
-                Ok(())
-            })();
-            let _ = std::env::set_current_dir(&prev_cwd);
-            rel_res?;
+            }
 
             let (droot, ddep) = (base.join("def_app"), base.join("def_app/.lake/packages/Dep"));
             fs::create_dir_all(&ddep)?;
