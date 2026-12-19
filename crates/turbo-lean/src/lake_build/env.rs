@@ -53,40 +53,25 @@ pub(crate) fn detect_toolchain(project_dir: &Path) -> String {
     "leanprover/lean4:v4.36.0".to_string()
 }
 
-/// Every entry a Lake env carries must be absolute BEFORE anything is cached or served: a
-/// relative entry would be checked against one directory and resolved by Lean against another
-/// (whatever cwd the consuming process has), and a cached relative entry would serve on the
-/// first call and fail on every later hit. All of `spawn_lake_env`'s entries derive from the
-/// project dir or the toolchain root, so making the project dir absolute makes them absolute:
-/// anchor a relative one on the caller-cwd base first (fail closed with no base), then
-/// canonicalize when possible and keep the absolute spelling when not. The CACHE KEY derives
-/// through this same rule (`resolve_lake_env`; `run_build` defers its key derivation to
-/// `resolve_and_warm_after_build`, which comes back through it): a key cut
-/// from a raw relative spelling would be shared by every process resolving that spelling,
-/// while the stored VALUES are absolutized against each process's own cwd — a cross-cwd
-/// hit serving another directory's entries.
+/// The one project-dir front door. Every Lake-env entry and cache key derives from its
+/// result, so it must be absolute before anything is cached or served: a relative entry
+/// is checked against one dir and resolved by Lean against another. A relative dir is
+/// anchored on the caller-cwd base (fail closed with no base), then canonicalized when
+/// possible; keys derive through the same rule, so two cwds never share a key over
+/// different stored values.
 pub(crate) fn absolute_project_dir(project_dir: &Path) -> Result<PathBuf> {
-    // An EMPTY path names no project: canonicalize fails, it is not absolute, and
-    // `cwd.join("")` would silently adopt the cwd AS the project — under a
-    // trailing-separator key spelling no other resolve of that cwd shares.
+    // An empty path names no project: `cwd.join("")` would adopt the cwd as the project.
     anyhow::ensure!(
         !project_dir.as_os_str().is_empty(),
         "project dir is empty: no Lake environment can be resolved for it"
     );
-    // ONE anchor base per request (the `caller_env` rule): a RELATIVE dir joins the
-    // same base the request's caller LEAN_PATH entries anchor on — the scoped caller's
-    // cwd under a daemon serve, the process cwd in an ordinary process — and fails
-    // closed when there is none (an unscoped daemon). The join must come BEFORE
-    // `canonicalize`, which itself resolves a relative spelling against the PROCESS
-    // cwd: inside a daemon that would key the env from the daemon-side spelling while
-    // the same request's entries anchor on the caller's.
+    // One anchor base per request (the `caller_env` rule): the scoped caller's cwd under a
+    // daemon serve, the process cwd otherwise, none in an unscoped daemon. The join
+    // precedes `canonicalize`, which would resolve against the daemon's own cwd.
     let anchored: std::borrow::Cow<'_, Path> = if project_dir.is_absolute() {
         std::borrow::Cow::Borrowed(project_dir)
     } else {
-        // BOTH no-base shapes carry the naming context: an unscoped daemon reads
-        // Ok(None), and a deleted or unreadable process cwd reads Err — a bare `?` on
-        // the anchor would let that second error out without the "no absolute Lake
-        // env" line the callers and the fail-closed pin key on.
+        // Both no-base shapes (Ok(None), Err) carry the "no absolute Lake env" context.
         let base = crate::module_builder::default_lean_path_anchor_cwd()
             .and_then(|b| b.context("an unscoped daemon carries no caller cwd"))
             .with_context(|| {
@@ -99,24 +84,19 @@ pub(crate) fn absolute_project_dir(project_dir: &Path) -> Result<PathBuf> {
     };
     let p = match anchored.canonicalize() {
         Ok(p) => p,
-        // Absolute by construction either way: keep the uncanonicalized spelling, the
-        // old fallback for a dir that cannot be walked.
+        // Absolute either way: keep the uncanonicalized spelling of a dir that cannot be
+        // walked.
         Err(_) => anchored.into_owned(),
     };
     ensure_project_dir_representable(&p)?;
     Ok(p)
 }
 
-/// Fail UP FRONT on a project path that cannot be REPRESENTED as search-path entries —
-/// a `:` in the path itself, or non-UTF-8 bytes: EVERY entry a resolve builds derives
-/// from it, and both consumers split on `:` (Lean's `LEAN_PATH` and ld.so's
-/// `LD_LIBRARY_PATH` alike), so such a project can never import or load from its own build
-/// dirs — and without this check the failure surfaces far downstream as "must be absolute:
-/// `<fragment the user never wrote>`". `;` deliberately does NOT fail here: Lean tolerates
-/// it, so the project's `LEAN_PATH` entries stay servable, and only the `LD_LIBRARY_PATH`
-/// pushes drop such entries one by one with a warning (the lake-entry rule's per-variable
-/// separators). One caller: `absolute_project_dir`, the ONE project-dir front door the
-/// spawn and the remote builders all derive through.
+/// Fail up front on a project path that cannot be represented as search-path entries: a
+/// `:` in the path or non-UTF-8 bytes. Every entry derives from it and both consumers
+/// split on `:`, so such a project could never import or load from its own build dirs.
+/// `;` passes: Lean tolerates it, and only the `LD_LIBRARY_PATH` pushes drop such entries
+/// (the lake-entry rule's per-variable separators).
 fn ensure_project_dir_representable(p: &Path) -> Result<()> {
     anyhow::ensure!(
         !p.to_string_lossy().contains(':'),
@@ -125,11 +105,8 @@ fn ensure_project_dir_representable(p: &Path) -> Result<()> {
          project path without `:`",
         p.display()
     );
-    // The same up-front rule for non-UTF-8 bytes: EVERY search-path entry derives from
-    // the project dir, so a non-representable project dir would turn every declared dir
-    // under it into an absent-plus-unconvertible skip and the resolve would "succeed"
-    // toolchain-only with a lossy LEAN_SRC_PATH — works-until-built. Failing here keeps
-    // the declared-skip branch to package-level names, as designed.
+    // Non-UTF-8 bytes: no entry under the dir could be represented, and the declared-dir
+    // skip is meant for package-level names only.
     anyhow::ensure!(
         p.to_str().is_some(),
         "project dir `{}` is not valid UTF-8, and every LEAN_PATH and LD_LIBRARY_PATH \
@@ -140,30 +117,28 @@ fn ensure_project_dir_representable(p: &Path) -> Result<()> {
     Ok(())
 }
 
-/// TEST-ONLY since the identity probe moved to `spawn_and_serve_lake_env`: the raw spawn
-/// without a serve, for tests that pin the CACHE FORM itself (the contract lives on
-/// `spawn_lake_env_with_pairs`).
+/// Test-only: the raw spawn without a serve, for tests that pin the cache form itself
+/// (the contract lives on `spawn_lake_env_with_pairs`).
 #[cfg(test)]
 pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
     Ok(spawn_lake_env_with_pairs(project_dir)?.map)
 }
 
 /// A spawned map, the validated `(path, entry)` pairs its construction produced, and
-/// whether the result is CACHEABLE (false when a declared dir was skipped: the skip's
-/// warning promises the hard arm once the dir exists, and a persisted row's key never
-/// changes when it is fetched or built, so caching would silence the promise forever).
-/// Named fields, because `cacheable` is the FLIP of the collector's `skipped_declared` and
-/// a positional `bool` read would compile either way around.
+/// whether it may be persisted.
 struct SpawnedLakeEnv {
     map: HashMap<String, String>,
     pairs: Vec<(PathBuf, String)>,
+    /// False when a declared dir was skipped. The skip warning promises a hard failure
+    /// once the dir exists, and a persisted row's key does not change when the dir is
+    /// fetched or built, so such a spawn is served but never persisted: the next resolve
+    /// re-spawns and the hard arm runs.
     cacheable: bool,
 }
 
 impl SpawnedLakeEnv {
-    /// The spawn-side `ValidatedLakeEnv` producer: the spawn validated each `LEAN_PATH`
-    /// entry as it built `map` and `pairs` together, so the tie the type states holds by
-    /// construction. `cacheable` rides beside it for the fresh tier's persists.
+    /// The spawn-side `ValidatedLakeEnv` producer: `map` and `pairs` were built together,
+    /// so the tie holds by construction.
     fn into_validated(self) -> (ValidatedLakeEnv, bool) {
         (
             ValidatedLakeEnv {
@@ -175,30 +150,15 @@ impl SpawnedLakeEnv {
     }
 }
 
-/// Build a project's Lake env in its CACHE FORM: absolute, tool-derived entries only. This
-/// map (and so every SQLite row and shared-memory copy made from it) deliberately carries no
-/// per-process value — no caller `LEAN_PATH`, no inherited `LD_LIBRARY_PATH`. Nothing hands
-/// this map, a raw `get_lake_env` row or the shm JSON to a Lean process directly: a serve
-/// appends the per-process halves first, in the process that owns them. The `LEAN_PATH`
-/// entries are validated one by one as the map is built (`path_to_utf8_lean_path_entry` per
-/// entry, plus the absolute backstop at the end), and the validated `(path, entry)` pairs
-/// ride along for the resolver's fresh tier and `spawn_and_serve_lake_env`, which serve
-/// immediately and must not re-walk the disk the construction just checked. Private: the
-/// only caller that wants the map alone is the test-only raw spawn above.
+/// Build a project's Lake env in its cache form: absolute, tool-derived entries only, with
+/// no per-process value (no caller `LEAN_PATH`, no inherited `LD_LIBRARY_PATH`), so every
+/// row and shm copy made from it can be shared; a serve appends the per-process halves.
+/// `LEAN_PATH` entries are validated as the map is built, and the `(path, entry)` pairs
+/// ride along so the serve that follows never re-walks them.
 fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
-    // No caller read here: the spawn's output does not depend on the caller's LEAN_PATH
-    // (the serve folds that in), so the resolve's ONE caller read stays in the wrappers —
-    // read once per resolve, before any side effect, and acted on once. An out-of-resolver
-    // spawn (identity's probe) goes through `spawn_and_serve_lake_env`, which serves this
-    // construction's own validated pairs and propagates a bad caller value as the error
-    // it is.
-    // The project-dir rule runs FIRST (`absolute_project_dir`: anchor-join a relative dir
-    // onto the caller-cwd anchor, then canonicalize, then the `:` check), so the `:`
-    // refusal really is the front door and
-    // every step below — toolchain detection included — reads the ONE derived dir. A
-    // `detect_toolchain` or executable resolve over the RAW dir would detect a relative
-    // project's toolchain against the cwd spelling while the collect walks the derived
-    // one: two spellings of one project inside a single resolve.
+    // No caller read here: the spawn does not depend on the caller's LEAN_PATH, so the one
+    // caller read stays in the wrappers. Every step below, toolchain detection included,
+    // reads the one derived dir, so a relative project never has two spellings here.
     let canon_proj = absolute_project_dir(project_dir)?;
     let tc = detect_toolchain(&canon_proj);
     let tools = crate::module_builder::ToolchainExecutables::resolve(&canon_proj, &tc)?;
@@ -211,10 +171,8 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
     let tc_lib = tc_root.join("lib");
 
     let mut lean_path_parts = Vec::new();
-    // The collector validated each entry as it collected it (declared dirs fail hard with
-    // the real cause; scan-only strays are skipped with a warning), so the entry strings
-    // arrive ready and nothing re-walks the dirs here. A skipped DECLARED dir makes this
-    // whole spawn uncacheable (the fresh tier persists only cacheable spawns).
+    // The collector validated each entry as it collected it; a skipped declared dir makes
+    // the spawn uncacheable (`SpawnedLakeEnv::cacheable`).
     let (collected, skipped_declared) = collect_project_lean_lib_dirs_with_skips(&canon_proj)?;
     for (_, s) in collected {
         if !lean_path_parts.contains(&s) {
@@ -223,17 +181,12 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
     }
     let mut ld_parts = Vec::new();
     push_declared_ld(&mut ld_parts, &canon_proj.join(".lake/build/lib"));
-    // The manifest's DECLARED packages push BEFORE the scan of unlisted folders (the
-    // manifest is parsed again here for the LD side — the LEAN_PATH collector's own parse
-    // stays inside it), in the order the LEAN_PATH collector uses: the loader takes the
-    // FIRST directory that holds a name, so a stale unlisted folder (an old `lake update`
-    // leftover) carrying a same-named library must not shadow the declared dependency's —
-    // one resolve could otherwise take its `.olean`s from the declared package and the
-    // native library from the stray, the precompiled-module crash shape. The skip set
-    // still gives each dir exactly one disposition per variable (without it, a
-    // `;`-carrying DECLARED package drew two warnings for one hazard); the HARD failure
-    // for an unrepresentable declared package stays the LEAN_PATH side's, whose collect
-    // fires first.
+    // Declared packages push before the scan of unlisted folders, in the LEAN_PATH
+    // collector's order: the loader takes the first dir that holds a name, so a stale
+    // unlisted folder must not shadow a declared dependency's library (oleans from one,
+    // native code from the other). The skip set gives each dir one disposition per
+    // variable; the hard failure for an unrepresentable declared package stays the
+    // LEAN_PATH side's.
     let manifest_pkgs: Vec<_> = crate::module_builder::parse_lake_manifest(&canon_proj, false)
         .map(|(_, pkgs, _)| pkgs)
         .unwrap_or_default();
@@ -247,11 +200,8 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
             .canonicalize()
             .unwrap_or(mp.dir)
             .join(".lake/build/lib");
-        // NO existence gate, the LEAN_PATH side's rule in the crash-shape variable: a
-        // fresh-clone spawn would otherwise cache an LD_LIBRARY_PATH without the declared
-        // dependencies' lib dirs, and the post-build hit serves that row (the key does
-        // not change when the packages build). The loader ignores a nonexistent entry, so
-        // an unbuilt dir costs nothing and starts serving the moment it is built.
+        // No existence gate, as on the LEAN_PATH side: the key does not change when the
+        // packages build, and the loader ignores a nonexistent entry until it is built.
         push_declared_ld(&mut ld_parts, &pkg_lib);
     }
     let pkgs_dir = canon_proj.join(".lake").join("packages");
@@ -265,16 +215,10 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
             }
             let pkg_lib = pkg_dir.join(".lake/build/lib");
             if pkg_lib.is_dir() {
-                // A scan-only folder (not named by the manifest) must not break the
-                // resolve: an unrepresentable path is dropped with the once warning,
-                // through the SAME best-effort arm the declared pushes use
-                // (`checked_ld_dir_entry` — bytes-only plus the lake-entry rule, with
-                // the label naming the dropper), so the two cannot diverge. The LD rule
-                // stays DELIBERATELY weaker than the LEAN_PATH scan's symlink-chasing
-                // walk: the entry must be valid UTF-8 BYTES, but the loader resolves
-                // symlinks itself, so a validly NAMED dir symlinked into a non-UTF-8
-                // target stays usable here while the LEAN_PATH side drops it (the
-                // straylink phase pins both sides).
+                // A scan-only folder drops through the declared pushes' best-effort arm
+                // (`checked_ld_dir_entry`). The LD rule is deliberately weaker than the
+                // LEAN_PATH scan's: the loader resolves symlinks itself, so a valid name
+                // linked into a non-UTF-8 target stays usable here.
                 if let Some(s) = crate::module_builder::checked_ld_dir_entry(
                     &pkg_lib,
                     "the .lake/packages scan",
@@ -286,10 +230,8 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
             }
         }
     }
-    // The toolchain's LEAN_PATH entry is held to the same rule as every declared project
-    // entry: hard-fail with the toolchain dir named. Without this, a separator-carrying
-    // toolchain root sails past this push and only the end-of-spawn backstop catches it,
-    // with no word about where the entry came from.
+    // The toolchain's LEAN_PATH entry is held to the declared-entry rule, so a bad root
+    // fails here with the toolchain dir named.
     lean_path_parts.push(
         crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)
             .and_then(|s| checked_entry(s, "LEAN_PATH"))
@@ -302,11 +244,8 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
     );
     push_declared_ld(&mut ld_parts, &tc_lib_lean);
     push_declared_ld(&mut ld_parts, &tc_lib);
-    // The inherited LD_LIBRARY_PATH is deliberately NOT part of this map: the map is cached
-    // under the project's key, and an inherited value is per process. The serve half
-    // (`ValidatedLakeEnv::into_served`) appends the current process's filtered value on
-    // every serve, so the first caller's library path is never frozen into the cache and
-    // the drop warnings print for the process that owns the dropped entries.
+    // The inherited LD_LIBRARY_PATH is per process, so it stays out of the cached map;
+    // `ValidatedLakeEnv::into_served` appends it on every serve.
 
     let mut env_map = HashMap::new();
     env_map.insert("LEAN_PATH".to_string(), lean_path_parts.join(":"));
@@ -316,8 +255,7 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
     );
     env_map.insert("LD_LIBRARY_PATH".to_string(), ld_parts.join(":"));
     tools.apply_env(&mut env_map);
-    // Backstop for the absolute-entries contract above: nothing relative may leave this
-    // function, whatever source produced it, because callers cache this map as is. The pairs
+    // Backstop for the absolute-entries contract: callers cache this map as is. The pairs
     // collected here are the validated view the serve reuses.
     let mut pairs = Vec::new();
     for p in
@@ -341,12 +279,8 @@ fn spawn_lake_env_with_pairs(project_dir: &Path) -> Result<SpawnedLakeEnv> {
     })
 }
 
-/// Spawn a project's Lake env and serve it in one step, the serve fed by the spawn's OWN
-/// validated pairs: a generic serve of an arbitrary map would have to either trust its
-/// input or re-validate — re-walking the disk the construction just checked — because it
-/// could not know the map was a fresh spawn. This helper knows, so nothing is re-walked and
-/// nothing is trusted on assumption; a bad caller `LEAN_PATH` still propagates as the
-/// error it is.
+/// Spawn a project's Lake env and serve it from the spawn's own validated pairs, so nothing
+/// is re-walked or trusted on assumption; a bad caller `LEAN_PATH` propagates as an error.
 pub(crate) fn spawn_and_serve_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
     let (venv, _cacheable) = spawn_lake_env_with_pairs(project_dir)?.into_validated();
@@ -397,11 +331,8 @@ fn merge_caller_lean_path_entries(
     for s in tc_tail {
         push_unique(&mut merged, s);
     }
-    // The ONE map write, as the LAST step: every fallible step above has already run, so
-    // an error leaves the map byte-untouched. An `entry().or_default()` taken before the
-    // fallible caller loop would mint an empty `LEAN_PATH` into a keyless map on a failing
-    // serve — exactly the half-served state the untouched-map contract (a serve completes
-    // whole or not at all) promises cannot exist.
+    // The one map write, last: every fallible step has run, so an error leaves the map
+    // untouched (a serve completes whole or not at all).
     env_map.insert("LEAN_PATH".to_string(), merged.join(":"));
     Ok(())
 }
@@ -811,16 +742,11 @@ pub(crate) fn auto_hardlink_worktree_oleans_from_main_repo(project_dir: &Path) -
 }
 
 /// Validate a served Lake env's own `LEAN_PATH` entries and return them with the path each
-/// names. The invariants, each with its pinning test: every RESOLVER tier runs this before
-/// it serves, caller `LEAN_PATH` or not, since an entry can stop being usable after it was
-/// cached (the `cached_lake_env_heals_*` family pins the heals); the
-/// out-of-resolver spawn-then-serve path (`spawn_and_serve_lake_env`) never re-runs it,
-/// serving the spawn's own just-validated pairs instead; every entry must be
-/// absolute, so the raw string names the directory that was checked (the spawn's backstop
-/// and `check_cache_form`); and the disk check is one `canonicalize` on a built tree, with
-/// an unbuilt leaf going through `path_to_utf8_lean_path_entry` — existing ancestors
-/// canonicalized, symlink hops chased — so a DANGLING chain to a non-UTF-8 target fails on a
-/// hit too (`serving_a_lake_env_validates_without_a_toolchain`).
+/// names. Every resolver tier runs this before it serves, since an entry can stop being
+/// usable after it was cached; `spawn_and_serve_lake_env` serves the spawn's own pairs
+/// instead. Every entry must be absolute, so the raw string names the dir that was checked.
+/// A built entry is one `canonicalize`; an unbuilt leaf goes through
+/// `path_to_utf8_lean_path_entry`, so a dangling chain to a non-UTF-8 target fails too.
 pub(crate) fn validate_project_lean_path_entries(
     env_map: &HashMap<String, String>,
 ) -> Result<Vec<(PathBuf, String)>> {
@@ -836,11 +762,9 @@ pub(crate) fn validate_project_lean_path_entries(
                 "non-UTF8 LEAN_PATH is unsupported"
             );
             anyhow::ensure!(p.is_absolute(), "Lake env LEAN_PATH entry must be absolute");
-            // One rule for hits and misses: a built entry canonicalizes in one syscall, and
-            // an unbuilt leaf falls back to the spawn's own check, which canonicalizes every
-            // existing ancestor and chases symlink hops on the missing components — a string
-            // read of one hop's target is not enough, since a valid-UTF-8 link can point
-            // through further hops into a non-UTF-8 dir.
+            // One rule for hits and misses: a built entry canonicalizes, and an unbuilt leaf
+            // takes the spawn's check, which chases every symlink hop (a valid-UTF-8 link can
+            // point through further hops into a non-UTF-8 dir).
             match fs::canonicalize(&p) {
                 Ok(canon) => {
                     anyhow::ensure!(
@@ -866,14 +790,10 @@ pub(crate) fn validate_project_lean_path_entries(
     Ok(pairs)
 }
 
-/// Append the SERVING REQUEST's filtered inherited `LD_LIBRARY_PATH` to the env's
-/// tool-derived one — the scoped carry when one is installed, this process's environment
-/// otherwise. Serve time only: the map is cached per project while the inherited value is
-/// per request (`serve_appends_the_split_inherited_ld_value` pins both halves). WHICH
-/// value is read — the scoped carry first, None for a scope-less daemon, the process env
-/// last — and its dropped-value warning are `inherited_ld_library_path`'s one decision,
-/// shared with the module-compile builder
-/// (`daemon_and_scoped_serves_read_the_one_ld_decision` pins the three readings).
+/// Append the serving request's filtered inherited `LD_LIBRARY_PATH` to the env's
+/// tool-derived one, at serve time only: the map is cached per project, the inherited
+/// value is per request. Which value is read, and its drop warning, is
+/// `inherited_ld_library_path`'s one decision, shared with the module-compile builder.
 fn append_inherited_ld_library_path(env_map: &mut HashMap<String, String>) {
     let Some(orig) = crate::module_builder::inherited_ld_library_path() else {
         return;
@@ -897,12 +817,10 @@ fn append_inherited_ld_library_path(env_map: &mut HashMap<String, String>) {
     *entry = parts.join(":");
 }
 
-/// A Lake env whose `pairs` were produced by validating ITS `map` — the tie the serve
-/// half depends on, stated in the type instead of trusted across an open `(map, pairs)`
-/// argument pair that could combine one env's map with another's pairs. Only the two
-/// validation producers construct one (`validated_cache_form` for the cached tiers,
-/// `SpawnedLakeEnv::into_validated` for the fresh spawn), and the fields stay private to
-/// this module, so a serve of an unvalidated or mismatched pair does not compile.
+/// A Lake env whose `pairs` were produced by validating its own `map`, the tie the serve
+/// half depends on. Only the two validation producers construct one
+/// (`validated_cache_form`, `SpawnedLakeEnv::into_validated`) and the fields are private,
+/// so a serve of an unvalidated or mismatched pair does not compile.
 pub(crate) struct ValidatedLakeEnv {
     map: HashMap<String, String>,
     pairs: Vec<(PathBuf, String)>,
@@ -915,24 +833,18 @@ impl ValidatedLakeEnv {
         sanitize_toolchain_env(canon_dir, &mut self.map)
     }
 
-    /// The ONE serve half, consuming the proof: merge the caller's `LEAN_PATH` when one
-    /// is set (a no-op without caller entries), append the process's inherited
-    /// `LD_LIBRARY_PATH`, and apply this process's `LEAN_STACK_SIZE_KB`
-    /// (`apply_lean_stack_size`). Every server runs THIS body — the resolver tiers with
-    /// the pairs their own validation already produced (so a hit pays the LEAN_PATH walk
-    /// once, and a self-heal decision can sit between validation and this half), and the
-    /// out-of-resolver spawn-then-serve path (`spawn_and_serve_lake_env`) with the pairs
-    /// its own spawn produced — so no serve can drift from another by duplicating the
-    /// sequence. Consuming `self` also keeps a failed serve's map out of every caller's
-    /// hands: the caller gets a fully served map or an error, never a half-mutated one.
+    /// The one serve half, consuming the proof: merge the caller's `LEAN_PATH`, append the
+    /// inherited `LD_LIBRARY_PATH`, and apply `LEAN_STACK_SIZE_KB`. Every server runs this
+    /// body, so no two serves can drift. Consuming `self` means a caller gets a fully
+    /// served map or an error, never a half-mutated one.
     pub(crate) fn into_served(mut self, caller_lp: Option<&str>) -> Result<HashMap<String, String>> {
         serve_env_in_place(&mut self.map, &self.pairs, caller_lp)?;
         Ok(self.map)
     }
 }
 
-/// The serve body `into_served` runs (private; the whole-or-nothing pin drives it through
-/// the test shim below, since a consuming serve leaves no map to inspect after a failure).
+/// The serve body `into_served` runs; tests drive it through the shim below, since a
+/// consuming serve leaves no map to inspect after a failure.
 fn serve_env_in_place(
     env_map: &mut HashMap<String, String>,
     pairs: &[(PathBuf, String)],
@@ -944,10 +856,9 @@ fn serve_env_in_place(
     Ok(())
 }
 
-/// Test-only drive of the serve body over an UNTIED `(map, pairs)` pair: the serve-half
-/// pins feed it hand-built maps (a keyless map, empty pairs, a deliberately bad caller
-/// value) to exercise the body's OWN refusals and its whole-or-nothing contract — inputs
-/// the two production constructors can never produce.
+/// Test-only drive of the serve body over an untied `(map, pairs)` pair, for hand-built
+/// inputs the production constructors never produce (a keyless map, empty pairs, a bad
+/// caller value).
 #[cfg(test)]
 pub(crate) fn finish_serve_untied(
     env_map: &mut HashMap<String, String>,
@@ -957,13 +868,9 @@ pub(crate) fn finish_serve_untied(
     serve_env_in_place(env_map, pairs, caller_lp)
 }
 
-/// `LEAN_STACK_SIZE_KB` is per process — a user's stack-overflow override — so it is applied
-/// at serve time and never cached: a cached copy would freeze whichever process spawned
-/// first and ignore a later override until the epoch moved. The unconditional insert also overrides
-/// anything an older row might carry. Whose value — the served caller's carried one under a
-/// scoped env, this process's otherwise — is `resolved_lean_stack_size_kb`'s one decision,
-/// like the library path's. Pinned by
-/// `resolve_or_share_caches_the_raw_env_not_the_caller_merged_one`.
+/// `LEAN_STACK_SIZE_KB` is a per-process override, so it is applied at serve time and never
+/// cached; the unconditional insert also overrides any stale row value. Whose value is
+/// `resolved_lean_stack_size_kb`'s one decision.
 fn apply_lean_stack_size(env_map: &mut HashMap<String, String>) {
     env_map.insert(
         "LEAN_STACK_SIZE_KB".to_string(),
@@ -971,11 +878,9 @@ fn apply_lean_stack_size(env_map: &mut HashMap<String, String>) {
     );
 }
 
-/// A raw `lake_env_cache` row in its CACHE FORM (`spawn_lake_env_with_pairs`'s doc): absolute,
-/// tool-derived entries only, no per-process value. The map inside is private to this
-/// module, so a row can become a process env only through the resolver's
-/// validate-sanitize-serve pipeline — the compiler holds the contract the docs state. The
-/// narrow accessors hand out single facts, never the map.
+/// A raw `lake_env_cache` row in its cache form (`spawn_lake_env_with_pairs`). The map is
+/// private to this module, so a row becomes a process env only through the resolver's
+/// validate-sanitize-serve pipeline; the accessors hand out single facts, never the map.
 pub(crate) struct CachedLakeEnvRow {
     map: HashMap<String, String>,
     /// The row's `env_json` column byte for byte, so a heal deletes exactly the row it
@@ -985,18 +890,14 @@ pub(crate) struct CachedLakeEnvRow {
 }
 
 impl CachedLakeEnvRow {
-    /// Wrap a deserialized row. Built by `get_lake_env`'s read; the constructor is
-    /// `pub(crate)` only so db.rs can call it across the module boundary — nothing else has
-    /// a reason to, and constructing one grants nothing, since the map inside stays private
-    /// to this module.
+    /// Wrap a deserialized row (`get_lake_env`'s read). `pub(crate)` only for db.rs;
+    /// constructing one grants nothing, since the map stays private.
     pub(crate) fn from_cache(map: HashMap<String, String>, raw_json: String) -> Self {
         Self { map, raw_json }
     }
-    /// The row's own `LEAN_PATH` string, for building a remote lean path from a warm cache
-    /// without a spawn. One string leaves; the map does not — and only from a row that
-    /// passes `check_cache_form`, so the one read that skips the resolver cannot hand a
-    /// relative cached entry to the remote path builder (which anchors relative entries
-    /// against the cwd). A failing row reads as no cache; the next resolve heals it.
+    /// The row's own `LEAN_PATH` string, for a remote lean path from a warm cache without a
+    /// spawn, and only from a row that passes `check_cache_form`, so no relative cached
+    /// entry reaches the remote builder. A failing row reads as no cache.
     pub(crate) fn cache_form_lean_path(&self) -> Option<&str> {
         check_cache_form(&self.map).ok()?;
         self.map.get("LEAN_PATH").map(String::as_str)
@@ -1008,31 +909,12 @@ impl CachedLakeEnvRow {
     }
 }
 
-/// The cache-form string rule, in one place: the three path-list variables are PRESENT,
-/// `LEAN_PATH` and `LEAN_SRC_PATH` are non-empty, and every entry of each is absolute and
-/// NUL-free. The presence half mirrors the spawn, which inserts all three unconditionally
-/// (`spawn_lake_env_with_pairs` joins each part list, empty or not), so a row missing one —
-/// a foreign or truncated row; `{}` deserializes fine — is not a spawn product
-/// and HEALS instead of serving: without the requirement,
-/// `validate_project_lean_path_entries` returns Ok on a missing `LEAN_PATH` and the SQLite
-/// tier serves the keyless row as a hit forever (nothing ever fails, so the heal never
-/// fires), while the shared-memory tier skips empty maps — exactly the one-tier-accepts-
-/// what-another-rejects churn this check exists to end. The fresh spawn, the shared-memory
-/// promote and the SQLite hit all run it, so the cache form's guarantee comes from this
-/// check, not from how a map was built. Pinned by `cached_lake_env_heals_a_relative_lean_path_entry`
-/// and `cached_lake_env_heals_keyless_empty_and_empty_element_rows`.
-/// The exact key set `spawn_lake_env_with_pairs` produces — the cache form's keys:
-/// the three search-path variables plus `ToolchainExecutables::apply_env`'s tool
-/// pins. A row carrying any OTHER key heals like a keyless one: `check_cache_form` is
-/// the one gate between a (shared-memory or SQLite) row and the env that runs Lean, and
-/// the serve-side sanitize/apply overwrite only their OWN keys, so a tolerated
-/// foreign key (an injected `LD_PRELOAD`; a stale serve-time `LEAN_STACK_SIZE_KB`
-/// an older version persisted) would ride the served env untouched. The staging
-/// namespace is verified-private (0700, euid-owned, non-symlink), so this is the
-/// belt behind that wall, not the wall. The toolchain-free drift test
-/// (`cache_form_keys_match_the_spawn_inserts`) pins this list to `apply_env`'s real
-/// inserts: a key `apply_env` gains that this list lacks would otherwise turn every
-/// FRESH resolve into a hard cache-form error, not a cache skip.
+/// The exact key set `spawn_lake_env_with_pairs` produces: the three search-path variables
+/// plus `ToolchainExecutables::apply_env`'s tool pins. A row carrying any other key heals
+/// like a keyless one, since the serve-side sanitize/apply overwrite only their own keys
+/// and a foreign key (an injected `LD_PRELOAD`) would ride the served env. This is the
+/// belt behind the verified-private staging namespace. A key `apply_env` gains that this
+/// list lacks turns every fresh resolve into a hard cache-form error.
 const CACHE_FORM_KEYS: [&str; 7] = [
     "LEAN_PATH",
     "LEAN_SRC_PATH",
@@ -1043,6 +925,12 @@ const CACHE_FORM_KEYS: [&str; 7] = [
     "LEANC",
 ];
 
+/// The cache-form string rule, in one place: only `CACHE_FORM_KEYS`, the three path-list
+/// variables present, `LEAN_PATH` and `LEAN_SRC_PATH` non-empty, every entry absolute and
+/// NUL-free. Presence mirrors the spawn, which inserts all three unconditionally, so a
+/// foreign or truncated row heals instead of serving as a hit. The fresh spawn, the shm
+/// promote and the SQLite hit all run it, so the cache form's guarantee comes from this
+/// check, not from how a map was built.
 fn check_cache_form(map: &HashMap<String, String>) -> Result<()> {
     for k in map.keys() {
         if !CACHE_FORM_KEYS.contains(&k.as_str()) {
@@ -1054,12 +942,10 @@ fn check_cache_form(map: &HashMap<String, String>) -> Result<()> {
             format!("Lake env cache form is missing `{var}`, which every spawn inserts")
         })?;
         if v.is_empty() {
-            // A PRESENT, EMPTY `LD_LIBRARY_PATH` is a legitimate spawn product: its
-            // spawn-side entries are drop-with-warning (`checked_ld_dir_entry`), so a
-            // project whose every candidate dir drops spawns one (the `;`-project test
-            // pins the shape). The other two cannot spawn empty — `LEAN_PATH` hard-fails
-            // before its join, `LEAN_SRC_PATH` carries a literal `:` — so empty in
-            // either is corruption.
+            // A present, empty `LD_LIBRARY_PATH` is a legitimate spawn product: its entries
+            // are drop-with-warning (`checked_ld_dir_entry`), so a project whose every
+            // candidate dir drops spawns one. `LEAN_PATH` hard-fails before its join and
+            // `LEAN_SRC_PATH` carries a literal `:`, so empty in either is corruption.
             if var == "LD_LIBRARY_PATH" {
                 continue;
             }
@@ -1079,10 +965,9 @@ fn check_cache_form(map: &HashMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-/// A map PROVEN to be in the cache form, the only thing `put_lake_env` accepts: the one real
-/// constructor runs `check_cache_form` and is private to this module, so no caller can
-/// persist a served or hand-built map under a project's key — the write side of the
-/// cache-form contract, enforced the way `CachedLakeEnvRow` enforces the read side.
+/// A map proven to be in the cache form, the only thing `put_lake_env` accepts: the one
+/// real constructor runs `check_cache_form` and is private, so no caller can persist a
+/// served or hand-built map (the write side of `CachedLakeEnvRow`'s contract).
 pub(crate) struct CacheFormLakeEnv(HashMap<String, String>);
 
 impl CacheFormLakeEnv {
@@ -1101,9 +986,8 @@ impl CacheFormLakeEnv {
     }
 }
 
-/// The staging filename of a project's shared Lake-env copy — the ONE place the format
-/// lives. The tests that remove or inspect the copy use this too, so a rename here cannot
-/// silently strand their cleanups on a stale name.
+/// The staging filename of a project's shared Lake-env copy, the one place the format
+/// lives (tests use it too).
 pub(crate) fn lake_env_shm_path(store: &TurboStore, key: &str) -> PathBuf {
     store.fast_staging_dir().join(format!(
         "lake_env_v2_{}_{}.json",
@@ -1113,12 +997,9 @@ pub(crate) fn lake_env_shm_path(store: &TurboStore, key: &str) -> PathBuf {
 }
 
 /// One validated read for both cached tiers, and their `ValidatedLakeEnv` producer: the
-/// cheap string rule first (`CacheFormLakeEnv::checked`, which runs `check_cache_form`
-/// and wraps a persistable copy), then the canonicalizing `LEAN_PATH` walk, whose pairs
-/// come back TIED to the map they were walked from. Both tiers accept or discard a
-/// candidate map on the same checks in the same order and with the same error text; the
-/// SQLite tier drops the returned cache-form copy (one map clone, the price of sharing
-/// the rule), the shm tier persists it.
+/// cheap string rule first (`CacheFormLakeEnv::checked`), then the canonicalizing
+/// `LEAN_PATH` walk, whose pairs come back tied to the map. Both tiers accept or discard
+/// on the same checks; the shm tier persists the returned copy, the SQLite tier drops it.
 fn validated_cache_form(
     map: HashMap<String, String>,
 ) -> Result<(ValidatedLakeEnv, CacheFormLakeEnv)> {
@@ -1128,22 +1009,17 @@ fn validated_cache_form(
 }
 
 /// The three-tier resolve both public resolvers share: the SQLite `lake_env_cache` row, the
-/// shared-memory copy, then a fresh spawn (a hit is a row read plus the revalidation —
-/// `check_cache_form` and one canonicalizing walk per `LEAN_PATH` entry — so cheap, not
-/// free). Every tier validates before it serves, nothing persists unvalidated, and an
-/// invalid cached row or shm file is discarded with a warning so the resolve falls through
-/// (self-healing; the fresh spawn's own validation is the floor the healing falls back to,
-/// so a project that really is bad still fails closed). The map returned is SERVED — the
-/// caller's `LEAN_PATH` merged, the process's inherited `LD_LIBRARY_PATH` appended — while
-/// what persists is always the raw cache form (`spawn_lake_env_with_pairs`'s doc). The bool is "the
-/// SQLite tier answered", `resolve_lake_env`'s public hit flag.
+/// shared-memory copy, then a fresh spawn. Every tier validates before it serves, nothing
+/// persists unvalidated, and an invalid row or shm file is discarded with a warning so the
+/// resolve falls through to the spawn, whose own validation is the floor. The returned map
+/// is served; what persists is always the raw cache form. The bool is "the SQLite tier
+/// answered", `resolve_lake_env`'s public hit flag.
 fn resolve_env_tiers(
     store: &TurboStore,
     canon_dir: &Path,
     key: &str,
-    // One caller read per resolve, made by the WRAPPER before any side effect: a resolve
-    // that will refuse on a bad caller LEAN_PATH must refuse before it mutates anything
-    // (resolve_lake_env hardlinks worktree oleans before the tiers run).
+    // Read once by the wrapper before any side effect, so a bad caller LEAN_PATH refuses
+    // before anything is mutated.
     caller_lp: Option<&str>,
 ) -> Result<(HashMap<String, String>, bool)> {
     let shm_env_path = lake_env_shm_path(store, key);
@@ -1160,9 +1036,7 @@ fn resolve_env_tiers(
             }
             Err(e) => {
                 // Self-healing: a row that stopped validating is discarded and the resolve
-                // falls through to the shm copy or a fresh spawn, which fails closed by
-                // itself when the project really is bad. Without this, such a row is a
-                // permanent failure until someone clears the store by hand.
+                // falls through.
                 eprintln!(
                     "[turbo-lean] warning: discarding an invalid cached Lake env for `{}`: {e:#}",
                     canon_dir.display()
@@ -1175,12 +1049,8 @@ fn resolve_env_tiers(
     if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&shm_env_path) {
         if let Ok(env_map) = serde_json::from_slice::<HashMap<String, String>>(&bytes) {
             if !env_map.is_empty() {
-                // Validated BEFORE the SQLite copy: a bad shm file must not become a SQLite
-                // row. The same shared read as the SQLite tier: the cheap string rule first,
-                // then the LEAN_PATH walk. What persists is the raw map; the caller merge
-                // and the inherited append are per process. The read rides upstream's
-                // nofollow staging read, so a symlink planted at the shm name is never
-                // followed (their hardening, folded into the one tier read).
+                // Validated before the SQLite copy, so a bad shm file never becomes a row.
+                // The nofollow staging read never follows a symlink planted at the shm name.
                 match validated_cache_form(env_map) {
                     Ok((mut venv, cache_copy)) => {
                         let _ = store.put_lake_env(key, &cache_copy);
@@ -1192,11 +1062,9 @@ fn resolve_env_tiers(
                             "[turbo-lean] warning: discarding an invalid shared-memory Lake env for `{}`: {e:#}",
                             canon_dir.display()
                         );
-                        // This remove accepts the lost-fresh-copy race on purpose: a
-                        // byte-compare before it would reopen the same check-then-act window
-                        // (a file has no atomic compare-and-unlink), the cost of losing a
-                        // concurrent writer's fresh copy is one extra spawn, and the durable
-                        // tier's delete carries the real compare (delete_lake_env).
+                        // Accepts the lost-fresh-copy race on purpose: a file has no atomic
+                        // compare-and-unlink, losing a concurrent fresh copy costs one spawn,
+                        // and the durable tier's delete carries the real compare.
                         let _ = fs::remove_file(&shm_env_path);
                     }
                 }
@@ -1204,21 +1072,11 @@ fn resolve_env_tiers(
         }
     }
 
-    // Spawn output is validated entry by entry as the map is built — the same checks the
-    // hit-time validator runs — and the validated pairs come back with it, so nothing
-    // re-walks the disk before the persist. A failure in the spawn is final: it is the floor
-    // the healing above falls back to. The map is never empty (the spawn inserts its
-    // variables unconditionally), and the cache-form re-check gates BOTH persists — the shm
-    // copy is serialized from the checked map — so nothing reaches either store unvalidated,
-    // and the resolve fails outright if the spawn ever breaks its own absolute contract.
+    // A spawn failure is final: it is the floor the healing above falls back to. The
+    // cache-form re-check gates both persists, so nothing reaches either store unvalidated.
     let spawned = spawn_lake_env_with_pairs(canon_dir)?;
     let cache_copy = CacheFormLakeEnv::checked(&spawned.map)?;
-    // A spawn that SKIPPED a declared dir is served but NEVER persisted (neither store):
-    // the skip's warning promises the hard arm "once it exists", and this key (build
-    // epoch + project dir + config bytes) does not change when the dir is fetched or
-    // built while the row would serve first — so a persisted skip would freeze into a
-    // silent unknown-module failure instead of the named refusal. Un-persisted, the next
-    // resolve re-spawns and the hard arm really runs.
+    // Served but never persisted when uncacheable (`SpawnedLakeEnv::cacheable`).
     if spawned.cacheable {
         if let Ok(bytes) = serde_json::to_vec(cache_copy.as_map()) {
             let _ = crate::shm_cache::atomic_write_shm(&shm_env_path, &bytes);
@@ -1237,12 +1095,10 @@ pub(crate) fn resolve_lake_env(
     store: &TurboStore,
     project_dir: &Path,
 ) -> Result<(HashMap<String, String>, bool)> {
-    // The caller read comes FIRST: it is the resolve's one refusal that depends on nothing
-    // on disk, and the hardlink below mutates the worktree, so refuse-before-mutate.
+    // The caller read comes first: the hardlink below mutates the worktree, so the one
+    // refusal that depends on nothing on disk runs before it.
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
-    // The key anchor derives through the SAME rule as every stored value
-    // (`absolute_project_dir`, whose doc holds the cross-cwd hazard a raw relative key
-    // spelling would open).
+    // The key derives through the same rule as every stored value (`absolute_project_dir`).
     let canon_dir = absolute_project_dir(project_dir)?;
     let _ = auto_hardlink_worktree_oleans_from_main_repo(&canon_dir);
     let project_key = TurboStore::compute_lake_env_key(&canon_dir);
@@ -1250,19 +1106,15 @@ pub(crate) fn resolve_lake_env(
 }
 
 /// The shared-key resolve for callers that bring their own cache key. It answers the map
-/// alone: a spawn always produces a non-empty map, so there is no empty case to
-/// represent, and the tiers' hit flag has no production reader on this path — tests pin
-/// tier behavior through the stores and the served maps.
+/// alone: the tiers' hit flag has no reader on this path.
 pub(crate) fn resolve_or_share_lake_env(
     store: &TurboStore,
     canon_dir: &Path,
     env_key: &str,
 ) -> Result<HashMap<String, String>> {
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
-    // Every entry point derives the dir it hands the tiers (`absolute_project_dir`), this
-    // one included: the KEY is the caller's own, but the dir names heal warnings, anchors
-    // the toolchain sanitize and feeds the validators, so a raw relative spelling here
-    // would re-open the two-spellings-of-one-project hazard the front door closed.
+    // The key is the caller's own, but the dir still derives through the front door: it
+    // names heal warnings, anchors the toolchain sanitize and feeds the validators.
     let canon_dir = absolute_project_dir(canon_dir)?;
     Ok(resolve_env_tiers(store, &canon_dir, env_key, caller_lp.as_deref())?.0)
 }
@@ -1283,27 +1135,21 @@ pub(super) fn sanitize_toolchain_env(project: &Path, env: &mut HashMap<String, S
     Ok(())
 }
 
-/// The project's lean-lib dirs with their validated `LEAN_PATH` entry strings, validated
-/// HERE — once, as each dir is collected — so neither consumer (the spawn's collect loop,
-/// the remote builder) re-walks the disk the collection just checked. The declared-dir
-/// rule is a three-way split: a DECLARED dir (the project's own and manifest packages)
-/// that EXISTS fails hard with the real cause when the lake-entry rule rejects its
-/// entry; an ABSENT declared dir whose entry fails the rule is skipped with a
-/// once-per-path warning and marks the spawn uncacheable, so the hard arm really runs
-/// once the dir is built; an absent declared dir that converts fine still validates
-/// (the walk tolerates missing paths). A scan-only stray is skipped with a warning,
-/// and the remote builder's exists-filter stays its own.
+/// The project's lean-lib dirs with their `LEAN_PATH` entry strings, validated once as each
+/// dir is collected so no consumer re-walks them. A declared dir (the project's own and
+/// manifest packages) that exists fails hard when the lake-entry rule rejects its entry;
+/// an absent one whose entry fails the rule is skipped with a warning and marks the spawn
+/// uncacheable (`SpawnedLakeEnv::cacheable`); an absent one that converts is kept. A
+/// scan-only stray is skipped with a warning.
 pub(crate) fn collect_project_lean_lib_dirs(
     project_dir: &Path,
 ) -> Result<Vec<(PathBuf, String)>> {
     Ok(collect_project_lean_lib_dirs_with_skips(project_dir)?.0)
 }
 
-/// `collect_project_lean_lib_dirs` plus whether any DECLARED dir was SKIPPED (absent with
-/// a name the entry rule rejects): the spawn must not cache such a collect — the skip
-/// warning promises the hard arm "once it exists", and a cached row's key never changes
-/// when the dir is fetched or built — while the serving consumers (the remote path, the
-/// hash resolver) do not care, since they filter on existence themselves.
+/// `collect_project_lean_lib_dirs` plus whether any declared dir was skipped: the spawn's
+/// `cacheable` flag reads it, while the remote path and the hash resolver filter on
+/// existence themselves.
 pub(crate) fn collect_project_lean_lib_dirs_with_skips(
     project_dir: &Path,
 ) -> Result<(Vec<(PathBuf, String)>, bool)> {
@@ -1311,14 +1157,9 @@ pub(crate) fn collect_project_lean_lib_dirs_with_skips(
     if project_dir.as_os_str().is_empty() {
         return Ok((Vec::new(), skipped_declared));
     }
-    // The collector is an ENTRY POINT in its own right (the olean-hash resolver passes
-    // its raw project dir straight in), so it anchors through the one project-dir front
-    // door itself: a relative or unrepresentable dir fails HERE with the real cause,
-    // instead of every declared dir under it failing the entry rule one by one — which
-    // read as absent-skips with a misleading "fails hard once it exists" warning, and
-    // degraded the hash resolver over a spelling the up-front rule already names. For
-    // the spawn and the remote builder, which derive through the front door before
-    // calling in, this re-anchor is a no-op.
+    // An entry point in its own right (the olean-hash resolver passes its raw dir), so it
+    // derives through the front door itself and a bad project dir fails here with the
+    // real cause; for callers that already derived it, this is a no-op.
     let project_dir = &absolute_project_dir(project_dir)?;
     let mut dirs = Vec::new();
     let root_pkg = crate::module_builder::resolve_package_config(project_dir, false).ok();
@@ -1390,11 +1231,8 @@ fn checked_entry(s: String, var: &str) -> Result<String> {
     }
 }
 
-/// Push a DECLARED dir's `LEAN_PATH` entry: a declared dependency the rule rejects is a
-/// real error and fails the resolve with the cause up front, instead of surfacing far
-/// downstream as "must be absolute: `<fragment the user never wrote>`" (a legal-on-Linux
-/// `we:ird` package dir would otherwise join into the variable and split back out as
-/// fragments).
+/// Push a declared dir's `LEAN_PATH` entry: an existing declared dir the rule rejects fails
+/// the resolve with the cause (a `we:ird` package dir would otherwise split into fragments).
 fn push_declared_lean(
     dirs: &mut Vec<(PathBuf, String)>,
     p: PathBuf,
@@ -1403,29 +1241,21 @@ fn push_declared_lean(
     if dirs.iter().any(|(d, _)| *d == p) {
         return Ok(());
     }
-    // An ABSENT declared dir whose name passes the rule is still PUSHED: the spawn's map
-    // is CACHED under a key (build epoch + project dir + config bytes) that does not
-    // change when the project builds, and `resolve_or_share_lake_env` serves the cached
-    // row first, so a row spawned on a fresh clone would otherwise freeze a
-    // toolchain-only `LEAN_PATH` — every entry of which keeps validating — until the
-    // lakefile changes. The consumers that serve a project AS IT STANDS (the remote path
-    // and the olean-hash resolver) filter on existence themselves, so an unbuilt entry
-    // costs them nothing. Only an absent dir whose NAME fails the rule is skipped, with
-    // the once-per-path warning: it serves nobody until it exists, and the moment it is
-    // built the hard arm below names it as the real, serving misconfiguration it then is.
+    // An absent declared dir whose name passes the rule is still pushed: the cache key does
+    // not change when the project builds, so a fresh-clone row must already carry it
+    // (existence-filtering consumers drop it themselves). Only an absent dir whose name
+    // fails the rule is skipped, with a warning.
     let conv = crate::module_builder::path_to_utf8_lean_path_entry(&p)
         .and_then(|s| checked_entry(s, "LEAN_PATH"));
     let s = match conv {
         Ok(s) => s,
         Err(e) if !p.is_dir() => {
-            // Only PACKAGE-level names reach this skip: the project dir itself is
-            // checked up front (`ensure_project_dir_representable`, `:` and non-UTF-8).
+            // Two routes reach this skip: a package name, and the root config's own
+            // `buildDir`/`leanLibDir`. The project dir itself is checked up front
+            // (`ensure_project_dir_representable`).
             warn_declared_absent_skip_once(&p, &e);
-            // The warning's "fails hard once it exists" promise is kept by the
-            // uncacheable-spawn gate: the
-            // spawn that skipped is served but never persisted (`skipped_declared`), so
-            // the next resolve re-spawns and the hard arm below really runs when the dir
-            // appears — a cached row's key would not change on the fetch or build.
+            // Keeps the warning's "fails hard once it exists" promise
+            // (`SpawnedLakeEnv::cacheable`).
             *skipped_declared = true;
             return Ok(());
         }
@@ -1438,14 +1268,11 @@ fn push_declared_lean(
     Ok(())
 }
 
-/// Push a DECLARED (project, manifest or toolchain) `LD_LIBRARY_PATH` entry through the
-/// shared best-effort arm (`checked_ld_dir_entry`): an entry the rule rejects, OR a path
-/// that cannot become a UTF-8 entry at all, is DROPPED with the once-per-path warning
-/// instead of failing the resolve — the hard failure for an unrepresentable declared
-/// package stays the LEAN_PATH side's, whose collect fires first; the library path is
-/// best-effort augmentation on BOTH the existing and the absent dir. `;` is the live rule
-/// case: legal in a Linux path, a separator to ld.so, and no reason to lose the whole
-/// resolve over.
+/// Push a declared (project, manifest or toolchain) `LD_LIBRARY_PATH` entry through the
+/// best-effort arm (`checked_ld_dir_entry`): an entry the rule rejects, or one that cannot
+/// become UTF-8, drops with a warning. The hard failure for an unrepresentable declared
+/// package stays the LEAN_PATH side's; `;` is the live case (legal in a path, a separator
+/// to ld.so).
 fn push_declared_ld(ld_parts: &mut Vec<String>, dir: &Path) {
     if let Some(s) = crate::module_builder::checked_ld_dir_entry(dir, "a Lake env") {
         if !ld_parts.contains(&s) {
@@ -1454,11 +1281,8 @@ fn push_declared_ld(ld_parts: &mut Vec<String>, dir: &Path) {
     }
 }
 
-/// A scanned `.lake/packages` dir that was skipped: the skip's cause is the check's own
-/// error, not always a non-UTF-8 name, so the message carries it instead of asserting one
-/// cause. Once per PATH per process — the scan runs in the spawn's collectors and again on
-/// every remote-path build, so an unconditional eprintln repeats per dir per resolve — in
-/// its OWN latch, so no other warning family can suppress it for the same dir.
+/// A scanned `.lake/packages` dir that was skipped, with the check's own error as the
+/// cause. Once per path per process (the scan runs on every resolve), in its own latch.
 fn warn_scan_skip_once(lib: &Path, e: &anyhow::Error) {
     static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
     if WARNED.first_time(format!("{:?}", lib.as_os_str()), "scan-skip") {
@@ -1469,11 +1293,9 @@ fn warn_scan_skip_once(lib: &Path, e: &anyhow::Error) {
     }
 }
 
-/// A DECLARED dir that is ABSENT and whose name fails the entry rule is skipped with a
-/// warning rather than failing the collect: it serves no consumer until it exists, and once
-/// built it takes `push_declared_lean`'s hard arm on the next spawn, which names it as the
-/// real misconfiguration it has become — a spawn that skipped is never persisted, so that
-/// next spawn really happens. Once per path, in its own latch.
+/// An absent declared dir whose name fails the entry rule: skipped with a warning, since it
+/// serves no consumer until it exists; once built it takes `push_declared_lean`'s hard arm.
+/// Once per path, in its own latch.
 fn warn_declared_absent_skip_once(dir: &Path, e: &anyhow::Error) {
     static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
     if WARNED.first_time(format!("{:?}", dir.as_os_str()), "declared-absent-skip") {
@@ -1484,14 +1306,10 @@ fn warn_declared_absent_skip_once(dir: &Path, e: &anyhow::Error) {
     }
 }
 
-/// A dir found only by SCANNING `.lake/packages` (not named by the manifest) is skipped with
-/// a warning when it fails THE SAME check the spawn runs on every pushed entry
-/// (`path_to_utf8_lean_path_entry` — the path's own bytes, plus every ancestor and symlink
-/// hop canonicalized — then the lake-entry rule): a leftover folder is not necessarily a
-/// dependency, and a declared push fails hard on the same shapes, so pushing anything the
-/// checks would refuse — a non-UTF-8 NAME, a valid name symlinked into a non-UTF-8 dir, a
-/// separator-carrying name alike — would let one stray dir break every resolve. The
-/// validated entry string is KEPT with the dir, so the consumers never walk the path again.
+/// A dir found only by scanning `.lake/packages` is skipped with a warning when it fails the
+/// spawn's entry check (`path_to_utf8_lean_path_entry`, then the lake-entry rule): a leftover
+/// folder is not necessarily a dependency, so one stray must not break every resolve. The
+/// validated entry string is kept with the dir.
 fn push_scanned_lean(dirs: &mut Vec<(PathBuf, String)>, lib: PathBuf) {
     if dirs.iter().any(|(d, _)| *d == lib) {
         return;
@@ -1518,13 +1336,8 @@ fn try_resolve_remote_lean_path_impl(
     canon_dir: &Path,
     env_lean_path: Option<&str>,
 ) -> Result<String> {
-    // The same up-front project-dir rule the spawn's front door runs — the WHOLE rule
-    // (`absolute_project_dir`), not only its `:` check: this builder's daemon-arm caller
-    // (`main.rs`'s eval dispatch) hands it a dir that never passed through the rule, so a
-    // relative dir would otherwise walk the project scan and build the path's entries from
-    // the raw spelling while every other resolver works on the derived one, and a
-    // `:`-carrying project would surface far downstream as a fragment error on an entry
-    // the user never wrote.
+    // The front door again: the daemon-arm caller (`main.rs`'s eval dispatch) hands in a
+    // dir that never passed through it.
     let canon_dir = &absolute_project_dir(canon_dir)?;
     let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
     let mut parts = Vec::new();
@@ -1544,11 +1357,9 @@ fn try_resolve_remote_lean_path_impl(
         }
         Ok(())
     };
-    // The anchor base is read ONCE and tolerantly, the merge's shape: `anchor_lean_path_entry`
-    // re-reads it per entry and PROPAGATES a deleted cwd, which failed this whole build — and
-    // so sentinelled the remote path — for a list of entries that are all absolute and never
-    // touch the base (a cached row's are, by its form). A RELATIVE entry under an unreadable
-    // cwd still fails, inside the anchor, which is the one case the base is for.
+    // The anchor base is read once and tolerantly, as in the merge: all-absolute entries
+    // never need it, and a relative entry under an unreadable cwd still fails inside the
+    // anchor.
     let anchor_base = crate::module_builder::default_lean_path_anchor_cwd()
         .ok()
         .flatten();
@@ -1564,16 +1375,10 @@ fn try_resolve_remote_lean_path_impl(
         }
         Ok(())
     };
-    // The two sources deliberately SPLIT on existence: CALLER entries push with the
-    // existence requirement (the drop filter — a caller path that is not a dir is noise),
-    // while a CACHED ROW's entries push verbatim, because the row carries a
-    // declared-but-unbuilt lib dir by design (the fresh-clone rule: the cache key never
-    // changes when the project builds, so the spawn keeps the dir and the warm serve must
-    // not re-filter away what the spawn deliberately kept —
-    // `fresh_clone_spawn_caches_the_unbuilt_project_lib_dir` pins the row half). The COLD
-    // remote resolve's own collector filters on existence instead, serving the project as
-    // it stands; the two answers differ exactly on not-yet-built declared dirs, and that
-    // difference is the point.
+    // The two sources split on existence on purpose: caller entries must exist, while a
+    // cached row's entries push verbatim, since the row carries declared-but-unbuilt dirs
+    // by design (`push_declared_lean`). The cold collector above filters on existence, so
+    // warm and cold answers differ on not-yet-built declared dirs.
     if let Some(ref lp) = caller_lp {
         push_lp(lp, true)?;
     }
@@ -1583,12 +1388,9 @@ fn try_resolve_remote_lean_path_impl(
     Ok(parts.join(":"))
 }
 
-/// A remote-path build that falls to the NUL sentinel says WHY: the sentinel's consumers
-/// fail much later with Rust's generic "nul byte found in provided data", which names no
-/// cause — the exact silence the up-front project-dir refusal exists to prevent. Keyed per
-/// (dir, CAUSE), not per dir alone: in a long-lived daemon the cause can change between
-/// requests (a non-UTF-8 caller entry on one, a `:`-carrying declared package on the
-/// next), and a per-dir latch would name only the first and silence the rest.
+/// A remote-path build that falls to the NUL sentinel says why, since the sentinel's
+/// consumers fail later with a generic nul-byte error. Keyed per (dir, cause): in a
+/// long-lived daemon the cause can change between requests.
 fn warn_remote_sentinel_once(dir: &Path, e: &anyhow::Error) {
     static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
     if WARNED.first_time(
@@ -1612,11 +1414,9 @@ pub(crate) fn resolve_remote_lean_path(
     })
 }
 
-/// The remote lean path from a WARM CACHE ROW's `LEAN_PATH` string without a spawn. The
-/// caller reads the string through the row's narrow accessor (`cache_form_lean_path`) ONCE
-/// and passes it in — the same read decides its hit flag, so the flag and the serve cannot
-/// disagree — and the cache form itself never opens here, so a raw row still cannot become
-/// a process env.
+/// The remote lean path from a warm cache row's `LEAN_PATH` string, without a spawn. The
+/// caller reads it once through `cache_form_lean_path`, so the hit flag and the serve come
+/// from the same read.
 pub(crate) fn resolve_remote_lean_path_from_cache_form(
     canon_dir: &Path,
     cache_form_lean_path: Option<&str>,
@@ -1627,18 +1427,12 @@ pub(crate) fn resolve_remote_lean_path_from_cache_form(
     })
 }
 
-/// The ONE store-backed remote-path read the single-shot checkers share: the checked cache
+/// The one store-backed remote-path read the single-shot checkers share: the checked cache
 /// row (when the store opened warm) feeding the resolve above. The bool is "the checked row
-/// contributed TO A RESOLVE THAT SUCCEEDED" — derived from the CHECKED read
-/// (`cache_form_lean_path`) and from the built path not being the failure sentinel, so the
-/// flag and the path cannot disagree. The KEY comes from the same derivation the row's
-/// WRITER used (`absolute_project_dir` feeding `compute_lake_env_key`), so reader and
-/// writer cannot key two spellings of one dir; a dir the rule rejects can name no row and
-/// no path, so it answers no-hit plus the sentinel, WITH THE CAUSE PRINTED once per dir
-/// (the sentinel's consumers fail much later with a generic nul-byte error that names
-/// nothing). One error policy for every caller: a row that fails to parse heals to `None`
-/// inside `get_lake_env`, so an `Err` here is a real SQLite failure and PROPAGATES —
-/// swallowing it would turn a broken store into a silently different remote search path.
+/// contributed to a resolve that succeeded". The key derives as the row's writer derived it
+/// (`absolute_project_dir`); a dir the rule rejects answers no-hit plus the sentinel, with
+/// the cause printed. A row that fails to parse heals to `None` inside `get_lake_env`, so
+/// an `Err` here is a real SQLite failure and propagates.
 pub(crate) fn remote_lean_path_from_store(
     store: &TurboStore,
     canon_dir: &Path,
@@ -1733,23 +1527,13 @@ pub(crate) fn compute_shard_key_with_args(
         }
     }
     let key = key_hasher.finalize().to_hex().to_string();
-    // A degraded shard identity (the split marks `prefix_env_hash` when its dep list
-    // folded degraded hashes) stays VISIBLE on the key: the hash above would destroy the
-    // marker, so it is re-applied to the output — with the shard's own reason tag riding
-    // along, so a reader of the derived key still names the cause — and the store's one
-    // publish entrance refuses marker-carrying keys. The guard is `key_carries_degrade`,
-    // the one substring predicate, not a prefix read. The fission key needs no such
-    // carry — it concatenates `prefix_env_hash` verbatim.
+    // A degraded shard identity stays visible on the key: the hash above would destroy the
+    // marker, so it is re-applied with its reason tag, and the store's publish entrance
+    // refuses marker-carrying keys. (The fission key concatenates `prefix_env_hash`
+    // verbatim, so it needs no such carry.)
     if super::cache::key_carries_degrade(&shard.prefix_env_hash) {
-        // The reason read matches the guard's reach: the guard is a CONTAINS test, so
-        // the parse finds the marker anywhere and reads the tag after it — a
-        // prefix-only read paired with this guard answered unknown for a marker some
-        // future concatenating derivation carries mid-string even when its tag is
-        // right there to name. The unwrap_or is a BELT that cannot fire today: under
-        // the guard the marker exists, the anywhere parse finds it, and the prefix
-        // parse behind it maps an unreadable tag to the unknown reason ITSELF — so
-        // None would need the parse's own contract to break, and the belt keeps this
-        // site from panicking if it ever does.
+        // The anywhere parse matches the guard's reach; under the guard it always finds
+        // the marker, so the `unwrap_or` is a belt.
         let reason = super::cache::degraded_search_reason_anywhere(&shard.prefix_env_hash)
             .unwrap_or(super::cache::UNKNOWN_DEGRADE_REASON);
         return format!(
@@ -1863,12 +1647,9 @@ mod slice1b_leanpath_tests {
         try_build_lean_search_path, try_trusted_lean_path_dirs, ImportSite, ScopedCallerEnvGuard,
     };
 
-    /// The cache-form allowlist and `ToolchainExecutables::apply_env` cannot drift: a
-    /// key `apply_env` inserts that `CACHE_FORM_KEYS` lacks would make EVERY fresh
-    /// resolve a hard cache-form error (the spawn's own map failing its own check),
-    /// with only toolchain-gated tests left to catch it. Toolchain-free by
-    /// construction: `apply_env` and `verifier_path` only format the paths they are
-    /// handed.
+    /// `CACHE_FORM_KEYS` and `ToolchainExecutables::apply_env` cannot drift: a key
+    /// `apply_env` inserts that the list lacks would fail every fresh resolve.
+    /// Toolchain-free: `apply_env` only formats the paths it is handed.
     #[test]
     fn cache_form_keys_match_the_spawn_inserts() {
         let tools = crate::module_builder::ToolchainExecutables {
@@ -1897,8 +1678,7 @@ mod slice1b_leanpath_tests {
     /// then rejected on every hit (the serve rule is absolute-only).
     #[test]
     fn absolute_project_dir_never_returns_relative() -> Result<()> {
-        // The session root binds BEFORE the env lock (its first use takes the lock), the
-        // sibling fixture discipline.
+        // The session root binds before the env lock: its first use takes the lock.
         let fixture_root = crate::pack::tests::session_fixture_root();
         let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         // The anchor arm keys on TURBO_LEAN_DAEMON: an ambient daemon var would turn the
@@ -1944,12 +1724,8 @@ mod slice1b_leanpath_tests {
             format!("{:#}", err.expect_err("deleted cwd must fail closed"))
                 .contains("no absolute Lake env can be built")
         );
-        // The CACHE KEY derives through this same rule: a relative, nonexistent project dir
-        // keyed from two different cwds yields two keys, because the key is cut from the
-        // absolutized spelling — the canonicalize-or-raw derivation the resolvers used to
-        // carry kept the RAW relative spelling on canonicalize failure, so one process in
-        // /a and one in /b shared a key while their stored values (absolutized against each
-        // cwd) differed: a cross-cwd hit serving the first resolver's directories.
+        // The cache key derives through the same rule: a relative, nonexistent dir keyed
+        // from two cwds yields two keys, since the key is cut from the absolutized spelling.
         let cwd_a = base.join("relkey-a");
         let cwd_b = base.join("relkey-b");
         fs::create_dir_all(&cwd_a)?;
@@ -1968,9 +1744,7 @@ mod slice1b_leanpath_tests {
             key_a, key_b,
             "a relative project dir resolved from two cwds must key separately"
         );
-        // A project path carrying `:` fails UP FRONT with the real cause, not downstream as
-        // "must be absolute: `<fragment the user never wrote>`": BOTH consumers split on `:`
-        // and every search-path entry derives from this path.
+        // A project path carrying `:` fails up front with the real cause.
         let bad = base.join("we:ird");
         fs::create_dir_all(&bad)?;
         let msg = format!(
@@ -1994,19 +1768,13 @@ mod slice1b_leanpath_tests {
             remote_msg.contains("project dir") && remote_msg.contains("we:ird"),
             "{remote_msg}"
         );
-        // `;` deliberately does NOT fail the front door: Lean tolerates it, so the project's
-        // LEAN_PATH entries stay servable, and only the LD_LIBRARY_PATH pushes drop such
-        // entries one by one (the lake-entry rule's per-variable separators; the spawn-level
-        // drop is pinned beside the heal tests).
+        // `;` passes the front door: Lean tolerates it, and only the LD_LIBRARY_PATH pushes
+        // drop such entries.
         let semi = base.join("we;ird");
         fs::create_dir_all(&semi)?;
         assert_eq!(absolute_project_dir(&semi)?, semi);
-        // A NON-UTF-8 project path fails up front the same way: every LEAN_PATH and
-        // LD_LIBRARY_PATH entry derives from this path, so no entry under it could be
-        // represented — without the front-door check the spawn "worked" until the project
-        // BUILT, then skipped every declared dir as absent-plus-unconvertible.
-        // Linux-only, not cfg(unix): macOS filesystems refuse the non-UTF-8 fixture name
-        // at `create_dir_all`, so the plant itself cannot exist there.
+        // A non-UTF-8 project path fails up front the same way. Linux-only, not cfg(unix):
+        // macOS filesystems refuse the non-UTF-8 fixture name.
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::ffi::OsStrExt;
@@ -2023,12 +1791,10 @@ mod slice1b_leanpath_tests {
         Ok(())
     }
 
-    /// `try_build_lean_search_path` is the second `LD_LIBRARY_PATH` builder (module compiles
-    /// run under it); it must agree with `spawn_lake_env` on non-UTF-8 paths: inherited
-    /// entries are split, the valid ABSOLUTE ones kept, the non-UTF-8 and relative ones
-    /// dropped with a warning (a relative entry, `.`/`lib`/a lone space, resolves against the
-    /// loader's cwd, the hazard the split narrows), never the whole value silently emptied
-    /// (the `if let Ok(env::var(..))` shape, which drops every entry on one bad byte).
+    /// `try_build_lean_search_path`, the module-compile `LD_LIBRARY_PATH` builder, splits
+    /// inherited entries: valid absolute ones and loader tokens are kept, non-UTF-8 and
+    /// relative ones (`.`, `lib`, a lone space) dropped, and one bad byte never empties the
+    /// whole value.
     #[cfg(unix)]
     #[test]
     fn build_lean_search_path_keeps_valid_inherited_ld_entries_beside_non_utf8_ones() -> Result<()> {
@@ -2135,11 +1901,8 @@ mod slice1b_leanpath_tests {
                 ] {
                     assert!(msg.contains("non-UTF8 LEAN_PATH is unsupported"), "{msg}");
                 }
-                // No serve-sequence drive here: the caller read itself fails first for
-                // both bad values (the three asserts above pin it), so a sequence would
-                // never reach validation or the serve body — the merge's own caller-side
-                // refusals are pinned where the serve body is driven directly, in
-                // `a_failed_serve_leaves_the_map_untouched`.
+                // No serve-sequence drive here: the caller read fails first for both bad
+                // values, so a sequence would never reach the serve body.
                 assert!(resolve_remote_lean_path(&root, None).contains('\0'));
                 assert!(crate::zygote::try_resolve_zygote_context(&cfg.toolchain, &format!("{}:{}", link_bad.display(), shadow.display()), &HashMap::new(), &cfg.lean_bin, "Std").is_err());
                 assert!(anchor_lean_path_str(&format!("{}:{}", link_bad.display(), shadow.display()), Some(&caller)).is_err());

@@ -1118,12 +1118,9 @@ pub(crate) fn warm_git_head_tree_cache(
                                     crate::module_builder::resolve_file_lean_args_in_package(pkg, p)
                                 })
                                 .unwrap_or_default();
-                            // The ONE persist-skip predicate, applied at the stage
-                            // where BOTH signals are in scope (the dep list and the
-                            // split's own flag — a precomputed split can disagree with
-                            // a freshly derived list): a degraded row is left out, the
-                            // map comes up short of lean_paths, and the len-equality
-                            // gate at the write site then skips both writes.
+                            // The one persist-skip predicate, where both signals are in
+                            // scope: a degraded row is left out, so the len-equality
+                            // gate at the write site skips both writes.
                             if crate::lake_build::split_row_degraded(
                                 &dep_hashes,
                                 sp.deps_degraded,
@@ -1151,13 +1148,10 @@ pub(crate) fn warm_git_head_tree_cache(
             });
             let rel_blob_map: std::collections::HashMap<String, CachedHeadFileEntry> =
                 entries.into_iter().collect();
-            // The HEAD-tree form of the shm-split degrade skip: the exists()
-            // early-return above makes the FIRST write stick for this HEAD sha, so a
-            // degraded first write would hand every later healthy run at the same HEAD
-            // refused shard keys, re-verifying forever. The skip itself happens at
-            // entry BUILD (split_row_degraded, where both signals are in scope): a
-            // degraded row is left out of the map, so this len-equality gate skips
-            // both writes, and the next healthy run at this HEAD writes the map.
+            // The HEAD-tree degrade skip: the first write for a HEAD sha sticks (the
+            // `exists()` early return above), so a degraded map is never written. The
+            // entry build leaves degraded rows out, so this len-equality gate skips both
+            // writes.
             if rel_blob_map.len() == lean_paths.len() {
                 if let Ok(json_bytes) = serde_json::to_vec(&rel_blob_map) {
                     let _ = crate::shm_cache::atomic_write_shm(&cache_file, &json_bytes);
@@ -5118,11 +5112,9 @@ pub fn run_ci_verify_command(
     let audit_untrusted_materialized = |store_ref: &TurboStore| -> Result<()> {
         if let Some(ref mod_names) = untrusted_ci_mods {
             if !mod_names.is_empty() {
-                // The search-path resolve SHARES the audit's cleanup branch: a search
-                // path that does not resolve stops the verification with the dir
-                // named (ci-verify shares pr-verify's untrusted rule), and the
-                // already-MATERIALIZED, unaudited oleans never outlive the failure —
-                // an early return out of the resolve alone would skip that cleanup.
+                // The search-path resolve shares the audit's cleanup branch: a failure
+                // stops the verification with the dir named, and the materialized,
+                // unaudited oleans never outlive it.
                 let audit = || -> Result<()> {
                     let (lp, _ldp) =
                         crate::module_builder::try_build_lean_search_path(&cfg, true)?;
@@ -5326,12 +5318,9 @@ pub fn run_ci_verify_command(
                 }
             }
 
-            // No resolve here: it runs ONCE at the end of ci-verify, after publication,
-            // inside the shared `resolve_and_warm_after_build` — which also WRITES the
-            // project's env row (the resolve is the cache's write path, so the store-backed
-            // readers consume it too, not just the zygote warm). A failure is named there
-            // and never aborts a verified, publishable action, and a fresh spawn's time
-            // stays out of the action's recorded dur_ms.
+            // No resolve here: it runs once at the end of ci-verify, after publication
+            // (`resolve_and_warm_after_build`, which also writes the env row), where a
+            // failure is named and never aborts a verified action or counts in `dur_ms`.
             let dur_ms = t0.elapsed().as_millis() as i64;
             if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
@@ -5516,15 +5505,11 @@ pub fn run_ci_verify_command(
         );
     }
     if !is_untrusted {
-        // Resolved ONCE, here, after publication, through the same helper the build's two
-        // sites use: the resolve is the cache's WRITE path (a daemon-disabled ci-verify
-        // still leaves the project's env row for the store-backed readers — a DELIBERATE
-        // choice, pinned by `build_warm_resolve_writes_the_cache_with_the_daemon_disabled`;
-        // an ephemeral CI store pays one post-PASS `lake env` spawn for a row it throws
-        // away, the cost accepted for the warm-store readers everywhere else), the helper
-        // gates the WARM alone on the daemon flag, and a resolve failure is named in its
-        // warning — never aborting a verified action and never showing up in the action's
-        // recorded duration.
+        // Resolved once, after publication, through the build's shared helper. The resolve
+        // is the cache's write path, so a daemon-disabled ci-verify still leaves the env row
+        // for the store-backed readers (an ephemeral store pays one post-pass spawn); only
+        // the warm is gated on the daemon flag, and a failure is a warning that never
+        // aborts a verified action or counts toward its duration.
         crate::lake_build::resolve_and_warm_after_build(store, &canon_dir);
     }
     Ok(())
@@ -6300,12 +6285,9 @@ pub(crate) fn probe_lean_project_env(
     Ok((cfg, lean_path, ld_library_path))
 }
 
-/// Once per (project, cause): the TRUSTED probe dropping from the bwrap sandbox to DAC
-/// isolation is a posture change, and the cause would otherwise vanish into a bare
-/// `Ok(None)`. The CAUSE arrives finished from the call site — this fn adds no wording
-/// of its own — so an arm with a different cause cannot inherit another arm's template
-/// (the bwrap-missing arm once read as "its static project env did not resolve:
-/// bubblewrap is unavailable", a config claim about a host fact).
+/// Once per (project, cause): the trusted probe dropping from the bwrap sandbox to DAC
+/// isolation is a posture change, so it is said out loud. The cause arrives finished from
+/// the call site, so no arm inherits another arm's wording.
 fn warn_probe_sandbox_downgrade_once(project: &Path, cause: &str) {
     static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
     if WARNED.first_time(
@@ -6322,14 +6304,12 @@ fn warn_probe_sandbox_downgrade_once(project: &Path, cause: &str) {
 /// Build a bubblewrap-isolated `lean` command where the project root, dependency packages,
 /// toolchain, and `ro_binds` are mounted strictly read-only (`--ro-bind`), and ONLY `rw_binds`
 /// are mounted writable (`--bind`). When `require_sandbox` is true, fails closed if `bwrap` or
-/// static project config resolution is unavailable; when false, returns `Ok(None)` — and the
-/// trusted caller falls back to DAC `0o400`/`0o500` isolation — in TWO cases: `bwrap` is
-/// unavailable on the host, or the project CONFIG did not resolve, each downgrade said out
-/// loud — the host fact once per PROCESS, the config failure once per (project, cause). A SEARCH-PATH failure (a
-/// `:`-carrying or non-UTF-8 lib dir) PROPAGATES whatever `require_sandbox` says: nothing
-/// can serve the probe a usable path — DAC isolation would run against the same broken
-/// path — and the overlay-dir loop below already errs on exactly that arm, so the two
-/// halves of one function cannot disagree about one dir.
+/// static project config resolution is unavailable; when false, returns `Ok(None)` (the
+/// trusted caller falls back to DAC `0o400`/`0o500` isolation) when `bwrap` is unavailable
+/// on the host or the project config did not resolve, each downgrade said once (the host
+/// fact per process, the config failure per (project, cause)). A search-path failure (a
+/// `:`-carrying or non-UTF-8 lib dir) propagates either way: DAC isolation would run
+/// against the same broken path.
 pub(crate) fn probe_lean_ro_bwrap_command(
     project: &Path,
     require_sandbox: bool,
@@ -6344,10 +6324,7 @@ pub(crate) fn probe_lean_ro_bwrap_command(
                 "Declaration-identity probe requires a working bubblewrap (`bwrap`) sandbox: fail-closed sandbox gate"
             );
         }
-        // Host-level cause, said once per PROCESS: `bwrap` being absent is a fact
-        // about the host, not about any project, so the per-(project, cause) warner
-        // below would restate one fact for every project probed on a bwrap-less
-        // host. The doc still promises BOTH DAC downgrades are said out loud.
+        // A host-level cause, said once per process rather than once per project.
         static BWRAP_ABSENT_WARNED: std::sync::Once = std::sync::Once::new();
         BWRAP_ABSENT_WARNED.call_once(|| {
             eprintln!(
@@ -6356,20 +6333,16 @@ pub(crate) fn probe_lean_ro_bwrap_command(
         });
         return Ok(None);
     };
-    // The probe's two steps are split BY CAUSE (the b10p4F3/b11p5F1 taxonomy): a
-    // CONFIG-RESOLVE failure may downgrade to DAC — the probe can still isolate by
-    // permission bits without a static model — while a SEARCH-PATH failure propagates
-    // in both modes, since the broken dir breaks DAC and bwrap alike and the overlay
-    // loop below already errs on the same arm.
+    // The probe's two steps split by cause: a config-resolve failure may downgrade to DAC
+    // (permission bits isolate without a static model), while a search-path failure
+    // propagates in both modes, since the broken dir breaks DAC and bwrap alike.
     let toolchain = detect_toolchain(project);
     let cfg = match resolve_static_or_bare_project_config(project, &toolchain) {
         Ok(cfg) => cfg,
         Err(e) if require_sandbox => return Err(e),
         Err(e) => {
-            // A SANDBOX POSTURE change must not be silent: the trusted probe drops
-            // from bwrap to DAC isolation here, so the cause is said once per
-            // (project, cause) instead of vanishing into a bare `Ok(None)`. The
-            // resolve wording lives HERE, at the site that knows what failed.
+            // A sandbox posture change is never silent; the wording lives here, where
+            // the failure is known.
             warn_probe_sandbox_downgrade_once(
                 project,
                 &format!("its static project env did not resolve: {e:#}"),
@@ -6395,12 +6368,10 @@ pub(crate) fn probe_lean_ro_bwrap_command(
     // `ro_binds[0]` is the probe's source scratch directory (`src_scratch`); any subsequent
     // `ro_binds` entries are extra read-only `.olean` overlay directories (such as standalone
     // project modules) needed by the probe compiler. Each one goes through the hard
-    // LEAN_PATH entry arm before it is joined — the same rule `prepend_standalone_dirs`
-    // holds these dirs to on the verify flow's other joins: a `:`-carrying dir would
-    // fragment the probe's LEAN_PATH into entries nobody granted, and a lossy conversion
-    // would spell a non-UTF-8 dir as a U+FFFD entry naming no directory. Bare helper on
-    // purpose: the overlays are the flow's own produced dirs, so a failing name is a real
-    // fault with the dir named, never a not-yet-built dependency to skip.
+    // LEAN_PATH entry arm before it is joined, as in `prepend_standalone_dirs`: a `:` would
+    // fragment the probe's LEAN_PATH and a lossy conversion would name no directory. The
+    // bare helper on purpose: these are the flow's own produced dirs, so a rejected name
+    // fails with the dir named, never skipped.
     let mut lp_parts: Vec<String> = Vec::with_capacity(ro_binds.len());
     for d in ro_binds.iter().skip(1) {
         if let Some(s) = crate::module_builder::checked_lean_path_entry(d)? {
@@ -6556,33 +6527,22 @@ fn statement_toolchain_command(
         .context("Missing stock toolchain prefix")?
         .join("lib");
     if !is_untrusted {
-        // Lake loads every package: a workspace whose config RESOLVES must pass the
-        // refused-dep check (a dependency the gate left out would make lake load more
-        // than the static model verified against), and that check's failure is fatal.
-        // A config the static gate cannot MODEL is the other case: this TRUSTED
-        // stock-lake arm exists exactly as the fallback for such projects (lake loads
-        // the workspace itself), so the integrity check that needs the model is
-        // impossible rather than skipped — say so once, with the cause, instead of
-        // failing the one build path the project has left. The other tools (`lean`,
-        // `leanc`) run single files and stay outside the guard by construction.
+        // Lake loads every package: a workspace whose config resolves must pass the
+        // refused-dep check, and its failure is fatal. A config the static gate cannot
+        // model is the case this trusted stock-lake arm exists for (lake loads the
+        // workspace itself), so the check that needs the model is impossible rather than
+        // skipped, and is said once with the cause. `lean` and `leanc` run single files
+        // and stay outside the guard.
         if tool == "lake" {
             match crate::module_builder::resolve_project_config(project) {
                 Ok(cfg) => crate::module_builder::ensure_lake_may_load_workspace(&cfg)?,
-                // The fallback is TYPED and the marker is OPT-IN: only the model's own
-                // can't-represent marker — attached at the can't-model sites
-                // themselves (`unsupported_lake_field`'s fail-closed arm, the lexical
-                // guard's wrap) — warns and lets the trusted stock lake run. Every
-                // UNCLASSIFIED failure stays fatal by default: I/O, permission, a
-                // malformed manifest, every soundness refusal (unsafe options,
-                // non-allowlisted args, unknown `needs` entries), the refused-dep
-                // check above, and any future bail nobody classified — the earlier
-                // default-marking wrap needed each refusal excluded BY NAME, and
-                // missed ones fell through to running the workspace the gate refused.
-                // The test is `anyhow`'s OWN downcast, never `chain()`: the marker is
-                // attached with `.context`, and a context-attached type is stored in
-                // anyhow's context stack, not as an `Error::source` link, so `chain()`
-                // can NEVER see it (the anyhow-context lesson; `downcast_ref` walks
-                // context AND root).
+                // The fallback is typed and opt-in: only the model's own can't-represent
+                // marker (attached at the can't-model sites: `unsupported_lake_field`'s
+                // fail-closed arm, the lexical guard's wrap) warns and lets the trusted
+                // stock lake run. Every unclassified failure stays fatal: I/O, permission,
+                // a malformed manifest, every soundness refusal, the refused-dep check
+                // above. The test is `anyhow`'s own downcast: a `.context`-attached marker
+                // is no `Error::source` link, so `chain()` would never see it.
                 Err(e)
                     if e.downcast_ref::<crate::module_builder::UnmodeledLakeConfig>()
                         .is_some() =>
@@ -14774,14 +14734,11 @@ pub fn run_pr_verify_command(
             if dirs.is_empty() {
                 return Ok(lp);
             }
-            // The dirs are the trust file's own grant, so each one goes through the hard
-            // entry arm before it is joined: a dir carrying `:` would fragment LEAN_PATH
-            // into entries nobody granted, and a lossy conversion would spell a non-UTF-8
-            // dir as a U+FFFD entry that resolves to nothing. Fail with the dir named
-            // instead (the untrusted arm below is fail-closed for the same reason).
-            // DELIBERATELY the bare helper, not the absent-skip wrapper: these dirs are
-            // the verify flow's own produced overlays, so an absent one is a real fault,
-            // never a not-yet-built dependency.
+            // The dirs are the trust file's own grant, so each goes through the hard entry
+            // arm before it is joined: a `:` would fragment LEAN_PATH into entries nobody
+            // granted, and a lossy conversion would name no directory. The bare helper,
+            // not the absent-skip wrapper: a name the rule rejects fails with the dir named
+            // even when the dir is absent, and an absent dir with a valid name is joined.
             let mut prefix_parts = Vec::with_capacity(dirs.len());
             for d in dirs {
                 if let Some(s) = crate::module_builder::checked_lean_path_entry(d)? {
@@ -14845,12 +14802,9 @@ pub fn run_pr_verify_command(
             }
             (ev, lb, lp)
         };
-        // The trusted arms above FILL `env_vars` by construction (the resolver's
-        // validated map always carries its three variables; the fast arm inserts
-        // LEAN_PATH), checked ONCE here, fail-closed: the per-file and cross-check
-        // runners below read an empty map as "bare toolchain", which falls back to the
-        // CALLER's LEAN_PATH — the defect the eval gate closes — and a re-resolve
-        // downstream would only produce the same empty answer.
+        // The trusted arms fill `env_vars` by construction; checked once here, fail-closed,
+        // since the runners below read an empty map as "bare toolchain" and would fall back
+        // to the caller's LEAN_PATH.
         if untrusted_pr_cfg.is_none() {
             anyhow::ensure!(
                 !env_vars.is_empty(),

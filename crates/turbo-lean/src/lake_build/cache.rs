@@ -697,68 +697,51 @@ pub fn compute_imported_olean_interface_hashes(
 /// fail-closed belt) and tests pin its shape.
 pub(crate) const INVALID_SEARCH_DIRS_PREFIX: &str = "__invalid_project_search_dirs__";
 
-/// The fail-closed search key for a resolve that produced NO usable search dirs: CONSTANT
-/// per reason, deliberately. All uniqueness lives in the hash consumer's per-call belt
-/// entry (`degraded_call_nonce`), so this key stays stable for the memos — the batch
-/// session's env memo hands one degraded key to many calls, and the global closure memo's
-/// `(project_dir, search_key, module)` entries stay reusable and stat-validated — a fresh
-/// unhittable key family per resolve would fill the 32768-entry memo and let one degraded
-/// project flush every healthy project's entries with it (the memo clears whole on
-/// overflow). The reason still separates distinct failures for a reader of the key; it
-/// carries no uniqueness duty.
+/// The fail-closed search key for a resolve with no usable search dirs. Constant per
+/// reason on purpose: per-call uniqueness lives in the consumer's belt entry
+/// (`degraded_call_nonce`), so the memos can share one degraded key, while a fresh key
+/// per resolve would flood the 32768-entry closure memo, which clears whole on overflow.
 fn invalid_search_dirs_key(reason: &str) -> String {
     format!("{INVALID_SEARCH_DIRS_PREFIX}:{reason}")
 }
 
-/// True when a store KEY carries the degrade marker anywhere in it — THE one pre-skip
-/// predicate over keys. The key is the carrier: hashed derivations re-prepend the marker
-/// and concatenating derivations keep it inline, so a substring read is the rule here; a
-/// prefix or reason parse would miss a mid-key marker.
+/// True when a store key carries the degrade marker anywhere: the one pre-skip predicate
+/// over keys. Hashed derivations re-prepend the marker and concatenating ones keep it
+/// inline, so this is a substring test; a prefix read would miss a mid-key marker.
 pub(crate) fn key_carries_degrade(key: &str) -> bool {
     key.contains(INVALID_SEARCH_DIRS_PREFIX)
 }
 
-/// The reason tags `invalid_search_dirs_key` mints, one named const each, used by BOTH
-/// the mint sites and the array below — membership is compiler-enforced, so a new
-/// degrade arm cannot mint a tag the parse reads as `unknown_degrade_reason`. The first
-/// covers every `caller_lean_path_utf8` failure, which since the anchor rule tightened
-/// is more than UTF-8: a separator the resolution introduced, a relative entry with no
-/// caller cwd to anchor it.
+/// The reason tags `invalid_search_dirs_key` mints, one named const each, shared by the
+/// mint sites and `KNOWN_DEGRADE_REASONS`. Membership is a convention, not a type:
+/// `invalid_search_dirs_key` takes any `&str`, so a fresh literal at a new mint site
+/// compiles and parses as `unknown_degrade_reason`. The first covers every
+/// `caller_lean_path_utf8` failure, including a separator the resolution introduced and a
+/// relative entry with no caller cwd to anchor it.
 pub(crate) const DEGRADE_REASON_INVALID_CALLER_LEAN_PATH: &str = "invalid_caller_lean_path";
 pub(crate) const DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS: &str = "invalid_project_lib_dirs";
 pub(crate) const DEGRADE_REASON_INVALID_CALLER_LEAN_PATH_ENTRY: &str =
     "invalid_caller_lean_path_entry";
 
-/// Every reason tag `invalid_search_dirs_key` mints — the reason parse below names exactly
-/// these, so a marked form whose second segment is a HASH (a derivation's re-prepended
-/// marker over a hex output) can never read as a "reason": a user-facing warning built
-/// from the parse names a cause, never a digest. A new degrade arm adds its named const
-/// here; the round-trip test reads the array, and the shared consts keep the mint sites
-/// on it.
+/// Every reason tag `invalid_search_dirs_key` mints. The reason parse names only these,
+/// so a marked string whose second segment is a digest (a derivation's re-prepended
+/// marker) reads as unknown, never as a cause. A new degrade arm adds its const here.
 pub(crate) const KNOWN_DEGRADE_REASONS: [&str; 3] = [
     DEGRADE_REASON_INVALID_CALLER_LEAN_PATH,
     DEGRADE_REASON_INVALID_PROJECT_LIB_DIRS,
     DEGRADE_REASON_INVALID_CALLER_LEAN_PATH_ENTRY,
 ];
 
-/// The reason the parse names when a MARKED string's reason segment is none of the
-/// known tags: an older writer's tag, a test fixture's invented one, or a digest segment
-/// a future derivation carried where the reason sits. It exists so the allowlist chooses
-/// only the reason TEXT — detection is the marker alone — and an unknown reason can
-/// never read as healthy.
+/// The reason named for a marked string whose reason segment is none of the known tags
+/// (a digest segment, or a tag no current writer mints). Detection is the marker alone,
+/// so an unknown reason still reads as degraded, never as healthy.
 pub(crate) const UNKNOWN_DEGRADE_REASON: &str = "unknown_degrade_reason";
 
-/// The degrade reason when `s` is a degraded search key OR a belt entry minted under one,
-/// else None: the supported way for a hash consumer's CALLER to tell "this resolve ran
-/// with no usable search dirs" apart from a healthy computation. The per-call belt entry
-/// makes degraded recomputations differ ON PURPOSE (no cross-resolve reuse), so a
-/// comparison site that cannot see this reports a source divergence that is really the
-/// degrade — the error must name the cause instead. DETECTION IS STRUCTURAL: the prefix
-/// alone makes Some, whatever follows, so an unmarked healthy string is the only None —
-/// a detector routed through this cannot fail open on a reason it does not know. The
-/// allowlist chooses only WHICH 'static reason is named: a known tag reads as itself and
-/// anything else reads as the explicit unknown. `key_carries_degrade` stays the predicate
-/// for KEYS, whose derived forms can carry the marker over a digest segment mid-string.
+/// The degrade reason when `s` is a degraded search key or a belt entry minted under one,
+/// else None. Degraded recomputations differ on purpose (the per-call belt entry), so a
+/// comparison site uses this to name the degrade instead of a source divergence.
+/// Detection is the prefix alone: every marked string is Some, a known tag reads as
+/// itself and anything else as `UNKNOWN_DEGRADE_REASON`. Keys use `key_carries_degrade`.
 pub(crate) fn degraded_search_reason(s: &str) -> Option<&'static str> {
     let rest = s.strip_prefix(INVALID_SEARCH_DIRS_PREFIX)?;
     let candidate = rest
@@ -772,60 +755,41 @@ pub(crate) fn degraded_search_reason(s: &str) -> Option<&'static str> {
     )
 }
 
-/// The first reason a degraded hash LIST carries, `'static` for a derivation that
-/// re-prepends the marker onto its hashed output: the reason segment rides the derived
-/// key so its reader still names a cause (never the destroyed inputs' digest). Its
-/// `is_some()` is exactly "the list carries a marked entry" — the reason parse never
-/// returns None for a marked string — so a split that records `deps_degraded` from it
-/// cannot read an unknown-reason degrade as healthy.
+/// The first reason a degraded hash list carries, `'static` so a derivation can
+/// re-prepend it onto its hashed output. `is_some()` is exactly "the list carries a
+/// marked entry", so a `deps_degraded` recorded from it never reads a degrade as healthy.
 pub(crate) fn hashes_degrade_reason<S: AsRef<str>>(hashes: &[S]) -> Option<&'static str> {
     hashes
         .iter()
         .find_map(|h| degraded_search_reason(h.as_ref()))
 }
 
-/// True when a hash LIST carries a degraded-computation member — STRUCTURAL, the belt
-/// marker alone, whatever reason text follows it. Persist sites use it as their skip
-/// test: a degraded list's belt entry is unique to its one call, so a row keyed or
-/// stamped with the list can never be matched by any later computation — it only crowds
-/// the store. The fail-closed check that produced the list still runs; only the persist
-/// is skipped.
+/// True when a hash list carries a degraded member (the belt marker alone). Persist
+/// sites skip on it: the belt entry is unique to its call, so a row keyed or stamped with
+/// the list can never match a later computation.
 pub(crate) fn hashes_carry_degraded_entry<S: AsRef<str>>(hashes: &[S]) -> bool {
     hashes
         .iter()
         .any(|h| h.as_ref().starts_with(INVALID_SEARCH_DIRS_PREFIX))
 }
 
-/// The reason, parsed from the marker WHEREVER it sits in a derived key — the read that
-/// pairs with [`key_carries_degrade`], which is a `contains` test because composed key
-/// forms embed a degraded component mid-string. A prefix-anchored reason parse beside a
-/// contains key test reads "degraded, reason unknown-silent" (true + None) on exactly
-/// those keys, which defeats the reporting the pair exists for; this wrapper finds the
-/// marker first and hands the tail to the prefix parse.
+/// The reason parsed from the marker wherever it sits in a derived key: the reader paired
+/// with [`key_carries_degrade`], whose composed key forms embed the marker mid-string.
 pub(crate) fn degraded_search_reason_anywhere(s: &str) -> Option<&'static str> {
     s.find(INVALID_SEARCH_DIRS_PREFIX)
         .and_then(|i| degraded_search_reason(&s[i..]))
 }
 
-/// The ONE persist-skip predicate for a split row: a degraded member in its dep list OR
-/// the split's own `deps_degraded` flag. The two signals travel together but are set at
-/// different stages (the belt entry at key minting, the flag at split fill, and a
-/// precomputed split can ride beside a freshly derived dep list), so a writer reading
-/// only one of them can disagree with a writer reading the other on the same row —
-/// every shm-split writer and the pr-verify HEAD-tree gate route through this instead.
+/// The one persist-skip predicate for a split row: a degraded member in its dep list or
+/// the split's own `deps_degraded` flag. The two are set at different stages, so every
+/// shm-split writer and the pr-verify HEAD-tree gate read both through this.
 pub(crate) fn split_row_degraded<S: AsRef<str>>(dep_hashes: &[S], deps_degraded: bool) -> bool {
     deps_degraded || hashes_carry_degraded_entry(dep_hashes)
 }
 
-/// The belt's per-call nonce: a process component that does NOT repeat across runs
-/// (start-time nanos plus the pid — a pid alone recycles, and a zero-based counter alone
-/// repeats byte for byte in every run, so a hash list PERSISTED by one run's degraded
-/// computation could be re-derived identically by the next run's and serve import-blind
-/// across them) and a per-call counter (the memos hand one degraded key to many calls
-/// within a run). The PID reads PER CALL, never cached: a forked child inherits a cached
-/// OnceLock value and the counter, so sibling children could mint identical entries,
-/// while the live `process::id()` differs per child and the read is cheap. Collision
-/// needs the same nanosecond, pid, counter and key at once.
+/// The belt's per-call nonce: start-time nanos and the live pid, so no two runs or forked
+/// children repeat it, plus a per-call counter, since the memos share one degraded key
+/// within a run. The pid is read per call because a forked child inherits cached values.
 fn degraded_call_nonce() -> String {
     static START_NANOS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
     static CALL_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -856,17 +820,11 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
     };
     let resolved_tc_lib: Option<PathBuf> = resolved_tc.as_ref().map(|(tc_lib, _)| tc_lib.clone());
 
-    // Each dir rides with its checked LEAN_PATH string: the project collector already paid
-    // that walk (its doc promises neither consumer re-walks), and a caller entry pays it
-    // ONCE, at push, only after `accepts` admits it — a tail pass re-running the
-    // conversion over every accepted dir just to build the key would double the walks per
-    // hash computation.
+    // Each dir rides with its checked LEAN_PATH string, so building the key never re-walks.
     let mut search_dirs: Vec<(PathBuf, String)> = Vec::new();
-    // The accept test is ONE predicate both pushers share, and it runs BEFORE any fallible
-    // conversion: an entry the filter drops (not a dir on disk, the toolchain's own lib, or
-    // a duplicate) must neither pay the canonicalizing conversion nor be able to FAIL it —
-    // with conversion first, a caller entry that would have been dropped anyway degraded
-    // the whole computation to its fail-closed key whenever its conversion failed.
+    // One accept test for both pushers (not a dir, the toolchain's own lib, a duplicate).
+    // A caller entry is converted only after `accepts` admits it; project dirs arrive
+    // converted by `collect_project_lean_lib_dirs`, whose failures precede `accepts`.
     let accepts = |search_dirs: &[(PathBuf, String)], pb: &Path| -> bool {
         if !pb.is_dir() || crate::zygote::is_toolchain_dir_match(pb, resolved_tc_lib.as_deref()) {
             return false;
@@ -890,55 +848,36 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
     };
     let push_lean_path = |search_dirs: &mut Vec<(PathBuf, String)>, lp: &str| -> Result<()> {
         for p in crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(lp)) {
-            // The accept test really does run FIRST: the entry is anchored by a PLAIN
-            // caller-cwd join with no validation, `accepts` filters the joined path, and
-            // only an ACCEPTED entry pays the canonicalizing conversion — whose failure
-            // is then fail-closed, since an accepted entry is a live dir that would have
-            // served.
-            // A dropped entry can no longer degrade the computation by failing a
-            // conversion it never needed, whatever its spelling (absolute, relative, or
-            // a duplicate of a bad dir).
+            // Accept first: the entry is joined to its anchor base unvalidated, `accepts`
+            // filters the joined path, and only an accepted entry pays the conversion, so a
+            // dropped entry cannot degrade the key. The exception is a relative entry with
+            // no anchor base (unscoped daemon, unreadable cwd): it fails closed at the
+            // anchor read below, before `accepts` runs.
             let joined = if p.is_absolute() {
                 p
             } else {
-                // The ONE anchor base (`caller_env` rule), read lazily and only for a
-                // relative entry: the scoped caller's cwd under a daemon serve, the
-                // process cwd in an ordinary process, and NONE in an unscoped daemon —
-                // unanchorable, so fail closed, like any accepted entry whose walk
-                // cannot complete. `std::env::current_dir()` here would quietly record
-                // `<daemon cwd>/rel` while Lean searches `<caller cwd>/rel`, and a
-                // later hit on this key would survive changes in the dir Lean read.
-                // BOTH no-base shapes carry the naming context: Ok(None) from an
-                // unscoped daemon, and Err from a deleted or unreadable process cwd —
-                // a bare `?` on the anchor read would let the second out unnamed.
+                // The one anchor base (`caller_env` rule), read only for a relative entry:
+                // the scoped caller's cwd under a daemon serve, the process cwd otherwise,
+                // none in an unscoped daemon. `current_dir()` here would key
+                // `<daemon cwd>/rel` while Lean searches `<caller cwd>/rel`. Both no-base
+                // shapes (Ok(None), Err) carry the context.
                 crate::module_builder::default_lean_path_anchor_cwd()
                     .and_then(|b| b.context("an unscoped daemon carries no caller cwd"))
                     .context("caller LEAN_PATH has a relative entry and no caller cwd can anchor it")?
                     .join(p)
             };
-            // The SHARED anchor pair: the serving anchor normalizes `.`/`..` the same
-            // way AND joins relative entries against the same caller-cwd base, so the
-            // dir this hash set records cannot drift — in spelling or in base — from
-            // the dir Lean really searches for the same entry. The serving anchor
-            // ACCEPTS dead-resolution entries exactly like this side (`dead` only says
-            // the walk pushed the remaining components raw), so the flag is discarded
-            // here on purpose. Its ONE serving-side use — appending `.` to a
-            // trailing-slash entry whose resolved form is not a directory — needs no
-            // mirror: `accepts` rejects any non-dir up front, so such an entry never
-            // joins this set in either spelling, and mirroring it would have to run a
-            // fallible conversion BEFORE `accepts`, the exact degrade-by-droppable-
-            // entry shape the accept-first contract above exists to prevent (pinned by
-            // dropped_caller_entry_never_degrades_the_search_key).
+            // The serving anchor's normalization and base, so the recorded dir is the one
+            // Lean searches. `dead` matters only for the serving side's trailing-slash `.`
+            // append on a non-dir, which `accepts` makes moot here.
             let (pb, _dead) = crate::module_builder::normalize_lean_path_components(&joined);
             if !accepts(search_dirs, &pb) {
                 continue;
             }
             let s = crate::module_builder::path_to_utf8_lean_path_entry(&pb)
                 .with_context(|| format!("caller LEAN_PATH entry `{}`", pb.display()))?;
-            // FAIL CLOSED on anything the resolution introduced that the lake-entry
-            // rule rejects, exactly as the serving anchor does (`anchor_lean_path_str`):
-            // the search key below joins on `:`, so a `:`-carrying resolved form would
-            // alias two different dir lists onto one healthy-looking key.
+            // Fail closed on a resolved form the lake-entry rule rejects, as
+            // `anchor_lean_path_str` does: the key joins on `:`, so a `:` would alias two
+            // dir lists onto one key.
             if let Some(err) = crate::module_builder::lake_env_entry_error(&s, "LEAN_PATH") {
                 anyhow::bail!(
                     "caller LEAN_PATH entry `{}`: {}",
@@ -950,10 +889,8 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
         }
         Ok(())
     };
-    // A degraded key costs every split, shard and closure cache hit for the project (the
-    // per-call belt entry makes each degraded list unique), so the CAUSE prints once per
-    // (project dir, cause): without it the only visible signal is a reason tag at the one
-    // comparison site that reports it, with nothing naming the path at fault.
+    // A degraded key costs every split, shard and closure cache hit for the project, so the
+    // cause prints once per (project dir, cause).
     let warn_degrade = |reason: &str, e: &anyhow::Error| {
         static WARNED: crate::module_builder::WarnOnce = crate::module_builder::WarnOnce::new();
         if WARNED.first_time(
@@ -1412,15 +1349,10 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
     stat_memo: &mut HashMap<PathBuf, Option<crate::zygote::OleanFileStatSig>>,
     valid_closures: &mut HashSet<(PathBuf, String, String)>,
 ) -> Vec<String> {
-    // The fail-closed belt for a degraded env (`invalid_search_dirs_key`): when the search
-    // key carries the degrade prefix, every returned hash list that CONSULTED (or should
-    // have consulted) the search dirs gets a per-call entry no stored list can contain
-    // (`degraded_call_nonce` — unique across calls AND across runs), so a result computed
-    // with no usable search dirs can neither hit a cached one nor collide with another
-    // import-blind computation. The ONE deliberate exception is the import-free return
-    // below: a source with no imports consults no search dir, its list is env-independent,
-    // and belting it would only destroy split/shard reuse for such files under a degraded
-    // env (their dep-hash compares would fail on every read) with no soundness gain.
+    // The fail-closed belt: under a degraded search key, every list that consults the
+    // search dirs gets a per-call entry (`degraded_call_nonce`), so it can neither hit a
+    // stored list nor collide with another import-blind computation. Import-free sources
+    // are the one exception below: they consult no search dir.
     let degraded_entry = search_key
         .starts_with(INVALID_SEARCH_DIRS_PREFIX)
         .then(|| format!("{search_key}:{}", degraded_call_nonce()));
@@ -1433,18 +1365,10 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
     };
     let root_hdr = crate::module_builder::parse_header_info(src);
     if root_hdr.imports.is_empty() && root_hdr.import_specs.is_empty() {
-        // Import-free: no search dir is consulted, so the list is correct whatever the env
-        // and deliberately carries NO degraded entry (the belt's doc above). In practice
-        // this is the PRELUDE sources: an ordinary module-less source carries Lean's
-        // implicit `Init` import (parse_header_info injects it), consults the search dirs
-        // for it, and stays belted by design — fail-closed costs it reuse under a degraded
-        // env, never soundness. BOTH header fields must read empty: the module arm keys
-        // its own work on `import_specs`, so a header with specs but no plain imports
-        // would otherwise skip that arm in every env and serve a dependency-blind list.
-        // The fields' agreement on emptiness is pinned by
-        // `header_imports_and_import_specs_agree_on_emptiness`; this guard reads both so
-        // it stays correct even if that pin drifts. The check sits ABOVE the module arm:
-        // an import-free (prelude) MODULE consults no search dir either.
+        // Import-free: no search dir is consulted, so no belt entry. In practice this is the
+        // prelude; an ordinary source carries the implicit `Init` import. Both header
+        // fields must be empty, since the module arm keys on `import_specs`; the check
+        // precedes the module arm because an import-free module consults no search dir.
         return lake_inputs_tag.into_iter().collect();
     }
     if root_hdr.is_module && root_hdr.header_error.is_none() {
@@ -2638,13 +2562,10 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         db_miss_hashes.push(fk.clone());
     }
 
-    // The batch path's own degrade gate, shared by every writer below: a degraded
-    // split's fk key embeds the per-call belt entry, so no later run can ever read the
-    // row or file back — and a LOOPED degraded project would otherwise grow /dev/shm
-    // (a fresh fk_ file per run) and SQLite (dead rows, plus healthy stat rows pointing
-    // at a dead fk) without bound. These writers sit in front of the store's two
-    // enforcement gates (they write shm cache files and split/stat rows, not
-    // action blobs), so the skip here is correctness for the caches, not economy.
+    // The degrade gate for every writer below: a degraded split's fk key embeds the
+    // per-call belt entry, so its file or row is never read back, and a looped degraded
+    // project would grow /dev/shm and SQLite without bound. These caches sit outside the
+    // store's own gates, so the skip belongs here.
     let degraded_at = |idx: usize, sp: &splitter::SplitResult| {
         split_row_degraded(&file_deps[idx], sp.deps_degraded)
     };
@@ -2711,9 +2632,8 @@ pub(crate) fn split_and_audit_with_hashes_cached(
                 let st_hash = compute_single_stat_hash(&pk, ms, mn, sz);
                 let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
                 if !crate::shm_cache::staging_exists_nofollow(&st_path) || !new_splits.is_empty() {
-                    // Their nofollow existence probe (the staging hardening) around
-                    // OUR one shm-split persist gate, like every other writer — the
-                    // chokepoint carries the degrade gate the inline write lacked.
+                    // Through the one shm-split persist gate, which carries the degrade
+                    // skip, like every other writer.
                     crate::check::write_shm_cached_split(
                         &st_path,
                         String::new(),
